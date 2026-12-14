@@ -11,7 +11,8 @@ Stand: 14.12.2026. Entscheidungen von Mini sind mit **(M)** markiert.
 - Immer verschlüsselt gespeichert und immer Ende-zu-Ende verschlüsselt übertragen **(M)**.
 - Zugriff von überall: Server im Docker hinter Caddy **(M)**.
 - Mehrere Nutzer: Familie, Partner, geteilte Ordner **(M)**.
-- Native Rust-Clients für macOS, Windows, Linux, iOS, Android **(M)**, dazu ein Webinterface **(M)**.
+- Native Rust-Apps für iOS und Android **(M)**. Am Computer läuft alles übers Webinterface **(M)**,
+  eine Desktop-App gibt es nicht (Entscheidung 14.12.; die GPUI-App aus PR #1 wurde wieder entfernt).
 - Erkennung läuft auf dem Server ohne KI **(M)**. KI ist optional: lokal (OpenAI-kompatibel, z. B. llama.cpp)
   oder extern (Anthropic, OpenAI …) nur mit deutlicher Warnung **(M)**.
 - Eingang: Handy-Scan, Upload, NAS-Ordner, Scanner, UwUMail (Knopf + automatisch) **(M)**.
@@ -82,12 +83,11 @@ crates/
   uwudocs-agent       Eingangs-Agent (NAS-Ordner, Scanner, UwUMail)
   uwudocs-wasm        Transport aus core/crypto für die Weboberfläche (wasm-bindgen)
 apps/
-  desktop             GPUI über uwu-gpui (UwUSuite-Design) – macOS, Windows, Linux
   mobile              Slint – iOS, Android; Kamera-Scan über VisionKit / ML Kit
 web/                  Vite/React + @uwusuite/design, Kern als WASM; auch Admin
 ```
 
-Mobil-Toolkit: GPUI läuft nicht auf iOS/Android. Slint läuft dort (iOS seit 1.12, Safe Area
+Mobil-Toolkit: Slint läuft auf iOS/Android (iOS seit 1.12, Safe Area
 seit 1.15), bleibt Rust und teilt sich den Kern. Die Dokumentenkamera braucht dünnen
 nativen Kleber (Swift/Kotlin), das Scannen selbst können die Systeme am besten.
 
@@ -102,8 +102,7 @@ mit Erkennung, später.
 
 1. **M1 Kern + Server:** Crypto-Crate mit Tests, Server mit eigenen Konten, Ordnern,
    Upload/Download von Chiffretext, Docker-Image, CI.
-2. **M2 Erkennung + Desktop-App:** OCR und Erkennung ohne KI auf dem Server; Desktop-App mit
-   Anmelden, Ordnern, Upload, Ansicht, Suche.
+2. **M2 Erkennung:** OCR und Erkennung ohne KI auf dem Server.
 3. **M3 Papra-Import:** Export aus Papra (API) → verschlüsselt in UwUDocs.
 4. **M4 Teilen + Familie:** Einladungen, geteilte Ordner, Schlüsselrotation; UwUAuth-Login.
 5. **M5 Mobil:** Slint-App mit Kamera-Scan, lokale Erinnerungen.
@@ -118,10 +117,6 @@ Später: Erstattungs-Tracking (Krankenkasse/PKV).
 - Login-Sperre zählt bisher nur pro Name: Wer den Namen kennt, kann das Konto bis zu 1 h am Stück
   sperren (der Wiederherstellungsschlüssel hebt die Sperre auf). Mit der Caddy-Einrichtung auch pro
   Absender-IP zählen (Header vom vertrauten Proxy).
-- Desktop-App (`apps/desktop`, Stand 14.12.): Verbinden mit Schlüssel-Pin, erstes Konto, Anmelden,
-  Wiederherstellen, Dokumente hochladen (Knopf/Ziehen), öffnen, speichern, löschen, Filter nach
-  Dateiname. Offen: Ordner, Suche im Inhalt (kommt mit der Erkennung), Paketierung/Releases,
-  Nyu-Posen eingebettet, Sitzung über einen Neustart der App hinweg.
 - Weboberfläche (`web/`, Stand 14.12.): vom Server unter `/` ausgeliefert (`UWUDOCS_WEB_DIR`, im
   Image `/web`), CSP nur 'self' + `wasm-unsafe-eval`. Versiegeln/Öffnen läuft in `uwudocs-wasm`
   (gleicher Rust-Code wie die Apps). Der Server-Schlüssel wird im Browser gepinnt (localStorage),

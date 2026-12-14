@@ -7,7 +7,6 @@ docs
 .env
 .env.*
 .claude/
-apps
 wt
 web/node_modules
 web/dist

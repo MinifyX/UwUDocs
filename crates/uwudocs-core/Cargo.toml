@@ -1,6 +1,6 @@
 [package]
 name = "uwudocs-core"
-description = "The UwUDocs client core shared by the desktop and mobile apps: the sealed API and its wire format."
+description = "The UwUDocs client core shared by the mobile apps and the web interface (via uwudocs-wasm): the sealed API and its wire format."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
