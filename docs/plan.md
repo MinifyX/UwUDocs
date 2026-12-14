@@ -105,7 +105,9 @@ mit Erkennung, später.
 2. **M2 Erkennung:** OCR und Erkennung ohne KI auf dem Server.
 3. **M3 Papra-Import:** Export aus Papra (API) → verschlüsselt in UwUDocs.
 4. **M4 Teilen + Familie:** Einladungen, geteilte Ordner, Schlüsselrotation; UwUAuth-Login.
-5. **M5 Mobil:** Slint-App mit Kamera-Scan, lokale Erinnerungen.
+5. **M5 Mobil:** Slint-App mit Kamera-Scan, lokale Erinnerungen. Stand: App für iOS und Android
+   (`apps/mobile`) mit Verbinden, Konto, Liste, Suche, Öffnen, Löschen, Upload und Scan; offen sind
+   lokale Erinnerungen und der Scan-Test auf einem echten iPhone.
 6. **M6 Web:** WASM-Kern + Weboberfläche + Admin.
 7. **M7 Eingangs-Agent:** NAS-Ordner, Scanner; UwUMail-Knopf + Mail als Dokument.
 8. **M8 Extras:** Steuer-Export Krankheitskosten, optionale KI, Server-Erinnerungen.
