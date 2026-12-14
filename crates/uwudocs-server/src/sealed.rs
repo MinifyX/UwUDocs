@@ -1,8 +1,7 @@
 //! The one door for the API: `POST /api/sealed` carries a whole HPKE-sealed request (method, path,
 //! headers, body). It is opened, run against the inner API router and the reply is sealed back.
 //!
-//! Plaintext framing in both directions: 4-byte big-endian length of a JSON head, the head, then
-//! the body bytes.
+//! Plaintext framing: `uwudocs_core::wire`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -11,7 +10,6 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
 use crate::{AppState, now};
@@ -54,32 +52,7 @@ impl SeenRequests {
 /// Only these request headers are passed on to the API.
 const PASSED_HEADERS: &[&str] = &["authorization", "content-type", "x-filename"];
 
-#[derive(Serialize, Deserialize)]
-pub struct RequestHead {
-    pub method: String,
-    pub path: String,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
-    /// Unix seconds when the app sealed it.
-    pub ts: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ResponseHead {
-    pub status: u16,
-    pub headers: HashMap<String, String>,
-}
-
-pub fn frame(head: &[u8], body: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(head.len()).expect("head under 4 GiB");
-    [&len.to_be_bytes()[..], head, body].concat()
-}
-
-pub fn unframe(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    let len = usize::try_from(u32::from_be_bytes(data.get(..4)?.try_into().ok()?)).ok()?;
-    let head = data.get(4..4 + len)?;
-    Some((head, &data[4 + len..]))
-}
+pub use uwudocs_core::wire::{RequestHead, ResponseHead, frame, unframe};
 
 fn bad(msg: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, msg).into_response()

@@ -1,0 +1,35 @@
+[package]
+name = "uwudocs-desktop"
+description = "UwUDocs for macOS, Windows and Linux (GPUI)"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "uwudocs"
+path = "src/main.rs"
+
+# Its own workspace: GPUI is heavy, and the server's CI should not build it.
+[workspace]
+
+[dependencies]
+# Pinned exactly like UwUSuite-Design: GPUI is pre-1.0. Updates are deliberate.
+gpui-kit = "=0.13.0"
+uwu-gpui = { git = "https://github.com/MinifyX/UwUSuite-Design", tag = "v2.4.0" }
+uwudocs-core = { path = "../../crates/uwudocs-core" }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 getrandom = "0.4"
+uwudocs-core = { path = "../uwudocs-core", default-features = false }
 uwudocs-crypto = { path = "../uwudocs-crypto" }
 uwudocs-recognize = { path = "../uwudocs-recognize" }
 axum.workspace = true
@@ -21,6 +22,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The apps' client against the real server, over a socket.
+uwudocs-core = { path = "../uwudocs-core" }
 tempfile.workspace = true
 tower.workspace = true
 

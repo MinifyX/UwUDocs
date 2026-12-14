@@ -117,4 +117,7 @@ Später: Erstattungs-Tracking (Krankenkasse/PKV).
 - Login-Sperre zählt bisher nur pro Name: Wer den Namen kennt, kann das Konto bis zu 1 h am Stück
   sperren (der Wiederherstellungsschlüssel hebt die Sperre auf). Mit der Caddy-Einrichtung auch pro
   Absender-IP zählen (Header vom vertrauten Proxy).
-- Die App muss den Server-Schlüssel beim ersten Kontakt pinnen und unversiegelte Antworten ablehnen.
+- Desktop-App (`apps/desktop`, Stand 14.12.): Verbinden mit Schlüssel-Pin, erstes Konto, Anmelden,
+  Wiederherstellen, Dokumente hochladen (Knopf/Ziehen), öffnen, speichern, löschen, Filter nach
+  Dateiname. Offen: Ordner, Suche im Inhalt (kommt mit der Erkennung), Paketierung/Releases,
+  Nyu-Posen eingebettet, Sitzung über einen Neustart der App hinweg.
