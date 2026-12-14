@@ -5,12 +5,24 @@ use std::path::Path;
 use rusqlite::Connection;
 
 const MIGRATIONS: &[&str] = &[
-    // 1: accounts. Key material arrives with the crypto crate (M1, next step).
+    // 1: accounts. The data key exists only wrapped: under the password and under the recovery key.
+    // Unwrapping it with the password is also the login check, so there is no separate hash.
     "CREATE TABLE users (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        key_by_password TEXT NOT NULL,
+        key_by_recovery BLOB NOT NULL,
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
-    ) STRICT;",
+    ) STRICT;
+    CREATE TABLE documents (
+        id TEXT PRIMARY KEY,
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        size INTEGER NOT NULL,
+        meta BLOB NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) STRICT;
+    CREATE INDEX documents_owner ON documents(owner, created_at);",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

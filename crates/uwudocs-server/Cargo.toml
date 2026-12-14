@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+getrandom = "0.4"
+uwudocs-crypto = { path = "../uwudocs-crypto" }
 axum.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -1,28 +1,69 @@
-//! UwUDocs server: HTTP API over an SQLite database in the data directory.
+//! UwUDocs server: HTTP API over an SQLite database and encrypted files in the data directory.
 
+pub mod accounts;
 pub mod db;
+pub mod documents;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::{Json, Router, extract::State, routing::get};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router, extract::State};
 use serde_json::{Value, json};
+use uwudocs_crypto::{KdfParams, Key};
+
+/// A logged-in session: whose it is and the unlocked data key, held only in memory.
+pub struct Session {
+    pub user_id: i64,
+    pub data_key: Key,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
+    pub data_dir: PathBuf,
+    // shortcut: sessions live in memory with no expiry, so a restart logs everybody out; add
+    // idle expiry with the session work in M1.
+    pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    pub kdf: KdfParams,
 }
 
 impl AppState {
-    pub fn open(data_dir: &std::path::Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir.join("blobs"))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
-        Ok(Self { db: Arc::new(Mutex::new(conn)) })
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            data_dir: data_dir.to_owned(),
+            sessions: Arc::default(),
+            kdf: KdfParams::DEFAULT,
+        })
+    }
+
+    fn session(&self, headers: &HeaderMap) -> Result<Arc<Session>, ApiError> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(ApiError::Unauthorized)?;
+        self.sessions.lock().expect("sessions lock").get(token).cloned().ok_or(ApiError::Unauthorized)
     }
 }
 
 pub fn app(state: AppState) -> Router {
-    Router::new().route("/healthz", get(health)).with_state(state)
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/api/setup", post(accounts::setup))
+        .route("/api/login", post(accounts::login))
+        .route("/api/logout", post(accounts::logout))
+        .route("/api/recover", post(accounts::recover))
+        .route("/api/documents", get(documents::list).post(documents::upload))
+        .route("/api/documents/{id}", get(documents::download).delete(documents::delete))
+        .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD))
+        .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -32,4 +73,41 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("UWUDOCS_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from)
+}
+
+pub fn random_token() -> String {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("system random number generator");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    Unauthorized,
+    NotFound,
+    Conflict(&'static str),
+    BadRequest(&'static str),
+    Internal(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found"),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Internal(e) => {
+                tracing::error!("{e:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            }
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
 }
