@@ -86,13 +86,20 @@ component LinkButton inherits Rectangle {
     accessible-role: AccessibleRole.button;
     accessible-label: text;
     accessible-action-default => { root.clicked(); }
-    Text {
+    min-width: label.preferred-width;
+    label := Text {
+        x: 0;
         text: root.text;
         font-size: Type.body;
         color: Tokens.accent-ink;
+        vertical-alignment: center;
         accessible-role: AccessibleRole.none;
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea {
+        x: 0;
+        width: label.preferred-width;
+        clicked => { root.clicked(); }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -139,6 +146,8 @@ export component AppWindow inherits Window {
     property <bool> phone: root.width < 600px;
     property <length> top: root.safe-area-insets.top;
     property <length> bottom: root.safe-area-insets.bottom;
+    // The part of the window the on-screen keyboard covers; forms end above it.
+    property <length> keyboard: root.virtual-keyboard-size.height > 0 ? max(0px, root.height - root.virtual-keyboard-position.y) : 0px;
     property <int> chosen: -1;
 
     init => {
@@ -180,6 +189,8 @@ export component AppWindow inherits Window {
             error: root.error;
             top: root.top;
             bottom: root.bottom;
+            y: 0;
+            height: root.height - root.keyboard;
             server-field := TextField {
                 label: "Server-Adresse";
                 placeholder: "https://docs.example.com";
@@ -202,6 +213,8 @@ export component AppWindow inherits Window {
             error: root.error;
             top: root.top;
             bottom: root.bottom;
+            y: 0;
+            height: root.height - root.keyboard;
             login-name := TextField {
                 label: "Name";
                 text <=> root.name;
@@ -243,6 +256,8 @@ export component AppWindow inherits Window {
             error: root.error;
             top: root.top;
             bottom: root.bottom;
+            y: 0;
+            height: root.height - root.keyboard;
             setup-code := TextField { label: "Einrichtungscode"; }
             TextField { label: "Name"; text <=> root.name; }
             setup-password := TextField {
@@ -273,6 +288,8 @@ export component AppWindow inherits Window {
             lead: "Schreib ihn auf oder druck ihn aus und bewahr ihn sicher auf. Er wird nur dieses eine Mal angezeigt. Ohne Passwort und ohne diesen Schlüssel kommt niemand mehr an deine Dokumente, auch kein Admin.";
             top: root.top;
             bottom: root.bottom;
+            y: 0;
+            height: root.height - root.keyboard;
             Rectangle {
                 border-radius: Tokens.radius-card;
                 background: Tokens.surface;
@@ -303,6 +320,8 @@ export component AppWindow inherits Window {
             error: root.error;
             top: root.top;
             bottom: root.bottom;
+            y: 0;
+            height: root.height - root.keyboard;
             TextField { label: "Name"; text <=> root.name; }
             recover-key := TextField { label: "Wiederherstellungsschlüssel"; }
             recover-password := TextField {

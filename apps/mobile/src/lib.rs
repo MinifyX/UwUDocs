@@ -254,7 +254,7 @@ fn signed_in(
                         }
                         None => ui.set_page(Page::Documents),
                     }
-                    refresh();
+                    refresh_later();
                 }
                 Err(err) => ui.set_error(err.to_string().into()),
             }
@@ -266,6 +266,11 @@ fn save(app: &App) {
     if let Err(err) = app.settings.save(&app.dir) {
         platform::log(&format!("settings: {err}"));
     }
+}
+
+/// `refresh` from inside `with_app` (a callback's result), once the state is free again.
+fn refresh_later() {
+    let _ = slint::invoke_from_event_loop(refresh);
 }
 
 fn refresh() {
@@ -373,7 +378,7 @@ fn delete_document(index: i32) {
         |_, ui, result| match result {
             Ok(name) => {
                 toast(ui, &format!("„{name}“ gelöscht"), false);
-                refresh();
+                refresh_later();
             }
             Err(err) => failed(ui, &err),
         },
@@ -468,7 +473,7 @@ fn upload(typed: String) {
             match result {
                 Ok(name) => {
                     toast(ui, &format!("„{name}“ hochgeladen"), false);
-                    refresh();
+                    refresh_later();
                 }
                 Err(err) => failed(ui, &err),
             }
