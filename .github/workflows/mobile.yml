@@ -27,7 +27,7 @@ defaults:
 jobs:
   apple:
     name: Tests + iOS
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       # The repository uses SHA-256 object IDs, which actions/checkout cannot fetch yet.
       - name: Checkout
