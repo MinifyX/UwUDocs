@@ -4,6 +4,8 @@
 //! the password (Argon2id), once under the printed recovery key. Documents are encrypted with the
 //! data key in chunks (STREAM construction over XChaCha20-Poly1305), metadata in one piece.
 
+pub mod transport;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};

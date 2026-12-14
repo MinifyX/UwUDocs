@@ -4,6 +4,8 @@ use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uwudocs_crypto::KdfParams;
+use uwudocs_crypto::transport::{ResponseKey, seal_request};
+use uwudocs_server::sealed::{RequestHead, ResponseHead, frame, unframe};
 use uwudocs_server::{AppState, app};
 
 struct T {
@@ -19,10 +21,33 @@ fn setup() -> T {
     T { app: app(st), data: dir.path().to_owned(), _dir: dir }
 }
 
+/// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
 async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
-    let res = t.app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    (status, to_bytes(res.into_body(), 1 << 24).await.unwrap().to_vec())
+    let (wire, rk) = seal(t, req).await;
+    let res = t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(wire)).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "sealed door");
+    let sealed = to_bytes(res.into_body(), 1 << 26).await.unwrap();
+    let plain = rk.open(&sealed).unwrap();
+    let (head, body) = unframe(&plain).unwrap();
+    let head: ResponseHead = serde_json::from_slice(head).unwrap();
+    (StatusCode::from_u16(head.status).unwrap(), body.to_vec())
+}
+
+async fn seal(t: &T, req: Request<Body>) -> (Vec<u8>, ResponseKey) {
+    let res = t.app.clone().oneshot(Request::get("/api/server-key").body(Body::empty()).unwrap()).await.unwrap();
+    let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+    let pk: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&v["public_key"].as_str().unwrap()[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let (parts, body) = req.into_parts();
+    let head = RequestHead {
+        method: parts.method.to_string(),
+        path: parts.uri.to_string(),
+        headers: parts.headers.iter().map(|(n, v)| (n.to_string(), v.to_str().unwrap().to_owned())).collect(),
+        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64,
+    };
+    let body = to_bytes(body, 1 << 26).await.unwrap();
+    seal_request(&pk, &frame(&serde_json::to_vec(&head).unwrap(), &body)).unwrap()
 }
 
 async fn post_json(t: &T, path: &str, body: Value) -> (StatusCode, Value) {
@@ -121,4 +146,19 @@ async fn recovery_key_sets_new_password_and_keeps_documents() {
     let (_, b) = call(&t, authed("GET", "/api/documents", &new).body(Body::empty()).unwrap()).await;
     let list: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(list["documents"][0]["filename"], "a.txt");
+}
+
+#[tokio::test]
+async fn api_is_only_reachable_sealed_and_once() {
+    let t = setup();
+    let res = t.app.clone().oneshot(Request::get("/api/documents").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "no plaintext API");
+
+    let (wire, _) = seal(&t, Request::post("/api/login").body(Body::from("{}")).unwrap()).await;
+    let send = |w: Vec<u8>| t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(w)).unwrap());
+    assert_eq!(send(wire.clone()).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send(wire.clone()).await.unwrap().status(), StatusCode::BAD_REQUEST, "replay");
+    let mut flipped = wire;
+    flipped[40] ^= 1;
+    assert_eq!(send(flipped).await.unwrap().status(), StatusCode::BAD_REQUEST, "tampered");
 }

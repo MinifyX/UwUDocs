@@ -13,3 +13,4 @@ data-encoding = "2"
 getrandom = "0.4"
 serde = { workspace = true }
 zeroize = { version = "1", features = ["derive"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "hkdfsha2", "chacha"] }

@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod db;
 pub mod documents;
+pub mod sealed;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, extract::State};
 use serde_json::{Value, json};
+use uwudocs_crypto::transport::ServerKey;
 use uwudocs_crypto::{KdfParams, Key};
 
 /// A logged-in session: whose it is and the unlocked data key, held only in memory.
@@ -29,13 +31,19 @@ pub struct AppState {
     // idle expiry with the session work in M1.
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     pub kdf: KdfParams,
+    pub transport: Arc<ServerKey>,
+    /// Encapsulated keys of recent sealed requests, against replays.
+    pub seen_requests: Arc<Mutex<HashMap<[u8; 32], i64>>>,
 }
 
 impl AppState {
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data_dir.join("blobs"))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
+        let transport = Arc::new(load_or_create_server_key(&data_dir.join("server-key"))?);
         Ok(Self {
+            transport,
+            seen_requests: Arc::default(),
             db: Arc::new(Mutex::new(conn)),
             data_dir: data_dir.to_owned(),
             sessions: Arc::default(),
@@ -53,9 +61,42 @@ impl AppState {
     }
 }
 
+/// What the server exposes: health, its transport public key, and the sealed API door.
 pub fn app(state: AppState) -> Router {
+    let inner = api(state.clone());
     Router::new()
         .route("/healthz", get(health))
+        .route("/api/server-key", get(server_key))
+        .with_state(state.clone())
+        .route("/api/sealed", post(sealed::handle))
+        .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD + 64 * 1024))
+        .with_state((state, inner))
+}
+
+async fn server_key(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "public_key": hex(&state.transport.public_bytes()) }))
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn load_or_create_server_key(path: &Path) -> anyhow::Result<ServerKey> {
+    if let Ok(bytes) = std::fs::read(path) {
+        return ServerKey::from_secret_bytes(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+    }
+    let key = ServerKey::generate();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    std::io::Write::write_all(&mut opts.open(path)?, &key.secret_bytes())?;
+    Ok(key)
+}
+
+/// The API itself. Only reachable through `/api/sealed`.
+fn api(state: AppState) -> Router {
+    Router::new()
         .route("/api/setup", post(accounts::setup))
         .route("/api/login", post(accounts::login))
         .route("/api/logout", post(accounts::logout))
@@ -78,7 +119,7 @@ pub fn data_dir() -> PathBuf {
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).expect("system random number generator");
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    hex(&b)
 }
 
 #[derive(Debug)]
