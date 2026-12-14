@@ -28,6 +28,11 @@ slint = { version = "1.19", default-features = false, features = ["backend-defau
 
 # VisionKit's document camera, Quick Look and the document picker (src/platform/ios.rs).
 [target.'cfg(target_os = "ios")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+objc2-ui-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
 
 # ML Kit's document scanner, the file picker and ACTION_VIEW through the activity (src/platform/android.rs).
 [target.'cfg(target_os = "android")'.dependencies]
