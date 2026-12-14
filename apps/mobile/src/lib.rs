@@ -418,7 +418,12 @@ fn prepare(found: Incoming, now: i64) -> Result<Pending, String> {
             };
             let content_type =
                 if content_type.is_empty() { files::content_type(&name).to_owned() } else { content_type };
-            Pending { bytes, content_type, extension, fallback: if stem.is_empty() { files::scan_name(now) } else { stem } }
+            Pending {
+                bytes,
+                content_type,
+                extension,
+                fallback: if stem.is_empty() { files::scan_name(now) } else { stem },
+            }
         }
     };
     if pending.bytes.is_empty() {
@@ -502,7 +507,10 @@ mod tests {
     fn prepares_files_and_scans() {
         let file = Incoming::File { name: "Rechnung.pdf".into(), content_type: String::new(), bytes: vec![1] };
         let p = prepare(file, 0).unwrap();
-        assert_eq!((p.fallback.as_str(), p.extension.as_str(), p.content_type.as_str()), ("Rechnung", "pdf", "application/pdf"));
+        assert_eq!(
+            (p.fallback.as_str(), p.extension.as_str(), p.content_type.as_str()),
+            ("Rechnung", "pdf", "application/pdf")
+        );
 
         let empty = Incoming::File { name: "a.pdf".into(), content_type: "application/pdf".into(), bytes: vec![] };
         assert_eq!(prepare(empty, 0).err().unwrap(), "Die Datei ist leer.");
