@@ -1,12 +1,29 @@
 # syntax=docker/dockerfile:1.7
 FROM rust:1-slim-trixie AS build
 WORKDIR /src
+# wasm-bindgen-cli at the version crates/uwudocs-wasm pins, for the web interface's crypto.
+ADD --checksum=sha256:9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f \
+    https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz /tmp/wasm-bindgen.tgz
+RUN tar xzf /tmp/wasm-bindgen.tgz -C /usr/local/bin --strip-components 1 wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     touch crates/*/src/lib.rs crates/*/src/main.rs; \
-    cargo build --release --locked -p uwudocs-server \
- && cp target/release/uwudocs-server /usr/local/bin/uwudocs-server
+    rustup target add wasm32-unknown-unknown \
+ && cargo build --release --locked -p uwudocs-server \
+ && cp target/release/uwudocs-server /usr/local/bin/uwudocs-server \
+ && CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --locked --target wasm32-unknown-unknown -p uwudocs-wasm \
+ && wasm-bindgen --target web --out-dir /wasm target/wasm32-unknown-unknown/release/uwudocs_wasm.wasm
+
+# The web interface (web/), with the WebAssembly from above.
+FROM node:24-trixie-slim AS web
+WORKDIR /web
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    corepack enable && pnpm install --frozen-lockfile
+COPY web/ ./
+COPY --from=build /wasm src/wasm
+RUN pnpm build
 
 # Tesseract (German + English) and Poppler's pdftotext/pdftoppm, with the libraries they need that
 # distroless lacks, gathered under /tools at their real paths. Same approach as UwUMail Server.
@@ -35,8 +52,9 @@ FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f
 COPY --from=prep /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-server
 COPY --from=prep --chown=10001:10001 /data /data
 COPY --from=tools /tools/ /
+COPY --from=web /web/dist /web
 USER 10001:10001
-ENV UWUDOCS_DATA_DIR=/data HOME=/data
+ENV UWUDOCS_DATA_DIR=/data HOME=/data UWUDOCS_WEB_DIR=/web
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s CMD ["/usr/local/bin/uwudocs-server", "health"]

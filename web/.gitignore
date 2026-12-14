@@ -1,0 +1,5 @@
+node_modules/
+dist/
+# Built by `pnpm wasm` from crates/uwudocs-wasm.
+src/wasm/
+.env.local

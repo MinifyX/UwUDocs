@@ -55,6 +55,8 @@ pub struct AppState {
     pub processing: Arc<tokio::sync::Semaphore>,
     /// One-time code for creating the first account, printed to the log while there is none.
     pub setup_code: String,
+    /// The built web interface (`web/dist`), served at `/` (UWUDOCS_WEB_DIR). None: API only.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -84,6 +86,7 @@ impl AppState {
             data_dir: data_dir.to_owned(),
             sessions: Arc::default(),
             kdf: KdfParams::DEFAULT,
+            web_dir: std::env::var_os("UWUDOCS_WEB_DIR").map(PathBuf::from),
         })
     }
 
@@ -103,16 +106,40 @@ impl AppState {
     }
 }
 
-/// What the server exposes: health, its transport public key, and the sealed API door.
+/// What the server exposes: health, its transport public key, the sealed API door and the web
+/// interface.
 pub fn app(state: AppState) -> Router {
     let inner = api(state.clone());
-    Router::new()
+    let web_dir = state.web_dir.clone();
+    let router = Router::new()
         .route("/healthz", get(health))
         .route("/api/server-key", get(server_key))
         .with_state(state.clone())
         .route("/api/sealed", post(sealed::handle))
         .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD + 64 * 1024))
-        .with_state((state, inner))
+        .with_state((state, inner));
+    match web_dir {
+        Some(dir) => router.fallback_service(web(&dir)),
+        None => router,
+    }
+}
+
+/// Only the page's own files; WebAssembly for the sealed transport; blob: for opened documents.
+const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+    frame-ancestors 'none'";
+
+/// The single-page web interface: its files, and index.html for every other path.
+fn web(dir: &Path) -> Router {
+    use axum::http::HeaderValue;
+    use tower_http::set_header::SetResponseHeaderLayer as Set;
+    let files =
+        tower_http::services::ServeDir::new(dir).fallback(tower_http::services::ServeFile::new(dir.join("index.html")));
+    Router::new()
+        .fallback_service(files)
+        .layer(Set::overriding(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(WEB_CSP)))
+        .layer(Set::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(Set::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
 }
 
 async fn server_key(State(state): State<AppState>) -> Json<Value> {
