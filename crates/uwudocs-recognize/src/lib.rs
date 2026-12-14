@@ -1,0 +1,320 @@
+//! Recognising what a document is from its text, without AI: rules for German invoices,
+//! doctor's invoices (GOÄ) and doctor's reports. Ideas taken from paperless-ngx (matching by
+//! keywords) and invoice2data (fields by labelled patterns), written anew.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Invoice from a doctor, dentist or hospital.
+    MedicalInvoice,
+    /// Doctor's letter, findings, lab results.
+    MedicalReport,
+    Invoice,
+    Other,
+}
+
+/// What was recognised. Every field may be missing; amounts are in cents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fields {
+    pub kind: Option<Kind>,
+    pub title: Option<String>,
+    pub sender: Option<String>,
+    pub doctor: Option<String>,
+    /// ISO date (YYYY-MM-DD) the document was written.
+    pub date: Option<String>,
+    /// ISO date payment is due.
+    pub due: Option<String>,
+    pub total_cents: Option<i64>,
+    pub iban: Option<String>,
+    pub invoice_number: Option<String>,
+}
+
+fn re(s: &str) -> Regex {
+    Regex::new(s).expect("valid pattern")
+}
+
+static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})\s*(?:€|EUR\b)|(?:€|EUR)\s*(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})")
+});
+static TOTAL_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(gesamtbetrag|rechnungsbetrag|endbetrag|zu zahlen|zahlbetrag|gesamtsumme|summe|betrag)"));
+static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})\b"));
+static DATE_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(rechnungsdatum|datum|ausgestellt am|befunddatum|untersuchung am)"));
+static DUE_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(zahlbar bis|fällig (?:am|bis)|zahlungsziel|bitte bis|spätestens)"));
+static DUE_DAYS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:innerhalb|binnen)\s+(?:von\s+)?(\d{1,3})\s+tag"));
+static IBAN: LazyLock<Regex> = LazyLock::new(|| re(r"\b([A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}(?:\s?[A-Z0-9]{1,3})?)\b"));
+static INVOICE_NO: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:rechnungs-?\s?(?:nr|nummer)|rechnung\s+nr|re-?nr|beleg-?nr)\.?\s*:?\s*([A-Z0-9][A-Z0-9/\-]{2,30})")
+});
+static DOCTOR: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"\b((?:Prof\.[ \t]*)?Dr\.[ \t]*(?:med\.[ \t]*(?:dent\.[ \t]*)?|rer\.[ \t]*nat\.[ \t]*)?(?:[A-ZÄÖÜ][a-zäöüß]+[ \t-]){0,2}[A-ZÄÖÜ][a-zäöüß]+)",
+    )
+});
+
+const MEDICAL_INVOICE_WORDS: &[&str] =
+    &["goä", "goz", "gebührenziffer", "gebührenordnung", "liquidation", "privatrechnung", "steigerungssatz", "faktor"];
+const MEDICAL_WORDS: &[&str] =
+    &["praxis", "dr. med", "arzt", "ärztin", "klinik", "krankenhaus", "zahnarzt", "patient", "behandlung", "labor"];
+const REPORT_WORDS: &[&str] = &[
+    "befund",
+    "diagnose",
+    "arztbrief",
+    "anamnese",
+    "therapie",
+    "epikrise",
+    "beurteilung",
+    "untersuchung",
+    "kollege",
+    "kollegin",
+    "laborwerte",
+];
+const INVOICE_WORDS: &[&str] = &["rechnung", "rechnungsnummer", "gesamtbetrag", "zahlbar", "iban", "mwst", "ust"];
+
+fn count(text: &str, words: &[&str]) -> usize {
+    words.iter().filter(|w| text.contains(*w)).count()
+}
+
+pub fn recognize(text: &str) -> Fields {
+    let lower = text.to_lowercase();
+    let medical = count(&lower, MEDICAL_WORDS);
+    let invoice = count(&lower, INVOICE_WORDS);
+    let report = count(&lower, REPORT_WORDS);
+    let kind = if count(&lower, MEDICAL_INVOICE_WORDS) > 0 || (medical > 0 && invoice >= 2) {
+        Kind::MedicalInvoice
+    } else if medical > 0 && report >= 2 {
+        Kind::MedicalReport
+    } else if invoice >= 2 {
+        Kind::Invoice
+    } else {
+        Kind::Other
+    };
+
+    let date = labelled_date(text, &DATE_LABEL).or_else(|| DATE.captures_iter(text).find_map(|c| iso(&c)));
+    let due = labelled_date(text, &DUE_LABEL).or_else(|| {
+        let days: i64 = DUE_DAYS.captures(text)?.get(1)?.as_str().parse().ok()?;
+        add_days(date.as_deref()?, days)
+    });
+    let sender = sender(text);
+    let doctor = DOCTOR.captures(text).map(|c| c[1].split_whitespace().collect::<Vec<_>>().join(" "));
+    let mut f = Fields {
+        kind: Some(kind),
+        sender,
+        doctor,
+        date,
+        due: if matches!(kind, Kind::Invoice | Kind::MedicalInvoice) { due } else { None },
+        total_cents: total(text),
+        iban: IBAN.captures_iter(text).map(|c| c[1].replace(' ', "")).find(|i| iban_valid(i)),
+        invoice_number: INVOICE_NO
+            .captures(text)
+            .map(|c| c[1].to_owned())
+            .filter(|n| n.chars().any(|ch| ch.is_ascii_digit())),
+        title: None,
+    };
+    f.title = Some(title(&f));
+    f
+}
+
+fn title(f: &Fields) -> String {
+    let kind = match f.kind {
+        Some(Kind::MedicalInvoice) => "Arztrechnung",
+        Some(Kind::MedicalReport) => "Arztbericht",
+        Some(Kind::Invoice) => "Rechnung",
+        _ => "Dokument",
+    };
+    let who = f.doctor.as_deref().or(f.sender.as_deref());
+    let mut t = kind.to_owned();
+    if let Some(w) = who {
+        t.push(' ');
+        t.push_str(w);
+    }
+    if let Some(d) = &f.date {
+        t.push_str(" vom ");
+        t.push_str(&german_date(d));
+    }
+    t
+}
+
+fn german_date(iso: &str) -> String {
+    let p: Vec<&str> = iso.split('-').collect();
+    format!("{}.{}.{}", p[2], p[1], p[0])
+}
+
+/// First line with letters that is not a label or a date: usually the letterhead.
+fn sender(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 3 && l.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+        .find(|l| !DATE.is_match(l) && !l.to_lowercase().starts_with("seite") && !l.to_lowercase().contains("rechnung"))
+        .map(|l| l.chars().take(80).collect())
+}
+
+fn iso(c: &regex::Captures) -> Option<String> {
+    let d: u32 = c[1].parse().ok()?;
+    let m: u32 = c[2].parse().ok()?;
+    let mut y: u32 = c[3].parse().ok()?;
+    if y < 100 {
+        y += 2000;
+    }
+    (1..=31).contains(&d).then_some(())?;
+    (1..=12).contains(&m).then_some(())?;
+    (1990..=2100).contains(&y).then_some(())?;
+    (d <= days_in_month(y, m)).then(|| format!("{y:04}-{m:02}-{d:02}"))
+}
+
+fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        2 if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn add_days(iso: &str, days: i64) -> Option<String> {
+    let p: Vec<u32> = iso.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let (mut y, mut m, mut d) = (p[0], p[1], p[2]);
+    for _ in 0..days.clamp(0, 366) {
+        d += 1;
+        if d > days_in_month(y, m) {
+            d = 1;
+            m += 1;
+            if m > 12 {
+                m = 1;
+                y += 1;
+            }
+        }
+    }
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// A date on the same line as the label, or on the next line.
+fn labelled_date(text: &str, label: &Regex) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(m) = label.find(line) {
+            let rest = &line[m.end()..];
+            let found = DATE.captures(rest).or_else(|| lines.get(i + 1).and_then(|l| DATE.captures(l)));
+            if let Some(d) = found.and_then(|c| iso(&c)) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn cents(c: &regex::Captures) -> Option<i64> {
+    let (euros, ct) = match (c.get(1), c.get(2), c.get(3), c.get(4)) {
+        (Some(e), Some(ct), _, _) | (_, _, Some(e), Some(ct)) => (e.as_str(), ct.as_str()),
+        _ => return None,
+    };
+    let euros: i64 = euros.replace('.', "").parse().ok()?;
+    euros.checked_mul(100)?.checked_add(ct.parse().ok()?)
+}
+
+/// The amount on a total line; otherwise the largest amount in the text.
+fn total(text: &str) -> Option<i64> {
+    let labelled = text
+        .lines()
+        .filter(|l| TOTAL_LABEL.is_match(l))
+        .filter_map(|l| AMOUNT.captures_iter(l).filter_map(|c| cents(&c)).last())
+        .max();
+    labelled.or_else(|| AMOUNT.captures_iter(text).filter_map(|c| cents(&c)).max())
+}
+
+/// ISO 13616 check digits (mod 97).
+fn iban_valid(iban: &str) -> bool {
+    if !(15..=34).contains(&iban.len()) || !iban.is_ascii() {
+        return false;
+    }
+    let rearranged = format!("{}{}", &iban[4..], &iban[..4]);
+    let mut rem: u32 = 0;
+    for ch in rearranged.chars() {
+        let v = match ch.to_digit(36) {
+            Some(v) => v,
+            None => return false,
+        };
+        for digit in v.to_string().chars() {
+            rem = (rem * 10 + digit.to_digit(10).expect("digit")) % 97;
+        }
+    }
+    rem == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOAE: &str = "Praxis Dr. med. Erika Musterfrau
+Fachärztin für Innere Medizin
+Musterstraße 1, 12345 Musterstadt
+
+Herrn Max Mustermann
+Rechnungsdatum: 03.11.2026
+Rechnungsnummer: R-2026/0815
+
+Privatrechnung nach GOÄ
+Ziffer 1  Beratung  Faktor 2,3  10,72 €
+Ziffer 5  Untersuchung  Faktor 2,3  10,72 €
+Gesamtbetrag: 1.021,44 €
+Bitte überweisen Sie den Betrag innerhalb von 30 Tagen auf
+IBAN DE89 3704 0044 0532 0130 00";
+
+    #[test]
+    fn medical_invoice() {
+        let f = recognize(GOAE);
+        assert_eq!(f.kind, Some(Kind::MedicalInvoice));
+        assert_eq!(f.doctor.as_deref(), Some("Dr. med. Erika Musterfrau"));
+        assert_eq!(f.date.as_deref(), Some("2026-11-03"));
+        assert_eq!(f.due.as_deref(), Some("2026-12-03"));
+        assert_eq!(f.total_cents, Some(102_144));
+        assert_eq!(f.iban.as_deref(), Some("DE89370400440532013000"));
+        assert_eq!(f.invoice_number.as_deref(), Some("R-2026/0815"));
+        assert_eq!(f.title.as_deref(), Some("Arztrechnung Dr. med. Erika Musterfrau vom 03.11.2026"));
+    }
+
+    #[test]
+    fn report_has_no_due_date() {
+        let f = recognize(
+            "Klinik am Beispielpark\nArztbrief\nDatum: 01.02.2026\nSehr geehrte Frau Kollegin,\nDiagnose: unauffällig\nBefund: o. B.\nTherapie: keine",
+        );
+        assert_eq!(f.kind, Some(Kind::MedicalReport));
+        assert_eq!(f.date.as_deref(), Some("2026-02-01"));
+        assert_eq!(f.due, None);
+        assert_eq!(f.sender.as_deref(), Some("Klinik am Beispielpark"));
+    }
+
+    #[test]
+    fn plain_invoice_with_due_label_and_euro_prefix() {
+        let f = recognize(
+            "Beispiel GmbH\nRechnung Nr. 4711\nDatum 15.12.2026\nSumme EUR 49,90\nZahlbar bis: 29.12.2026\nMwSt 19 %",
+        );
+        assert_eq!(f.kind, Some(Kind::Invoice));
+        assert_eq!(f.total_cents, Some(4990));
+        assert_eq!(f.due.as_deref(), Some("2026-12-29"));
+        assert_eq!(f.invoice_number.as_deref(), Some("4711"));
+    }
+
+    #[test]
+    fn rejects_bad_dates_and_ibans() {
+        let f = recognize("Notiz vom 31.02.2026\nIBAN DE00 3704 0044 0532 0130 00");
+        assert_eq!(f.kind, Some(Kind::Other));
+        assert_eq!(f.date, None);
+        assert_eq!(f.iban, None);
+        assert_eq!(recognize("").kind, Some(Kind::Other));
+    }
+
+    #[test]
+    fn month_end_and_huge_numbers() {
+        assert_eq!(add_days("2026-12-20", 30).as_deref(), Some("2027-01-19"));
+        assert_eq!(add_days("2028-02-28", 1).as_deref(), Some("2028-02-29"));
+        assert_eq!(total("Betrag 99999999999999999999,00 €"), None);
+    }
+}

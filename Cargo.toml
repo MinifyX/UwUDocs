@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/uwudocs-crypto", "crates/uwudocs-server"]
+members = ["crates/uwudocs-crypto", "crates/uwudocs-recognize", "crates/uwudocs-server"]
 
 [workspace.package]
 version = "0.1.0"
