@@ -118,13 +118,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
     });
     wire(&ui);
+    // Android's Back steps back inside the app first (`step-back` in app.slint).
+    #[cfg(target_os = "android")]
+    let _ = platform::BACK.set(Box::new(|| with_app(|_, ui| ui.invoke_step_back()).unwrap_or(false)));
     ui.run()?;
     APP.with(|cell| cell.borrow_mut().take());
     Ok(())
 }
 
 fn wire(ui: &AppWindow) {
-    ui.on_connect(|server| connect(server.to_string()));
+    ui.on_connect(|server, trust_new| connect(server.to_string(), trust_new));
     ui.on_login(|name, password| {
         let password = Zeroizing::new(password.to_string());
         signed_in(name.to_string(), move |client, name| client.login(name, &password).map(|()| None));
@@ -186,12 +189,12 @@ fn wire(ui: &AppWindow) {
 }
 
 /// The first contact: fetches and pins the server's key. The same address as before keeps the
-/// pinned key, so a changed key is refused.
-fn connect(server: String) {
+/// pinned key, so a changed key is refused, unless the person chose to trust the new one.
+fn connect(server: String, trust_new: bool) {
     let pinned = with_app(|app, ui| {
         ui.set_busy(true);
         ui.set_error(SharedString::new());
-        let same = normalized(&app.settings.server) == normalized(&server);
+        let same = !trust_new && normalized(&app.settings.server) == normalized(&server);
         (same && !app.settings.server_key.is_empty()).then(|| app.settings.server_key.clone())
     })
     .flatten();
@@ -206,9 +209,13 @@ fn connect(server: String) {
                     save(app);
                     ui.set_server(app.settings.server.clone().into());
                     app.client = Some(client);
+                    ui.set_key_changed(false);
                     ui.set_page(Page::Login);
                 }
-                Err(err) => ui.set_error(err.to_string().into()),
+                Err(err) => {
+                    ui.set_key_changed(err == uwudocs_core::Error::KeyChanged);
+                    ui.set_error(err.to_string().into());
+                }
             }
         },
     );
@@ -255,6 +262,12 @@ fn signed_in(
                         None => ui.set_page(Page::Documents),
                     }
                     refresh_later();
+                }
+                // Only the connect page can trust a new key.
+                Err(uwudocs_core::Error::KeyChanged) => {
+                    ui.set_key_changed(true);
+                    ui.set_error(uwudocs_core::Error::KeyChanged.to_string().into());
+                    ui.set_page(Page::Connect);
                 }
                 Err(err) => ui.set_error(err.to_string().into()),
             }

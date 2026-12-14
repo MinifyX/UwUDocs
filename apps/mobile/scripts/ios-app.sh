@@ -8,7 +8,8 @@
 # device:    signed for development with the first "Apple Development" identity and the profile
 #            in UWUDOCS_PROFILE (app.uwudocs), for `xcrun devicectl device install app`.
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+# A Cargo workspace of its own (apps/mobile).
+cd "$(dirname "$0")/.."
 what="${1:?simulator or device}"
 case "$what" in
 simulator) triple=aarch64-apple-ios-sim platform=iPhoneSimulator sdk=iphonesimulator ;;
@@ -22,7 +23,7 @@ min_os=17.0
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 
 export IPHONEOS_DEPLOYMENT_TARGET=$min_os
-cargo build -p uwudocs-mobile --bin uwudocs-mobile --release --target "$triple"
+cargo build --locked --bin uwudocs-mobile --release --target "$triple"
 
 app="$out/UwUDocs.app"
 rm -rf "$app"
@@ -31,7 +32,7 @@ cp "$target_dir/$triple/release/uwudocs-mobile" "$app/UwUDocs"
 
 # The Info.plist: what the app declares, its version, and what Xcode would add about the SDK.
 info="$app/Info.plist"
-cp apps/mobile/ios/Info.plist "$info"
+cp ios/Info.plist "$info"
 pb() { /usr/libexec/PlistBuddy -c "$1" "$info" >/dev/null; }
 pb "Set :CFBundleShortVersionString ${version%%-*}"
 pb "Set :CFBundleVersion ${UWUDOCS_BUILD:-1}"

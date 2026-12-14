@@ -11,7 +11,8 @@
 # Needs ANDROID_HOME (or ~/Library/Android/sdk) with NDK 30 or newer (the prebuilt Skia needs its
 # libc++), and a JDK 17+ (JAVA_HOME; Android Studio's jbr will do).
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+# A Cargo workspace of its own (apps/mobile).
+cd "$(dirname "$0")/.."
 kind="${1:-debug}"
 shift || true
 abis=("${@:-arm64-v8a}")
@@ -24,7 +25,7 @@ fi
 host="$(ls "$ndk/toolchains/llvm/prebuilt" | head -1)"
 llvm="$ndk/toolchains/llvm/prebuilt/$host/bin"
 api=29
-jni=apps/mobile/android/app/src/main/jniLibs
+jni=android/app/src/main/jniLibs
 rm -rf "$jni"
 
 for abi in "${abis[@]}"; do
@@ -40,7 +41,7 @@ for abi in "${abis[@]}"; do
     # Skia (prebuilt, through Slint's Android backend) needs libc++, from NDK 30 on
     # (__hash_memory); linked in statically, nothing extra goes into the APK.
     export "CARGO_TARGET_${upper}_RUSTFLAGS=-Clink-arg=-lc++_static -Clink-arg=-lc++abi"
-    cargo build -p uwudocs-mobile --lib --release --locked --target "$target"
+    cargo build --lib --release --locked --target "$target"
     mkdir -p "$jni/$abi"
     out="${CARGO_TARGET_DIR:-target}/$target/release/libuwudocs_mobile.so"
     "$llvm/llvm-strip" --strip-debug -o "$jni/$abi/libuwudocs_mobile.so" "$out"
@@ -48,7 +49,7 @@ done
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 export UWUDOCS_ANDROID_VERSION_NAME="${UWUDOCS_ANDROID_VERSION_NAME:-$version}"
-cd apps/mobile/android
+cd android
 case "$kind" in
     debug) ./gradlew --quiet assembleDebug && ls app/build/outputs/apk/debug/*.apk ;;
     release) ./gradlew --quiet assembleRelease && ls app/build/outputs/apk/release/*.apk ;;
