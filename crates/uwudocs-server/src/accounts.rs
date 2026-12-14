@@ -10,7 +10,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uwudocs_crypto::{Key, PasswordWrapped, RecoveryKey};
 
-use crate::{ApiError, AppState, Session, random_token};
+use crate::{ApiError, AppState, Session, now, random_token};
+
+/// Failed logins before an account name is locked, and the first lock; each further failure doubles it.
+const FREE_FAILURES: u32 = 5;
+const FIRST_LOCK_SECS: i64 = 60;
+const MAX_LOCK_SECS: i64 = 3600;
 
 const MIN_PASSWORD: usize = 12;
 
@@ -66,12 +71,18 @@ fn wrapped_key(st: &AppState, name: &str) -> Result<Option<(i64, PasswordWrapped
 
 fn start_session(st: &AppState, user_id: i64, data_key: Key) -> String {
     let token = random_token();
-    st.sessions.lock().expect("sessions lock").insert(token.clone(), Arc::new(Session { user_id, data_key }));
+    let session = Session { user_id, data_key, last_used: now().into() };
+    st.sessions.lock().expect("sessions lock").insert(token.clone(), Arc::new(session));
     token
 }
 
 pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Result<Json<Value>, ApiError> {
-    let found = wrapped_key(&st, c.name.trim())?;
+    let name = c.name.trim().to_owned();
+    if st.login_failures.lock().expect("failures lock").get(&name).is_some_and(|(_, until)| *until > now()) {
+        return Err(ApiError::TooManyAttempts);
+    }
+    let found = wrapped_key(&st, &name)?;
+    let _slot = st.kdf_slots.acquire().await?;
     let kdf = st.kdf;
     let unlocked = tokio::task::spawn_blocking(move || match found {
         Some((id, w)) => w.unwrap(c.password.as_bytes()).ok().map(|k| (id, k)),
@@ -83,7 +94,23 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
         }
     })
     .await?;
-    let (id, key) = unlocked.ok_or(ApiError::Unauthorized)?;
+    let mut failures = st.login_failures.lock().expect("failures lock");
+    let Some((id, key)) = unlocked else {
+        // Unknown names count too, so the lock does not reveal which names exist. Bounded, so
+        // guessing random names cannot fill memory: then only current locks are kept.
+        if failures.len() >= 10_000 {
+            let t = now();
+            failures.retain(|_, (_, until)| *until > t);
+        }
+        let f = failures.entry(name).or_insert((0, 0));
+        f.0 += 1;
+        if f.0 >= FREE_FAILURES {
+            f.1 = now() + (FIRST_LOCK_SECS << (f.0 - FREE_FAILURES).min(6)).min(MAX_LOCK_SECS);
+        }
+        return Err(ApiError::Unauthorized);
+    };
+    failures.remove(&name);
+    drop(failures);
     Ok(Json(json!({ "token": start_session(&st, id, key) })))
 }
 

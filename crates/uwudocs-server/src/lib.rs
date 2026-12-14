@@ -21,16 +21,23 @@ use uwudocs_crypto::{KdfParams, Key};
 pub struct Session {
     pub user_id: i64,
     pub data_key: Key,
+    /// Unix seconds of the last request; sessions idle longer than SESSION_IDLE_SECS end.
+    pub last_used: std::sync::atomic::AtomicI64,
 }
+
+pub const SESSION_IDLE_SECS: i64 = 24 * 3600;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub data_dir: PathBuf,
-    // shortcut: sessions live in memory with no expiry, so a restart logs everybody out; add
-    // idle expiry with the session work in M1.
+    // Sessions live in memory only (they hold unlocked keys): a restart logs everybody out.
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     pub kdf: KdfParams,
+    /// Failed logins per account name: (count, unix seconds until which logins are refused).
+    pub login_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    /// Password checks running at once; each takes about 19 MiB.
+    pub kdf_slots: Arc<tokio::sync::Semaphore>,
     pub transport: Arc<ServerKey>,
     /// Encapsulated keys of recent sealed requests, against replays.
     pub seen_requests: Arc<Mutex<HashMap<[u8; 32], i64>>>,
@@ -44,6 +51,8 @@ impl AppState {
         Ok(Self {
             transport,
             seen_requests: Arc::default(),
+            login_failures: Arc::default(),
+            kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
             data_dir: data_dir.to_owned(),
             sessions: Arc::default(),
@@ -57,7 +66,13 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
-        self.sessions.lock().expect("sessions lock").get(token).cloned().ok_or(ApiError::Unauthorized)
+        let now = now();
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let expired = |s: &Session| now - s.last_used.load(std::sync::atomic::Ordering::Relaxed) > SESSION_IDLE_SECS;
+        sessions.retain(|_, s| !expired(s));
+        let s = sessions.get(token).cloned().ok_or(ApiError::Unauthorized)?;
+        s.last_used.store(now, std::sync::atomic::Ordering::Relaxed);
+        Ok(s)
     }
 }
 
@@ -112,6 +127,12 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": schema.is_some(), "version": env!("CARGO_PKG_VERSION"), "schema": schema }))
 }
 
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 pub fn data_dir() -> PathBuf {
     std::env::var_os("UWUDOCS_DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from)
 }
@@ -125,6 +146,7 @@ pub fn random_token() -> String {
 #[derive(Debug)]
 pub enum ApiError {
     Unauthorized,
+    TooManyAttempts,
     NotFound,
     Conflict(&'static str),
     BadRequest(&'static str),
@@ -141,6 +163,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, msg) = match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            ApiError::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts, try again later"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found"),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),

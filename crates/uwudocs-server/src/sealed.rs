@@ -5,7 +5,6 @@
 //! the body bytes.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -15,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
-use crate::AppState;
+use crate::{AppState, now};
 
 /// How far a request's timestamp may be from the server clock; seen requests are remembered this long.
 const MAX_SKEW_SECS: i64 = 300;
@@ -47,10 +46,6 @@ pub fn unframe(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let len = usize::try_from(u32::from_be_bytes(data.get(..4)?.try_into().ok()?)).ok()?;
     let head = data.get(4..4 + len)?;
     Some((head, &data[4 + len..]))
-}
-
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn bad(msg: &'static str) -> Response {

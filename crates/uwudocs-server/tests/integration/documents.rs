@@ -162,3 +162,15 @@ async fn api_is_only_reachable_sealed_and_once() {
     flipped[40] ^= 1;
     assert_eq!(send(flipped).await.unwrap().status(), StatusCode::BAD_REQUEST, "tampered");
 }
+
+#[tokio::test]
+async fn repeated_wrong_passwords_lock_the_name() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW})).await;
+    for _ in 0..5 {
+        let (s, _) = post_json(&t, "/api/login", json!({"name": "mini", "password": "wrong password!!"})).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, _) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+}
