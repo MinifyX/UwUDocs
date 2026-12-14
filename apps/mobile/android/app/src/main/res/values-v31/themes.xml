@@ -1,0 +1,12 @@
+<resources>
+    <!-- Platform theme only: the Slint window draws everything itself. -->
+    <style name="Theme.UwUDocs" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:colorPrimary">@color/uwu_pink</item>
+        <item name="android:colorAccent">@color/uwu_pink</item>
+        <item name="android:windowBackground">@color/uwu_canvas</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+    </style>
+</resources>

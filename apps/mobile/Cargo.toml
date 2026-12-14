@@ -32,6 +32,7 @@ slint = { version = "1.19", default-features = false, features = ["backend-defau
 # ML Kit's document scanner, the file picker and ACTION_VIEW through the activity (src/platform/android.rs).
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06"] }
+jni = "0.21"
 
 [build-dependencies]
 slint-build = "1.19"
