@@ -111,3 +111,10 @@ mit Erkennung, später.
 8. **M8 Extras:** Steuer-Export Krankheitskosten, optionale KI, Server-Erinnerungen.
 
 Später: Erstattungs-Tracking (Krankenkasse/PKV).
+
+## Offene Punkte
+
+- Login-Sperre zählt bisher nur pro Name: Wer den Namen kennt, kann das Konto bis zu 1 h am Stück
+  sperren (der Wiederherstellungsschlüssel hebt die Sperre auf). Mit der Caddy-Einrichtung auch pro
+  Absender-IP zählen (Header vom vertrauten Proxy).
+- Die App muss den Server-Schlüssel beim ersten Kontakt pinnen und unversiegelte Antworten ablehnen.

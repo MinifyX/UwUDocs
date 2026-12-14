@@ -26,6 +26,8 @@ pub struct Session {
 }
 
 pub const SESSION_IDLE_SECS: i64 = 24 * 3600;
+/// 1 GiB for sealed requests in flight; an upload holds about three copies of its size.
+pub const MEMORY_BUDGET_KIB: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -40,17 +42,33 @@ pub struct AppState {
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     pub transport: Arc<ServerKey>,
     /// Encapsulated keys of recent sealed requests, against replays.
-    pub seen_requests: Arc<Mutex<HashMap<[u8; 32], i64>>>,
+    pub seen_requests: Arc<Mutex<sealed::SeenRequests>>,
+    /// Sealed requests older than this are refused: the replay memory starts empty on each start.
+    pub started_at: i64,
+    /// Bytes (in KiB) that sealed requests may hold in memory at once, against exhaustion.
+    pub memory_budget: Arc<tokio::sync::Semaphore>,
+    /// One-time code for creating the first account, printed to the log while there is none.
+    pub setup_code: String,
 }
 
 impl AppState {
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(data_dir.join("blobs"))?;
+        // 0700: the database holds password-wrapped keys, open to offline guessing if read.
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        dirs.create(data_dir.join("blobs"))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
         let transport = Arc::new(load_or_create_server_key(&data_dir.join("server-key"))?);
         Ok(Self {
             transport,
             seen_requests: Arc::default(),
+            started_at: now(),
+            memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
+            setup_code: random_token()[..16].to_owned(),
             login_failures: Arc::default(),
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
@@ -125,6 +143,10 @@ fn api(state: AppState) -> Router {
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let schema = state.db.lock().expect("db lock").query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok();
     Json(json!({ "ok": schema.is_some(), "version": env!("CARGO_PKG_VERSION"), "schema": schema }))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub fn now() -> i64 {

@@ -23,6 +23,11 @@ fn main() -> anyhow::Result<()> {
 async fn serve(listen: &str) -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let state = AppState::open(&data_dir())?;
+    let no_users: bool =
+        state.db.lock().expect("db lock").query_row("SELECT NOT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?;
+    if no_users {
+        tracing::warn!("no account yet: create the first one with setup code {}", state.setup_code);
+    }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!("listening on {listen}");
     axum::serve(listener, app(state))

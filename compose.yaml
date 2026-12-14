@@ -5,6 +5,7 @@ services:
     container_name: uwudocs
     restart: unless-stopped
     read_only: true
+    mem_limit: 2g
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:

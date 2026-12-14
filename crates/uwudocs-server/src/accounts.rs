@@ -18,23 +18,46 @@ const FIRST_LOCK_SECS: i64 = 60;
 const MAX_LOCK_SECS: i64 = 3600;
 
 const MIN_PASSWORD: usize = 12;
+/// Upper bounds before anything is looked up or hashed.
+const MAX_NAME: usize = 64;
+const MAX_PASSWORD: usize = 1024;
+/// Account names with recorded failures; when full, logins of new names wait.
+const MAX_TRACKED_NAMES: usize = 10_000;
 
 #[derive(Deserialize)]
 pub struct Credentials {
     name: String,
     password: String,
+    /// Only for setup: the one-time code the server printed to its log.
+    #[serde(default)]
+    setup_code: String,
+}
+
+fn check_lengths(name: &str, password: &str) -> Result<(), ApiError> {
+    if name.is_empty() || name.len() > MAX_NAME || password.len() > MAX_PASSWORD {
+        return Err(ApiError::BadRequest("name or password too long"));
+    }
+    Ok(())
 }
 
 /// Creates the first account, which becomes admin. Refused once any account exists.
 // shortcut: no invitations yet, so only one account; family accounts come with M4.
 pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Result<Json<Value>, ApiError> {
     let name = c.name.trim().to_owned();
-    if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest("name must be 1 to 64 characters"));
-    }
+    check_lengths(&name, &c.password)?;
     if c.password.chars().count() < MIN_PASSWORD {
         return Err(ApiError::BadRequest("password must have at least 12 characters"));
     }
+    let exists: bool =
+        st.db.lock().expect("db lock").query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?;
+    if exists {
+        return Err(ApiError::Conflict("already set up"));
+    }
+    // Whoever reaches a fresh server first must not become its admin: the code is in the log.
+    if !crate::constant_time_eq(c.setup_code.trim().as_bytes(), st.setup_code.as_bytes()) {
+        return Err(ApiError::Unauthorized);
+    }
+    let _slot = st.kdf_slots.acquire().await?;
     let kdf = st.kdf;
     let (wrapped, recovery, recovery_sealed) = tokio::task::spawn_blocking(move || {
         let data_key = Key::generate();
@@ -76,13 +99,35 @@ fn start_session(st: &AppState, user_id: i64, data_key: Key) -> String {
     token
 }
 
-pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Result<Json<Value>, ApiError> {
-    let name = c.name.trim().to_owned();
-    if st.login_failures.lock().expect("failures lock").get(&name).is_some_and(|(_, until)| *until > now()) {
+/// Counts a login attempt for `name` before the password is checked, so parallel guesses
+/// cannot slip past the lock. Undone by `login_succeeded`.
+fn reserve_attempt(st: &AppState, name: &str) -> Result<(), ApiError> {
+    let t = now();
+    let mut failures = st.login_failures.lock().expect("failures lock");
+    if failures.get(name).is_some_and(|(_, until)| *until > t) {
         return Err(ApiError::TooManyAttempts);
     }
-    let found = wrapped_key(&st, &name)?;
+    if failures.len() >= MAX_TRACKED_NAMES && !failures.contains_key(name) {
+        failures.retain(|_, (_, until)| *until > t);
+        if failures.len() >= MAX_TRACKED_NAMES {
+            return Err(ApiError::TooManyAttempts);
+        }
+    }
+    let f = failures.entry(name.to_owned()).or_insert((0, 0));
+    f.0 += 1;
+    if f.0 >= FREE_FAILURES {
+        f.1 = t + (FIRST_LOCK_SECS << (f.0 - FREE_FAILURES).min(6)).min(MAX_LOCK_SECS);
+    }
+    Ok(())
+}
+
+pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Result<Json<Value>, ApiError> {
+    let name = c.name.trim().to_owned();
+    check_lengths(&name, &c.password)?;
     let _slot = st.kdf_slots.acquire().await?;
+    // Unknown names count too, so the lock does not reveal which names exist.
+    reserve_attempt(&st, &name)?;
+    let found = wrapped_key(&st, &name)?;
     let kdf = st.kdf;
     let unlocked = tokio::task::spawn_blocking(move || match found {
         Some((id, w)) => w.unwrap(c.password.as_bytes()).ok().map(|k| (id, k)),
@@ -94,23 +139,8 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
         }
     })
     .await?;
-    let mut failures = st.login_failures.lock().expect("failures lock");
-    let Some((id, key)) = unlocked else {
-        // Unknown names count too, so the lock does not reveal which names exist. Bounded, so
-        // guessing random names cannot fill memory: then only current locks are kept.
-        if failures.len() >= 10_000 {
-            let t = now();
-            failures.retain(|_, (_, until)| *until > t);
-        }
-        let f = failures.entry(name).or_insert((0, 0));
-        f.0 += 1;
-        if f.0 >= FREE_FAILURES {
-            f.1 = now() + (FIRST_LOCK_SECS << (f.0 - FREE_FAILURES).min(6)).min(MAX_LOCK_SECS);
-        }
-        return Err(ApiError::Unauthorized);
-    };
-    failures.remove(&name);
-    drop(failures);
+    let (id, key) = unlocked.ok_or(ApiError::Unauthorized)?;
+    st.login_failures.lock().expect("failures lock").remove(&name);
     Ok(Json(json!({ "token": start_session(&st, id, key) })))
 }
 
@@ -130,7 +160,8 @@ pub struct Recovery {
 
 /// Sets a new password with the recovery key. Other sessions of that user end.
 pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Result<Json<Value>, ApiError> {
-    if r.new_password.chars().count() < MIN_PASSWORD {
+    check_lengths(r.name.trim(), &r.new_password)?;
+    if r.new_password.chars().count() < MIN_PASSWORD || r.recovery_key.len() > 128 {
         return Err(ApiError::BadRequest("password must have at least 12 characters"));
     }
     let row: Option<(i64, Vec<u8>)> = st
@@ -144,6 +175,7 @@ pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Res
     let (id, sealed) = row.ok_or(ApiError::Unauthorized)?;
     let rk = RecoveryKey::parse(&r.recovery_key).map_err(|_| ApiError::Unauthorized)?;
     let key = rk.unwrap(&sealed).map_err(|_| ApiError::Unauthorized)?;
+    let _slot = st.kdf_slots.acquire().await?;
     let kdf = st.kdf;
     let (wrapped, key) = tokio::task::spawn_blocking(move || {
         PasswordWrapped::wrap(&key, r.new_password.as_bytes(), kdf).map(|w| (w, key))
@@ -154,5 +186,7 @@ pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Res
         rusqlite::params![serde_json::to_string(&wrapped)?, id],
     )?;
     st.sessions.lock().expect("sessions lock").retain(|_, s| s.user_id != id);
+    // The recovery key proves ownership, so it also lifts a lock others caused by guessing.
+    st.login_failures.lock().expect("failures lock").remove(r.name.trim());
     Ok(Json(json!({ "token": start_session(&st, id, key) })))
 }

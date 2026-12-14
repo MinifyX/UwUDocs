@@ -10,6 +10,7 @@ use uwudocs_server::{AppState, app};
 
 struct T {
     app: Router,
+    code: String,
     _dir: tempfile::TempDir,
     data: std::path::PathBuf,
 }
@@ -18,7 +19,7 @@ fn setup() -> T {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::open(dir.path()).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
-    T { app: app(st), data: dir.path().to_owned(), _dir: dir }
+    T { code: st.setup_code.clone(), app: app(st), data: dir.path().to_owned(), _dir: dir }
 }
 
 /// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
@@ -66,10 +67,12 @@ const PW: &str = "correct horse battery";
 #[tokio::test]
 async fn upload_is_encrypted_on_disk_and_comes_back() {
     let t = setup();
-    let (s, r) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW})).await;
+    let (s, _) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": "wrong"})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "setup needs the code from the log");
+    let (s, r) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
     assert_eq!(s, StatusCode::OK);
     assert!(r["recovery_key"].as_str().unwrap().len() > 50);
-    let (s, _) = post_json(&t, "/api/setup", json!({"name": "other", "password": PW})).await;
+    let (s, _) = post_json(&t, "/api/setup", json!({"name": "other", "password": PW, "setup_code": t.code})).await;
     assert_eq!(s, StatusCode::CONFLICT);
 
     let (s, _) = post_json(&t, "/api/login", json!({"name": "mini", "password": "wrong password!!"})).await;
@@ -116,7 +119,7 @@ async fn upload_is_encrypted_on_disk_and_comes_back() {
 #[tokio::test]
 async fn recovery_key_sets_new_password_and_keeps_documents() {
     let t = setup();
-    let (_, r) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW})).await;
+    let (_, r) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
     let recovery = r["recovery_key"].as_str().unwrap().to_owned();
     let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
     let old = r["token"].as_str().unwrap().to_owned();
@@ -157,7 +160,12 @@ async fn api_is_only_reachable_sealed_and_once() {
     let (wire, _) = seal(&t, Request::post("/api/login").body(Body::from("{}")).unwrap()).await;
     let send = |w: Vec<u8>| t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(w)).unwrap());
     assert_eq!(send(wire.clone()).await.unwrap().status(), StatusCode::OK);
-    assert_eq!(send(wire.clone()).await.unwrap().status(), StatusCode::BAD_REQUEST, "replay");
+    // The replay is refused inside the sealed reply, which only the original sender can open.
+    let res = send(wire.clone()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let sealed = to_bytes(res.into_body(), 1 << 16).await.unwrap();
+    let (_, rk) = seal(&t, Request::get("/api/documents").body(Body::empty()).unwrap()).await;
+    assert!(rk.open(&sealed).is_err(), "not readable by others");
     let mut flipped = wire;
     flipped[40] ^= 1;
     assert_eq!(send(flipped).await.unwrap().status(), StatusCode::BAD_REQUEST, "tampered");
@@ -166,11 +174,23 @@ async fn api_is_only_reachable_sealed_and_once() {
 #[tokio::test]
 async fn repeated_wrong_passwords_lock_the_name() {
     let t = setup();
-    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW})).await;
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
     for _ in 0..5 {
         let (s, _) = post_json(&t, "/api/login", json!({"name": "mini", "password": "wrong password!!"})).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
     let (s, _) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn replay_is_refused_for_the_sender() {
+    let t = setup();
+    let (wire, rk) = seal(&t, Request::post("/api/login").body(Body::from("{}")).unwrap()).await;
+    let send = || t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(wire.clone())).unwrap());
+    send().await.unwrap();
+    let sealed = to_bytes(send().await.unwrap().into_body(), 1 << 16).await.unwrap();
+    let plain = rk.open(&sealed).unwrap();
+    let (head, _) = unframe(&plain).unwrap();
+    assert_eq!(serde_json::from_slice::<ResponseHead>(head).unwrap().status, 400);
 }

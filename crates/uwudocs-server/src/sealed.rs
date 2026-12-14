@@ -4,7 +4,7 @@
 //! Plaintext framing in both directions: 4-byte big-endian length of a JSON head, the head, then
 //! the body bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -18,6 +18,39 @@ use crate::{AppState, now};
 
 /// How far a request's timestamp may be from the server clock; seen requests are remembered this long.
 const MAX_SKEW_SECS: i64 = 300;
+/// Recently seen requests, oldest first, so pruning is cheap.
+#[derive(Default)]
+pub struct SeenRequests {
+    order: VecDeque<(i64, [u8; 32])>,
+    set: HashSet<[u8; 32]>,
+}
+
+const MAX_SEEN: usize = 200_000;
+
+pub enum Seen {
+    New,
+    Replay,
+    Full,
+}
+
+impl SeenRequests {
+    fn check(&mut self, enc: [u8; 32], t: i64) -> Seen {
+        while self.order.front().is_some_and(|(at, _)| t - *at > 2 * MAX_SKEW_SECS) {
+            let (_, old) = self.order.pop_front().expect("front exists");
+            self.set.remove(&old);
+        }
+        if self.set.contains(&enc) {
+            return Seen::Replay;
+        }
+        if self.set.len() >= MAX_SEEN {
+            return Seen::Full;
+        }
+        self.set.insert(enc);
+        self.order.push_back((t, enc));
+        Seen::New
+    }
+}
+
 /// Only these request headers are passed on to the API.
 const PASSED_HEADERS: &[&str] = &["authorization", "content-type", "x-filename"];
 
@@ -53,28 +86,40 @@ fn bad(msg: &'static str) -> Response {
 }
 
 pub async fn handle(State((st, api)): State<(AppState, Router)>, wire: Bytes) -> Response {
+    // Opening, the inner request and the reply each hold about one copy of the body.
+    let kib = u32::try_from((wire.len() / 1024 + 64) * 3).unwrap_or(u32::MAX);
+    let Ok(_budget) = st.memory_budget.clone().try_acquire_many_owned(kib) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "busy, try again").into_response();
+    };
     let key = st.transport.clone();
     let Ok(Ok((plain, reply_key, enc))) = tokio::task::spawn_blocking(move || key.open_request(&wire)).await else {
         return bad("cannot open request");
     };
-    let Some((head, body)) = unframe(&plain) else { return bad("malformed request") };
-    let Ok(head) = serde_json::from_slice::<RequestHead>(head) else { return bad("malformed request head") };
+    // From here on every reply is sealed, errors too, so nobody in between can forge one.
+    let reply_key = std::sync::Arc::new(reply_key);
+    let reply =
+        |status: StatusCode, body: &[u8]| seal_reply(reply_key.clone(), status.as_u16(), HashMap::new(), body.to_vec());
+    let Some((head, body)) = unframe(&plain) else { return reply(StatusCode::BAD_REQUEST, b"malformed request").await };
+    let Ok(head) = serde_json::from_slice::<RequestHead>(head) else {
+        return reply(StatusCode::BAD_REQUEST, b"malformed request head").await;
+    };
 
     let t = now();
-    if (head.ts - t).abs() > MAX_SKEW_SECS {
-        return bad("request too old or clock wrong");
+    if head.ts.abs_diff(t) > MAX_SKEW_SECS.unsigned_abs() || head.ts < st.started_at {
+        return reply(StatusCode::BAD_REQUEST, b"request too old or clock wrong").await;
     }
-    {
-        let mut seen = st.seen_requests.lock().expect("replay lock");
-        seen.retain(|_, at| t - *at <= 2 * MAX_SKEW_SECS);
-        if seen.insert(enc, t).is_some() {
-            return bad("replayed request");
-        }
+    let seen = st.seen_requests.lock().expect("replay lock").check(enc, t);
+    match seen {
+        Seen::New => {}
+        Seen::Replay => return reply(StatusCode::BAD_REQUEST, b"replayed request").await,
+        Seen::Full => return reply(StatusCode::SERVICE_UNAVAILABLE, b"busy, try again").await,
     }
 
-    let Ok(method) = Method::from_bytes(head.method.as_bytes()) else { return bad("bad method") };
+    let Ok(method) = Method::from_bytes(head.method.as_bytes()) else {
+        return reply(StatusCode::BAD_REQUEST, b"bad method").await;
+    };
     if !head.path.starts_with("/api/") || head.path.starts_with("/api/sealed") {
-        return bad("bad path");
+        return reply(StatusCode::BAD_REQUEST, b"bad path").await;
     }
     let mut req = Request::builder().method(method).uri(&head.path);
     for (name, value) in &head.headers {
@@ -85,18 +130,29 @@ pub async fn handle(State((st, api)): State<(AppState, Router)>, wire: Bytes) ->
             req = req.header(n, v);
         }
     }
-    let Ok(req) = req.body(Body::from(body.to_vec())) else { return bad("bad request") };
+    let Ok(req) = req.body(Body::from(Bytes::copy_from_slice(body))) else {
+        return reply(StatusCode::BAD_REQUEST, b"bad request").await;
+    };
+    drop(plain);
 
     let res = api.oneshot(req).await.expect("router is infallible");
     let status = res.status().as_u16();
     let headers =
         res.headers().iter().filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned()))).collect();
-    let Ok(body) = to_bytes(res.into_body(), usize::MAX).await else {
+    let Ok(body) = to_bytes(res.into_body(), crate::documents::MAX_UPLOAD + 1024 * 1024).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "reply failed").into_response();
     };
+    seal_reply(reply_key.clone(), status, headers, body.to_vec()).await
+}
+
+async fn seal_reply(
+    key: std::sync::Arc<uwudocs_crypto::transport::ResponseKey>,
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+) -> Response {
     let head = serde_json::to_vec(&ResponseHead { status, headers }).expect("serializable head");
-    let sealed = tokio::task::spawn_blocking(move || reply_key.seal(&frame(&head, &body))).await;
-    match sealed {
+    match tokio::task::spawn_blocking(move || key.seal(&frame(&head, &body))).await {
         Ok(sealed) => {
             ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], sealed)
                 .into_response()
