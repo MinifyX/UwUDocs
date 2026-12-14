@@ -1,0 +1,21 @@
+[package]
+name = "uwudocs-wasm"
+description = "The sealed transport of uwudocs-core for the web interface, compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json.workspace = true
+uwudocs-core = { path = "../uwudocs-core", default-features = false }
+uwudocs-crypto = { path = "../uwudocs-crypto" }
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser's crypto.getRandomValues for HPKE's ephemeral keys.
+getrandom = { version = "0.4", features = ["wasm_js"] }

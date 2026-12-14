@@ -1,0 +1,594 @@
+import {
+  Button,
+  Dialog,
+  EmptyState,
+  Field,
+  Fingerprint,
+  Hint,
+  Icon,
+  ICONS,
+  IconButton,
+  PasswordInput,
+  SecretField,
+  Select,
+  Spinner,
+  Tag,
+  TextInput,
+  Toaster,
+  UploadButton,
+  Wordmark,
+  createToasts,
+  useAppearance,
+} from "@uwusuite/design";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import * as api from "./api";
+import { euro, euroInput, isoToDe, parseEuro } from "./format";
+
+const toasts = createToasts();
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+type Phase = "connecting" | "auth" | "docs" | { error: string } | { changed: string; pinned: string };
+
+export function App() {
+  useAppearance({ theme: "system" });
+  const [phase, setPhase] = useState<Phase>("connecting");
+
+  useEffect(() => {
+    api
+      .connect()
+      .then((c) =>
+        setPhase(c.state === "changed" ? { changed: c.key, pinned: c.pinned } : api.loggedIn() ? "docs" : "auth"),
+      )
+      .catch((e: unknown) => setPhase({ error: message(e) }));
+  }, []);
+
+  let body: ReactNode;
+  if (phase === "connecting") body = <Spinner />;
+  else if (phase === "auth") body = <Auth onDone={() => setPhase("docs")} />;
+  else if (phase === "docs") body = <Documents onLogout={() => setPhase("auth")} />;
+  else if ("error" in phase) body = <Hint tone="danger">{phase.error}</Hint>;
+  else
+    body = (
+      <KeyChanged
+        current={phase.changed}
+        onAccept={() => {
+          api.acceptKey(phase.changed);
+          setPhase("auth");
+        }}
+      />
+    );
+  return (
+    <>
+      <main className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col gap-6 px-5 py-6">{body}</main>
+      <Toaster store={toasts} />
+    </>
+  );
+}
+
+function KeyChanged({ current, onAccept }: { current: string; onAccept: () => void }) {
+  return (
+    <section className="mx-auto flex max-w-lg flex-col gap-4 pt-12">
+      <Wordmark product="Docs" className="text-2xl" />
+      <Hint tone="danger">
+        Der Schlüssel des Servers hat sich geändert. Das kann ein Angriff sein. Nimm den neuen Schlüssel nur an, wenn du
+        den Server selbst neu aufgesetzt hast.
+      </Hint>
+      <Fingerprint value={current} state="changed" caption="Neuer Server-Schlüssel" />
+      <Button variant="danger" onClick={onAccept}>
+        Neuen Schlüssel annehmen
+      </Button>
+    </section>
+  );
+}
+
+type AuthMode = "login" | "setup" | "recover";
+
+function Auth({ onDone }: { onDone: () => void }) {
+  const [mode, setMode] = useState<AuthMode>("login");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [recoveryKey, setRecoveryKey] = useState("");
+  const [f, setF] = useState({ name: "", password: "", repeat: "", code: "", key: "" });
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    if (mode !== "login" && f.password !== f.repeat) return setError("Die Passwörter stimmen nicht überein.");
+    setBusy(true);
+    try {
+      if (mode === "login") {
+        await api.login(f.name, f.password);
+        onDone();
+      } else if (mode === "recover") {
+        await api.recover(f.name, f.key, f.password);
+        onDone();
+      } else {
+        setRecoveryKey(await api.setup(f.name, f.password, f.code));
+      }
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (recoveryKey)
+    return (
+      <section className="mx-auto flex w-full max-w-md flex-col gap-4 pt-12">
+        <Wordmark product="Docs" className="text-2xl" />
+        <h1 className="text-xl font-bold">Dein Wiederherstellungsschlüssel</h1>
+        <Hint tone="warning">
+          Er wird nur dieses eine Mal angezeigt. Ohne Passwort und ohne diesen Schlüssel sind deine Dokumente verloren,
+          auch für den Server. Speichere ihn in deinem Passwort-Manager oder drucke ihn aus.
+        </Hint>
+        <SecretField value={recoveryKey} label="Wiederherstellungsschlüssel" />
+        <Button
+          variant="primary"
+          busy={busy}
+          onClick={() => {
+            setBusy(true);
+            api
+              .login(f.name, f.password)
+              .then(onDone)
+              .catch((e: unknown) => {
+                setBusy(false);
+                setRecoveryKey("");
+                setMode("login");
+                setError(message(e));
+              });
+          }}
+        >
+          Gespeichert, weiter
+        </Button>
+      </section>
+    );
+
+  const titles: Record<AuthMode, string> = {
+    login: "Anmelden",
+    setup: "Erstes Konto einrichten",
+    recover: "Passwort mit Wiederherstellungsschlüssel neu setzen",
+  };
+  const newPassword = mode === "login" ? "Passwort" : "Neues Passwort";
+  return (
+    <form onSubmit={submit} className="mx-auto flex w-full max-w-md flex-col gap-4 pt-12">
+      <Wordmark product="Docs" className="text-2xl" />
+      <h1 className="text-xl font-bold">{titles[mode]}</h1>
+      {mode === "setup" && (
+        <Hint>
+          Den Einrichtungscode schreibt der Server in sein Log, solange es noch kein Konto gibt:{" "}
+          <code>docker logs uwudocs | grep &quot;setup code&quot;</code>
+        </Hint>
+      )}
+      <Field label="Name">
+        {(id) => <TextInput id={id} required autoComplete="username" value={f.name} onChange={set("name")} />}
+      </Field>
+      {mode === "recover" && (
+        <Field label="Wiederherstellungsschlüssel">
+          {(id) => <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.key} onChange={set("key")} />}
+        </Field>
+      )}
+      <Field label={newPassword}>
+        {(id) => (
+          <PasswordInput
+            id={id}
+            required
+            autoComplete={mode === "login" ? "current-password" : "new-password"}
+            value={f.password}
+            onChange={set("password")}
+          />
+        )}
+      </Field>
+      {mode !== "login" && (
+        <Field label={`${newPassword} wiederholen`}>
+          {(id) => <PasswordInput id={id} required autoComplete="new-password" value={f.repeat} onChange={set("repeat")} />}
+        </Field>
+      )}
+      {mode === "setup" && (
+        <Field label="Einrichtungscode">
+          {(id) => <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.code} onChange={set("code")} />}
+        </Field>
+      )}
+      {error && <Hint tone="danger">{error}</Hint>}
+      <Button type="submit" variant="primary" busy={busy}>
+        {mode === "login" ? "Anmelden" : mode === "setup" ? "Konto anlegen" : "Passwort setzen"}
+      </Button>
+      <div className="flex flex-wrap gap-2">
+        {(["login", "recover", "setup"] as const)
+          .filter((m) => m !== mode)
+          .map((m) => (
+            <Button
+              key={m}
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setError("");
+                setMode(m);
+              }}
+            >
+              {m === "login" ? "Zurück zur Anmeldung" : m === "recover" ? "Passwort vergessen?" : "Erstes Konto einrichten"}
+            </Button>
+          ))}
+      </div>
+    </form>
+  );
+}
+
+const KINDS: Record<api.Kind, string> = {
+  medical_invoice: "Arztrechnung",
+  medical_report: "Arztbericht",
+  invoice: "Rechnung",
+  other: "Sonstiges",
+};
+
+// Opened in a tab only as types the browser shows without running anything; the rest is saved.
+// A blob URL has this page's origin, so an HTML or SVG document must never be opened inline.
+const INLINE_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"];
+
+function Documents({ onLogout }: { onLogout: () => void }) {
+  const [query, setQuery] = useState("");
+  const [docs, setDocs] = useState<api.Doc[] | null>(null);
+  const [open, setOpen] = useState<api.Doc | null>(null);
+  const [uploading, setUploading] = useState<{ name: string; done: number; total: number } | null>(null);
+  const [uploadError, setUploadError] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const loadId = useRef(0);
+
+  const fail = useCallback(
+    (e: unknown) => {
+      if (e instanceof api.ApiError && e.status === 401) return onLogout();
+      toasts.show(message(e), { tone: "error" });
+    },
+    [onLogout],
+  );
+
+  const load = useCallback(() => {
+    const id = ++loadId.current;
+    api
+      .documents(query)
+      .then((d) => id === loadId.current && setDocs(d))
+      .catch(fail);
+  }, [query, fail]);
+
+  // Search as the person types, a moment after the last key.
+  useEffect(() => {
+    const t = setTimeout(load, query ? 300 : 0);
+    return () => clearTimeout(t);
+  }, [load, query]);
+
+  // While the server still reads a document, ask again now and then.
+  const pending = docs?.some((d) => d.status === "pending");
+  useEffect(() => {
+    if (!pending) return;
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [pending, load]);
+
+  async function uploadFiles(files: File[]) {
+    setUploadError("");
+    for (const [i, file] of files.entries()) {
+      setUploading({ name: file.name, done: i, total: files.length });
+      try {
+        await api.upload(file);
+      } catch (e) {
+        setUploadError(`${file.name}: ${message(e)}`);
+        break;
+      }
+    }
+    setUploading(null);
+    load();
+  }
+
+  // Files dropped anywhere on the page.
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => e.dataTransfer?.types.includes("Files");
+    const over = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDragging(true);
+    };
+    const leave = (e: DragEvent) => !e.relatedTarget && setDragging(false);
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDragging(false);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length) void uploadFiles(files);
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  });
+
+  return (
+    <>
+      <header className="flex flex-wrap items-center gap-3">
+        <Wordmark product="Docs" className="text-xl" />
+        <div className="relative min-w-[200px] flex-1">
+          <TextInput
+            type="search"
+            aria-label="Suchen in Name, Titel und Text"
+            placeholder="Suchen in Name, Titel und Text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            className="w-full"
+          />
+        </div>
+        <UploadButton
+          multiple
+          onFiles={(files) => void uploadFiles(files)}
+          status={uploading ? "uploading" : uploadError ? "error" : "idle"}
+          fileName={uploading?.name}
+          progress={uploading ? uploading.done / uploading.total : undefined}
+          error={uploadError}
+          label="Dokument ablegen"
+        />
+        <IconButton
+          icon={ICONS.signOut}
+          label="Abmelden"
+          onClick={() => void api.logout().catch(() => undefined).finally(onLogout)}
+        />
+      </header>
+      {dragging && (
+        <div className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-card border-2 border-dashed border-accent bg-accent-tint/70 text-lg font-bold text-accent-ink">
+          Loslassen zum Hochladen
+        </div>
+      )}
+      {docs === null ? (
+        <Spinner />
+      ) : docs.length === 0 ? (
+        <EmptyState
+          title={query ? "Nichts gefunden" : "Noch keine Dokumente"}
+          body={query ? "Kein Dokument enthält alle Suchwörter." : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."}
+        />
+      ) : (
+        <ul className="flex flex-col divide-y divide-hairline rounded-card border border-hairline bg-surface">
+          {docs.map((d) => (
+            <li key={d.id}>
+              <button
+                type="button"
+                onClick={() => setOpen(d)}
+                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon icon={ICONS.file} className="text-muted" />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate font-semibold">{d.fields?.title || d.filename}</span>
+                  <span className="truncate text-meta text-muted">
+                    {[d.fields?.sender || d.fields?.doctor, d.fields?.date ? isoToDe(d.fields.date) : null]
+                      .filter(Boolean)
+                      .join(" · ") || new Date(d.created_at * 1000).toLocaleDateString("de-DE")}
+                  </span>
+                </span>
+                {d.status === "pending" && <Tag>wird gelesen</Tag>}
+                {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
+                {d.fields?.kind && d.fields.kind !== "other" && <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>}
+                {d.fields?.total_cents != null && (
+                  <span className="tabular-nums text-meta">{euro(d.fields.total_cents)}</span>
+                )}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && (
+        <DocumentDialog
+          doc={open}
+          onClose={() => setOpen(null)}
+          onChanged={() => {
+            setOpen(null);
+            load();
+          }}
+          onError={fail}
+        />
+      )}
+    </>
+  );
+}
+
+const TEXT_FIELDS = [
+  ["title", "Titel"],
+  ["sender", "Absender"],
+  ["doctor", "Arzt"],
+  ["invoice_number", "Rechnungsnummer"],
+  ["iban", "IBAN"],
+] as const;
+
+function DocumentDialog({
+  doc,
+  onClose,
+  onChanged,
+  onError,
+}: {
+  doc: api.Doc;
+  onClose: () => void;
+  onChanged: () => void;
+  onError: (e: unknown) => void;
+}) {
+  const [details, setDetails] = useState<api.Details | null>(null);
+  const [fields, setFields] = useState<api.Fields | null>(null);
+  const [total, setTotal] = useState("");
+  const [busy, setBusy] = useState<"" | "save" | "open" | "delete">("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    api
+      .details(doc.id)
+      .then((d) => {
+        setDetails(d);
+        setFields(d.fields);
+        setTotal(euroInput(d.fields.total_cents));
+      })
+      .catch(onError);
+  }, [doc.id, onError]);
+
+  const cents = parseEuro(total);
+
+  async function fetchFile(inline: boolean) {
+    setBusy("open");
+    try {
+      const bytes = await api.download(doc.id);
+      const safe = inline && INLINE_TYPES.includes(doc.content_type);
+      const url = URL.createObjectURL(
+        new Blob([bytes as Uint8Array<ArrayBuffer>], { type: safe ? doc.content_type : "application/octet-stream" }),
+      );
+      if (safe) {
+        window.open(url, "_blank", "noopener");
+      } else {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = doc.filename;
+        a.click();
+      }
+      // The tab has loaded it by then; the decrypted copy should not stay around.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!fields || cents === undefined) return;
+    setBusy("save");
+    try {
+      await api.saveFields(doc.id, { ...fields, total_cents: cents });
+      toasts.show("Gespeichert.", { tone: "success" });
+      onChanged();
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function del() {
+    setBusy("delete");
+    try {
+      await api.remove(doc.id);
+      toasts.show(`„${doc.filename}“ gelöscht.`, { tone: "success" });
+      onChanged();
+    } catch (e) {
+      onError(e);
+      setBusy("");
+    }
+  }
+
+  const text = (k: (typeof TEXT_FIELDS)[number][0]) => fields?.[k] ?? "";
+  const setText = (k: keyof api.Fields) => (e: { target: { value: string } }) =>
+    fields && setFields({ ...fields, [k]: e.target.value.trim() ? e.target.value : null });
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={doc.filename}
+      width="lg"
+      padded
+      footer={
+        <div className="flex w-full flex-wrap gap-2">
+          <Button onClick={() => void fetchFile(true)} busy={busy === "open"}>
+            <Icon icon={ICONS.openExternal} /> Öffnen
+          </Button>
+          <Button onClick={() => void fetchFile(false)} disabled={busy === "open"}>
+            <Icon icon={ICONS.download} /> Herunterladen
+          </Button>
+          <Button variant="danger" onClick={() => setConfirmDelete(true)} busy={busy === "delete"}>
+            <Icon icon={ICONS.delete} /> Löschen
+          </Button>
+          <span className="flex-1" />
+          <Button
+            type="submit"
+            form="fields"
+            variant="primary"
+            busy={busy === "save"}
+            disabled={!fields || details?.status === "pending" || cents === undefined}
+          >
+            Speichern
+          </Button>
+        </div>
+      }
+    >
+      {!fields ? (
+        <Spinner />
+      ) : (
+        <form id="fields" onSubmit={save} className="flex flex-col gap-4">
+          {details?.status === "pending" && <Hint>Der Server liest das Dokument noch. Felder gibt es gleich.</Hint>}
+          {details?.status === "unreadable" && <Hint tone="warning">Der Server konnte keinen Text darin lesen.</Hint>}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Art">
+              {(id) => (
+                <Select
+                  id={id}
+                  value={fields.kind ?? ""}
+                  onChange={(e) => setFields({ ...fields, kind: (e.target.value || null) as api.Kind | null })}
+                >
+                  <option value="">Unbekannt</option>
+                  {Object.entries(KINDS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            {TEXT_FIELDS.map(([k, label]) => (
+              <Field key={k} label={label}>
+                {(id) => <TextInput id={id} maxLength={200} value={text(k)} onChange={setText(k)} />}
+              </Field>
+            ))}
+            <Field label="Datum">
+              {(id) => <TextInput id={id} type="date" value={fields.date ?? ""} onChange={setText("date")} />}
+            </Field>
+            <Field label="Fällig am">
+              {(id) => <TextInput id={id} type="date" value={fields.due ?? ""} onChange={setText("due")} />}
+            </Field>
+            <Field label="Betrag" error={cents === undefined ? "Zum Beispiel 123,45" : undefined}>
+              {(id) => <TextInput id={id} inputMode="decimal" value={total} onChange={(e) => setTotal(e.target.value)} />}
+            </Field>
+          </div>
+          {details?.edited && <p className="text-meta text-muted">Von Hand korrigiert.</p>}
+          {details?.text && (
+            <details className="uwu-disclosure">
+              <summary className="cursor-pointer font-semibold">Erkannter Text</summary>
+              <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-control bg-elevated p-3 text-meta">
+                {details.text}
+              </pre>
+            </details>
+          )}
+        </form>
+      )}
+      <Dialog
+        open={confirmDelete}
+        onClose={() => setConfirmDelete(false)}
+        title="Dokument löschen?"
+        width="sm"
+        tone="warning"
+        padded
+        footer={
+          <div className="flex w-full justify-end gap-2">
+            <Button onClick={() => setConfirmDelete(false)}>Abbrechen</Button>
+            <Button
+              variant="danger"
+              busy={busy === "delete"}
+              onClick={() => {
+                setConfirmDelete(false);
+                void del();
+              }}
+            >
+              Löschen
+            </Button>
+          </div>
+        }
+      >
+        „{doc.filename}“ wird endgültig gelöscht. Das lässt sich nicht rückgängig machen.
+      </Dialog>
+    </Dialog>
+  );
+}

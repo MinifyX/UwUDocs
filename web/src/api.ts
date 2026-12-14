@@ -1,0 +1,169 @@
+// The sealed API from the browser. Sealing and opening run in uwudocs-wasm, the same Rust code
+// as the apps; this file only fetches, keeps the pinned server key and the session.
+import init, { seal } from "./wasm/uwudocs_wasm.js";
+
+const PIN_KEY = "uwudocs.serverKey";
+const TOKEN_KEY = "uwudocs.token";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status = 0,
+  ) {
+    super(message);
+  }
+}
+
+export type Kind = "medical_invoice" | "medical_report" | "invoice" | "other";
+
+export interface Fields {
+  kind: Kind | null;
+  title: string | null;
+  sender: string | null;
+  doctor: string | null;
+  date: string | null;
+  due: string | null;
+  total_cents: number | null;
+  iban: string | null;
+  invoice_number: string | null;
+}
+
+export interface Doc {
+  id: string;
+  filename: string;
+  content_type: string;
+  created_at: number;
+  status: "pending" | "done" | "unreadable";
+  fields: Fields | null;
+}
+
+export interface Details {
+  status: Doc["status"];
+  fields: Fields;
+  text: string;
+  edited: boolean;
+}
+
+let serverKey: Uint8Array | null = null;
+
+export const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+export const fromHex = (s: string) => new Uint8Array((s.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+
+export type KeyCheck = { state: "ok" | "new"; key: string } | { state: "changed"; key: string; pinned: string };
+
+/** Loads the crypto and fetches the server's transport key; compares it with the pinned one. */
+export async function connect(): Promise<KeyCheck> {
+  await init();
+  const res = await fetch("/api/server-key", { cache: "no-store" }).catch(() => null);
+  const key: unknown = res?.ok ? ((await res.json()) as { public_key?: unknown }).public_key : null;
+  if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key)) throw new ApiError("Der UwUDocs-Server antwortet nicht.");
+  const pinned = localStorage.getItem(PIN_KEY);
+  if (pinned && pinned !== key) return { state: "changed", key, pinned };
+  serverKey = fromHex(key);
+  if (!pinned) localStorage.setItem(PIN_KEY, key);
+  return { state: pinned ? "ok" : "new", key };
+}
+
+/** After a server was set up anew on purpose. */
+export function acceptKey(key: string) {
+  localStorage.setItem(PIN_KEY, key);
+  serverKey = fromHex(key);
+}
+
+// The session lives per tab and ends when the tab closes.
+export const loggedIn = () => sessionStorage.getItem(TOKEN_KEY) !== null;
+
+const MESSAGES: Record<number, string> = {
+  401: "Name oder Passwort stimmt nicht, oder die Sitzung ist abgelaufen.",
+  404: "Nicht gefunden.",
+  429: "Zu viele Fehlversuche. Bitte später noch einmal versuchen.",
+};
+
+/** One sealed round trip. Returns the body of a 2xx reply. */
+async function call(method: string, path: string, body: Uint8Array = new Uint8Array(), headers: Record<string, string> = {}) {
+  if (!serverKey) throw new ApiError("Nicht verbunden.");
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (token) headers = { ...headers, authorization: `Bearer ${token}` };
+  const sealed = seal(serverKey, method, path, JSON.stringify(headers), Date.now() / 1000, body);
+  try {
+    const res = await fetch("/api/sealed", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: sealed.takeWire() as Uint8Array<ArrayBuffer>,
+      cache: "no-store",
+    }).catch((e: unknown) => {
+      throw new ApiError(`Server nicht erreichbar: ${String(e)}`);
+    });
+    // Refusals before the request was opened (busy, too large) come unsealed: shown, never trusted.
+    if (!res.ok) throw new ApiError(`Der Server lehnt ab (${res.status}): ${(await res.text()).slice(0, 200)}`, res.status);
+    let reply;
+    try {
+      reply = sealed.open(new Uint8Array(await res.arrayBuffer()));
+    } catch {
+      throw new ApiError("Die Antwort kommt nicht vom gepinnten Server.");
+    }
+    const status = reply.status;
+    const out = reply.takeBody();
+    reply.free();
+    if (status >= 200 && status < 300) return out;
+    if (status === 401) sessionStorage.removeItem(TOKEN_KEY);
+    let message = MESSAGES[status];
+    if (!message) {
+      const text = new TextDecoder().decode(out);
+      let reason = text.slice(0, 200);
+      try {
+        reason = (JSON.parse(text) as { error?: string }).error ?? reason;
+      } catch {
+        // not JSON: the plain text is the reason
+      }
+      message = `Der Server lehnt ab (${status}): ${reason}`;
+    }
+    throw new ApiError(message, status);
+  } finally {
+    sealed.free();
+  }
+}
+
+async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
+  const out = await call(method, path, bytes, body === undefined ? {} : { "content-type": "application/json" });
+  return JSON.parse(new TextDecoder().decode(out)) as T;
+}
+
+const takeToken = ({ token }: { token: string }) => sessionStorage.setItem(TOKEN_KEY, token);
+
+/** Creates the first account; returns the recovery key, shown this once. */
+export const setup = (name: string, password: string, setup_code: string) =>
+  json<{ recovery_key: string }>("POST", "/api/setup", { name, password, setup_code }).then((r) => r.recovery_key);
+
+export const login = (name: string, password: string) =>
+  json<{ token: string }>("POST", "/api/login", { name, password }).then(takeToken);
+
+export const recover = (name: string, recovery_key: string, new_password: string) =>
+  json<{ token: string }>("POST", "/api/recover", { name, recovery_key, new_password }).then(takeToken);
+
+export async function logout() {
+  try {
+    await call("POST", "/api/logout");
+  } finally {
+    sessionStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export const documents = (q: string) =>
+  json<{ documents: Doc[] }>("GET", q.trim() ? `/api/search?q=${encodeURIComponent(q.trim())}` : "/api/documents").then(
+    (r) => r.documents,
+  );
+
+export const details = (id: string) => json<Details>("GET", `/api/documents/${id}/details`);
+export const saveFields = (id: string, fields: Fields) => json("PUT", `/api/documents/${id}/fields`, fields);
+export const remove = (id: string) => json("DELETE", `/api/documents/${id}`);
+export const download = (id: string) => call("GET", `/api/documents/${id}`);
+
+export async function upload(file: File) {
+  const body = new Uint8Array(await file.arrayBuffer());
+  await call("POST", "/api/documents", body, {
+    "x-filename": encodeURIComponent(file.name),
+    "content-type": file.type || "application/octet-stream",
+  });
+}

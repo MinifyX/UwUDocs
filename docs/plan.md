@@ -80,6 +80,7 @@ crates/
   uwudocs-server      axum + SQLite (rusqlite), Blobs im Dateisystem; Auth, Ordner, Freigaben,
                       OCR, Erkennung, Suche (tantivy, Index verschlüsselt)
   uwudocs-agent       Eingangs-Agent (NAS-Ordner, Scanner, UwUMail)
+  uwudocs-wasm        Transport aus core/crypto für die Weboberfläche (wasm-bindgen)
 apps/
   desktop             GPUI über uwu-gpui (UwUSuite-Design) – macOS, Windows, Linux
   mobile              Slint – iOS, Android; Kamera-Scan über VisionKit / ML Kit
@@ -121,3 +122,10 @@ Später: Erstattungs-Tracking (Krankenkasse/PKV).
   Wiederherstellen, Dokumente hochladen (Knopf/Ziehen), öffnen, speichern, löschen, Filter nach
   Dateiname. Offen: Ordner, Suche im Inhalt (kommt mit der Erkennung), Paketierung/Releases,
   Nyu-Posen eingebettet, Sitzung über einen Neustart der App hinweg.
+- Weboberfläche (`web/`, Stand 14.12.): vom Server unter `/` ausgeliefert (`UWUDOCS_WEB_DIR`, im
+  Image `/web`), CSP nur 'self' + `wasm-unsafe-eval`. Versiegeln/Öffnen läuft in `uwudocs-wasm`
+  (gleicher Rust-Code wie die Apps). Der Server-Schlüssel wird im Browser gepinnt (localStorage),
+  die Sitzung gilt pro Tab (sessionStorage). Grenze: Die Seite selbst kommt vom selben Server; der
+  Pin schützt nur vor einem Schlüsseltausch nach dem ersten Besuch. Funktionen: erstes Konto,
+  Anmelden, Wiederherstellen, Liste + Volltextsuche, Hochladen per Ziehen, Öffnen/Herunterladen
+  (HTML/SVG nie im Tab, nur als Download), Felder korrigieren, Löschen. Offen: Ordner, Admin.

@@ -1,0 +1,4 @@
+# The suite's design package is a GitHub release tarball pinned by integrity, not an npm package,
+# so pnpm's release-age check against the registry does not apply to it.
+minimumReleaseAgeExclude:
+  - "@uwusuite/design"
