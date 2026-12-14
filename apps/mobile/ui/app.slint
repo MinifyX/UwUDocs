@@ -1,0 +1,19 @@
+import { Tokens, Type, Button, ButtonKind } from "components/index.slint";
+import "../fonts/UwUSans.ttf";
+
+export component AppWindow inherits Window {
+    title: "UwUDocs";
+    default-font-family: "UwU Sans";
+    background: Tokens.canvas;
+    in property <bool> scan-available;
+    in property <string> status;
+    callback scan();
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        alignment: center;
+        Text { text: "UwUDocs"; font-size: Type.large; color: Tokens.ink; horizontal-alignment: center; }
+        Button { text: "Scannen"; kind: ButtonKind.primary; enabled: scan-available; clicked => { root.scan(); } }
+        Text { text: status; color: Tokens.muted; horizontal-alignment: center; }
+    }
+}
