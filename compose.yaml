@@ -1,0 +1,13 @@
+# UwUDocs Server. Put a reverse proxy with TLS (e.g. Caddy) in front of port 8080.
+services:
+  uwudocs:
+    image: ghcr.io/minifyx/uwudocs-server:${UWUDOCS_VERSION:-latest}
+    container_name: uwudocs
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${UWUDOCS_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - ./data:/data
