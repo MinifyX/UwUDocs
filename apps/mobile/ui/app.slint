@@ -1,19 +1,552 @@
-import { Tokens, Type, Button, ButtonKind } from "components/index.slint";
+// UwUDocs on the phone: connecting to a server, signing in (or setting up the first account, or
+// recovering with the recovery key), and the list of documents with scan, upload, open, delete.
+// The components are UwUSuite Design 2.1 for Slint, shared with UwUMail (components/).
+
+import { Palette } from "std-widgets.slint";
+import {
+    Tokens, Type, Metrics, Icons, Motion, Icon, Spinner, Button, ButtonKind, IconButton, TextField,
+    Dialog, DialogSize, Toast, ToastTone, ListView, ListRow, EmptyState, MenuList, MenuEntry,
+} from "components/index.slint";
 import "../fonts/UwUSans.ttf";
+
+export struct DocRow {
+    id: string,
+    title: string,
+    // The day it came in, `14.12.2026`.
+    date: string,
+    // "PDF", "Bild" …
+    kind: string,
+    picture: bool,
+}
+
+export enum Page { connect, login, setup, recovery-key, recover, documents }
+
+// A form page: a title, a line under it, the fields (@children) and the error under them.
+component FormPage inherits Flickable {
+    in property <string> title;
+    in property <string> lead;
+    in property <string> error;
+    in property <length> top;
+    in property <length> bottom;
+    content-height: max(self.height, body.preferred-height);
+    body := VerticalLayout {
+        padding: Tokens.space-6;
+        padding-top: root.top + Tokens.space-10;
+        padding-bottom: root.bottom + Tokens.space-6;
+        spacing: Tokens.space-4;
+        alignment: start;
+        Text {
+            text: "UwUDocs";
+            font-size: Type.caption;
+            font-weight: 700;
+            color: Tokens.accent-ink;
+            accessible-role: AccessibleRole.none;
+        }
+        Text {
+            text: root.title;
+            font-size: Type.large;
+            font-weight: 700;
+            color: Tokens.ink;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        if lead != "": Text {
+            text: root.lead;
+            font-size: Type.body;
+            color: Tokens.muted;
+            wrap: word-wrap;
+        }
+        @children
+        if error != "": Rectangle {
+            border-radius: Tokens.radius-control;
+            background: Tokens.danger-tint;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.error;
+            HorizontalLayout {
+                padding: Tokens.space-3;
+                spacing: Tokens.space-2;
+                Icon { source: Icons.error; tint: Tokens.danger-ink; size: 18px; y: 1px; }
+                Text {
+                    text: root.error;
+                    wrap: word-wrap;
+                    font-size: Type.meta;
+                    color: Tokens.danger-ink;
+                    horizontal-stretch: 1;
+                    accessible-role: AccessibleRole.none;
+                }
+            }
+        }
+    }
+}
+
+component LinkButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: Metrics.target;
+    accessible-role: AccessibleRole.button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.text;
+        font-size: Type.body;
+        color: Tokens.accent-ink;
+        accessible-role: AccessibleRole.none;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
 
 export component AppWindow inherits Window {
     title: "UwUDocs";
     default-font-family: "UwU Sans";
     background: Tokens.canvas;
+    preferred-width: 400px;
+    preferred-height: 820px;
+
+    in-out property <Page> page: Page.connect;
+    in property <bool> busy;
+    // What went wrong on the current form page.
+    in-out property <string> error;
+    in-out property <string> server;
+    in-out property <string> name;
+    in property <string> recovery-key;
+    in property <[DocRow]> documents;
+    in property <bool> loaded;
     in property <bool> scan-available;
-    in property <string> status;
+    // A document is on its way up or down.
+    in property <string> working;
+    in-out property <string> toast;
+    in-out property <ToastTone> toast-tone;
+    // The name for the upload being asked about.
+    in-out property <string> upload-name;
+    in property <string> upload-detail;
+
+    callback connect(string);
+    callback login(string, string);
+    callback setup(string, string, string);
+    callback recovery-saved();
+    callback recover(string, string, string);
+    callback change-server();
+    callback refresh();
+    callback filter(string);
+    callback open-document(int);
+    callback delete-document(int);
     callback scan();
-    VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
-        alignment: center;
-        Text { text: "UwUDocs"; font-size: Type.large; color: Tokens.ink; horizontal-alignment: center; }
-        Button { text: "Scannen"; kind: ButtonKind.primary; enabled: scan-available; clicked => { root.scan(); } }
-        Text { text: status; color: Tokens.muted; horizontal-alignment: center; }
+    callback pick();
+    callback upload(string);
+    callback upload-cancelled();
+    callback logout();
+
+    property <bool> phone: root.width < 600px;
+    property <length> top: root.safe-area-insets.top;
+    property <length> bottom: root.safe-area-insets.bottom;
+    property <int> chosen: -1;
+
+    init => {
+        Tokens.theme = Palette.color-scheme == ColorScheme.dark ? 1 : 0;
+    }
+
+    // The name for a new upload; Rust shows it once the scan or the file is in.
+    public function ask-upload-name() {
+        naming.show();
+    }
+
+    // Android's Back: one step back inside the app; false on the first page (the app goes away).
+    public function step-back() -> bool {
+        if (page == Page.setup || page == Page.recover) {
+            page = Page.login;
+            error = "";
+            return true;
+        }
+        if (page == Page.login) {
+            page = Page.connect;
+            error = "";
+            return true;
+        }
+        return false;
+    }
+
+    function show-error(text: string) {
+        toast-tone = ToastTone.error;
+        toast = text;
+    }
+
+    Rectangle {
+        x: root.safe-area-insets.left;
+        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+
+        if page == Page.connect: FormPage {
+            title: "Mit deinem Server verbinden";
+            lead: "Gib die Adresse deines UwUDocs-Servers ein. Beim ersten Verbinden merkt sich die App seinen Schlüssel.";
+            error: root.error;
+            top: root.top;
+            bottom: root.bottom;
+            server-field := TextField {
+                label: "Server-Adresse";
+                placeholder: "https://docs.example.com";
+                input-type: InputType.text;
+                text <=> root.server;
+                accepted => { root.connect(root.server); }
+            }
+            Button {
+                text: "Verbinden";
+                kind: ButtonKind.primary;
+                busy: root.busy;
+                enabled: !root.busy && root.server != "";
+                clicked => { root.connect(root.server); }
+            }
+        }
+
+        if page == Page.login: FormPage {
+            title: "Anmelden";
+            lead: root.server;
+            error: root.error;
+            top: root.top;
+            bottom: root.bottom;
+            login-name := TextField {
+                label: "Name";
+                text <=> root.name;
+                accepted => { login-password.focus(); }
+            }
+            login-password := TextField {
+                label: "Passwort";
+                input-type: InputType.password;
+                accepted => { root.login(root.name, self.text); }
+            }
+            Button {
+                text: "Anmelden";
+                kind: ButtonKind.primary;
+                busy: root.busy;
+                enabled: !root.busy && root.name != "" && login-password.text != "";
+                clicked => { root.login(root.name, login-password.text); }
+            }
+            HorizontalLayout {
+                spacing: Tokens.space-4;
+                alignment: start;
+                LinkButton {
+                    text: "Passwort vergessen?";
+                    clicked => { root.error = ""; root.page = Page.recover; }
+                }
+                LinkButton {
+                    text: "Erstes Konto einrichten";
+                    clicked => { root.error = ""; root.page = Page.setup; }
+                }
+            }
+            LinkButton {
+                text: "Anderer Server";
+                clicked => { root.change-server(); }
+            }
+        }
+
+        if page == Page.setup: FormPage {
+            title: "Erstes Konto einrichten";
+            lead: "Den Einrichtungscode zeigt der Server einmal in seinem Log an.";
+            error: root.error;
+            top: root.top;
+            bottom: root.bottom;
+            setup-code := TextField { label: "Einrichtungscode"; }
+            TextField { label: "Name"; text <=> root.name; }
+            setup-password := TextField {
+                label: "Passwort";
+                hint: "Mindestens 12 Zeichen. Ohne Passwort und Wiederherstellungsschlüssel sind die Dokumente verloren.";
+                input-type: InputType.password;
+            }
+            setup-repeat := TextField {
+                label: "Passwort wiederholen";
+                input-type: InputType.password;
+                error: self.text != "" && self.text != setup-password.text ? "Die Passwörter sind verschieden." : "";
+            }
+            Button {
+                text: "Konto anlegen";
+                kind: ButtonKind.primary;
+                busy: root.busy;
+                enabled: !root.busy && setup-code.text != "" && root.name != "" && setup-password.text != "" && setup-password.text == setup-repeat.text;
+                clicked => { root.setup(root.name, setup-password.text, setup-code.text); }
+            }
+            LinkButton {
+                text: "Zurück zum Anmelden";
+                clicked => { root.error = ""; root.page = Page.login; }
+            }
+        }
+
+        if page == Page.recovery-key: FormPage {
+            title: "Dein Wiederherstellungsschlüssel";
+            lead: "Schreib ihn auf oder druck ihn aus und bewahr ihn sicher auf. Er wird nur dieses eine Mal angezeigt. Ohne Passwort und ohne diesen Schlüssel kommt niemand mehr an deine Dokumente, auch kein Admin.";
+            top: root.top;
+            bottom: root.bottom;
+            Rectangle {
+                border-radius: Tokens.radius-card;
+                background: Tokens.surface;
+                border-width: 1px;
+                border-color: Tokens.border;
+                VerticalLayout {
+                    padding: Tokens.space-4;
+                    Text {
+                        text: root.recovery-key;
+                        wrap: word-wrap;
+                        font-family: "Menlo";
+                        font-size: Type.reading;
+                        color: Tokens.ink;
+                        accessible-label: "Wiederherstellungsschlüssel: " + root.recovery-key;
+                    }
+                }
+            }
+            Button {
+                text: "Ich habe ihn sicher aufbewahrt";
+                kind: ButtonKind.primary;
+                clicked => { root.recovery-saved(); }
+            }
+        }
+
+        if page == Page.recover: FormPage {
+            title: "Mit dem Wiederherstellungsschlüssel anmelden";
+            lead: "Du vergibst dabei ein neues Passwort.";
+            error: root.error;
+            top: root.top;
+            bottom: root.bottom;
+            TextField { label: "Name"; text <=> root.name; }
+            recover-key := TextField { label: "Wiederherstellungsschlüssel"; }
+            recover-password := TextField {
+                label: "Neues Passwort";
+                input-type: InputType.password;
+            }
+            Button {
+                text: "Neues Passwort setzen";
+                kind: ButtonKind.primary;
+                busy: root.busy;
+                enabled: !root.busy && root.name != "" && recover-key.text != "" && recover-password.text != "";
+                clicked => { root.recover(root.name, recover-key.text, recover-password.text); }
+            }
+            LinkButton {
+                text: "Zurück zum Anmelden";
+                clicked => { root.error = ""; root.page = Page.login; }
+            }
+        }
+
+        if page == Page.documents: VerticalLayout {
+            padding-top: root.top;
+            HorizontalLayout {
+                padding-left: Tokens.space-4;
+                padding-right: Tokens.space-2;
+                padding-top: Tokens.space-3;
+                spacing: Tokens.space-1;
+                Text {
+                    text: "Dokumente";
+                    font-size: Type.large;
+                    font-weight: 700;
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: AccessibleRole.text;
+                }
+                IconButton {
+                    icon: Icons.refresh;
+                    label: "Aktualisieren";
+                    enabled: !root.busy;
+                    clicked => { root.refresh(); }
+                }
+                IconButton {
+                    icon: Icons.settings;
+                    label: "Konto";
+                    clicked => { account.show(); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: Tokens.space-4;
+                padding-right: Tokens.space-4;
+                padding-top: Tokens.space-2;
+                padding-bottom: Tokens.space-2;
+                TextField {
+                    placeholder: "Suchen";
+                    edited(text) => { root.filter(text); }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.documents.length == 0 && root.loaded: EmptyState {
+                    title: "Noch keine Dokumente";
+                    body: root.scan-available ? "Scanne eine Rechnung oder einen Brief, oder lade eine Datei hoch." : "Lade eine PDF-Datei oder ein Foto hoch.";
+                }
+                if !root.loaded: Spinner { size: 24px; }
+                list := ListView {
+                    visible: root.documents.length > 0;
+                    label: "Dokumente";
+                    count: root.documents.length;
+                    row-height: 64px;
+                    activated(i) => { root.open-document(i); }
+                    for doc[i] in root.documents: Rectangle {
+                        height: 64px;
+                        ListRow {
+                            width: parent.width - 48px;
+                            x: 0;
+                            height: 64px;
+                            index: i;
+                            title: doc.title;
+                            subtitle: doc.kind;
+                            meta: doc.date;
+                            icon: doc.picture ? Icons.image : Icons.document;
+                            ring: list.keyboard-focus;
+                            spoken: "\{doc.title}, \{doc.kind}, \{doc.date}";
+                            clicked => { root.open-document(i); }
+                        }
+                        IconButton {
+                            x: parent.width - 48px;
+                            y: (parent.height - self.height) / 2;
+                            icon: Icons.more;
+                            label: "Aktionen für \{doc.title}";
+                            clicked => {
+                                root.chosen = i;
+                                actions.show();
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Tokens.hairline; }
+            HorizontalLayout {
+                padding: Tokens.space-4;
+                padding-bottom: root.bottom + Tokens.space-4;
+                spacing: Tokens.space-3;
+                if root.scan-available: Button {
+                    text: "Scannen";
+                    icon: Icons.scan;
+                    kind: ButtonKind.primary;
+                    horizontal-stretch: 1;
+                    enabled: root.working == "";
+                    clicked => { root.scan(); }
+                }
+                Button {
+                    text: "Datei hochladen";
+                    icon: Icons.upload;
+                    kind: root.scan-available ? ButtonKind.secondary : ButtonKind.primary;
+                    horizontal-stretch: 1;
+                    enabled: root.working == "";
+                    clicked => { root.pick(); }
+                }
+            }
+        }
+
+        // What is on its way, above the bottom bar.
+        if root.working != "": Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - root.bottom - 84px - self.height;
+            width: min(parent.width - 32px, 440px);
+            height: 44px;
+            border-radius: Type.radius-menu;
+            background: Tokens.toast;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.working;
+            accessible-live-region: AccessibleLiveness.polite;
+            HorizontalLayout {
+                padding-left: Tokens.space-4;
+                padding-right: Tokens.space-4;
+                spacing: Tokens.space-3;
+                Spinner { tint: Tokens.toast-ink; size: 18px; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.working;
+                    vertical-alignment: center;
+                    font-size: Type.meta;
+                    color: Tokens.toast-ink;
+                    horizontal-stretch: 1;
+                    accessible-role: AccessibleRole.none;
+                }
+            }
+        }
+
+        if root.toast != "": Toast {
+            x: (parent.width - self.width) / 2;
+            y: root.top + Tokens.space-2;
+            width: min(parent.width - 32px, 440px);
+            text: root.toast;
+            tone: root.toast-tone;
+            dismissed => { root.toast = ""; }
+        }
+    }
+
+    naming := Dialog {
+        width: root.width;
+        height: root.height;
+        title: "Dokument hochladen";
+        size: DialogSize.small;
+        phone: root.phone;
+        primary: "Hochladen";
+        accepted => { root.upload(root.upload-name); }
+        cancelled => { root.upload-cancelled(); }
+        TextField {
+            label: "Name";
+            hint: root.upload-detail;
+            text <=> root.upload-name;
+        }
+    }
+
+    actions := Dialog {
+        width: root.width;
+        height: root.height;
+        title: root.chosen >= 0 && root.chosen < root.documents.length ? root.documents[root.chosen].title : "";
+        size: DialogSize.small;
+        sheet: root.phone;
+        phone: root.phone;
+        secondary: "";
+        MenuList {
+            entries: [
+                { label: "Öffnen", icon: Icons.open },
+                { label: "Löschen", icon: Icons.delete, danger: true },
+            ];
+            activated(i) => {
+                actions.close();
+                if (i == 0) {
+                    root.open-document(root.chosen);
+                } else {
+                    doomed.show();
+                }
+            }
+        }
+    }
+
+    doomed := Dialog {
+        width: root.width;
+        height: root.height;
+        title: "Dokument löschen?";
+        warning: true;
+        size: DialogSize.small;
+        phone: root.phone;
+        primary: "Löschen";
+        danger: true;
+        accepted => { root.delete-document(root.chosen); }
+        Text {
+            text: "„\{root.chosen >= 0 && root.chosen < root.documents.length ? root.documents[root.chosen].title : ""}“ wird auf dem Server gelöscht.";
+            wrap: word-wrap;
+            font-size: Type.body;
+            color: Tokens.muted;
+        }
+    }
+
+    account := Dialog {
+        width: root.width;
+        height: root.height;
+        title: root.name;
+        size: DialogSize.small;
+        sheet: root.phone;
+        phone: root.phone;
+        secondary: "";
+        Text {
+            text: root.server;
+            wrap: word-wrap;
+            font-size: Type.meta;
+            color: Tokens.muted;
+        }
+        MenuList {
+            entries: [
+                { label: "Abmelden", icon: Icons.logout },
+                { label: "Anderer Server", icon: Icons.move },
+            ];
+            activated(i) => {
+                account.close();
+                if (i == 0) {
+                    root.logout();
+                } else {
+                    root.change-server();
+                }
+            }
+        }
     }
 }
