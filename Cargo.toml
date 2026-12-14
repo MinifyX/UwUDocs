@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/uwudocs-server"]
+members = ["crates/uwudocs-crypto", "crates/uwudocs-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,3 +32,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Password hashing is slow on purpose; unoptimised it makes tests crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
