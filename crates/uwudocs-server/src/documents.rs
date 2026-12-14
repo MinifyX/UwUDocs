@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use uwudocs_recognize::Fields;
 
+use rusqlite::OptionalExtension;
+
 use crate::{ApiError, AppState, Session, random_token};
 
 pub const MAX_UPLOAD: usize = 100 * 1024 * 1024;
@@ -31,27 +33,80 @@ fn extracted_aad(id: &str) -> Vec<u8> {
     [id.as_bytes(), b":extracted"].concat()
 }
 
+/// Text kept per document, and how much of it the recognition reads.
+const MAX_TEXT: usize = 1024 * 1024;
+const RECOGNIZE_CHARS: usize = 64 * 1024;
+/// Total time for reading one document.
+const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn truncate(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 /// Reads the text and recognises fields while the owner's key is unlocked; only the sealed
-/// result is stored.
-async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes) {
-    let text = st.extractor.text(&body).await;
+/// result is stored. Holds `_turn`, one of the server's slots for waiting documents.
+async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: tokio::sync::OwnedSemaphorePermit) {
+    let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&body)).await.ok().flatten();
     drop(body);
+    // Logged out or expired meanwhile: leave it pending, the next login picks it up again.
+    if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, &s)) {
+        return;
+    }
     let status = if text.is_some() { "done" } else { "unreadable" };
-    let text = text.unwrap_or_default();
+    let text = truncate(text.unwrap_or_default(), MAX_TEXT);
     let fields = tokio::task::spawn_blocking({
-        let text = text.clone();
-        move || uwudocs_recognize::recognize(&text)
+        let head = truncate(text.clone(), RECOGNIZE_CHARS);
+        move || uwudocs_recognize::recognize(&head)
     })
     .await
     .unwrap_or_default();
     let Ok(json) = serde_json::to_vec(&Extracted { text, fields, edited: false }) else { return };
     let sealed = s.data_key.seal(&extracted_aad(&id), &json);
+    // Only while still pending: a correction made meanwhile wins.
     let res = st.db.lock().expect("db lock").execute(
-        "UPDATE documents SET status = ?1, extracted = ?2 WHERE id = ?3",
+        "UPDATE documents SET status = ?1, extracted = ?2 WHERE id = ?3 AND status = 'pending'",
         rusqlite::params![status, sealed, id],
     );
     if let Err(e) = res {
         tracing::error!("saving recognised fields: {e}");
+    }
+}
+
+/// Takes one slot for a document waiting to be read; refused when the server is busy.
+fn processing_turn(st: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    st.processing.clone().try_acquire_owned().ok()
+}
+
+/// After login: reads the user's documents left pending (server restart, logout, busy server).
+pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND status = 'pending' LIMIT 20") else {
+            return;
+        };
+        q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+    };
+    for id in ids {
+        let Some(turn) = processing_turn(st) else { return };
+        let (st, s) = (st.clone(), s.clone());
+        tokio::spawn(async move {
+            let Ok(blob) = tokio::fs::read(blob_path(&st, &id)).await else { return };
+            let key = s.clone();
+            let aad = id.clone();
+            let Ok(Ok(plain)) =
+                tokio::task::spawn_blocking(move || key.data_key.decrypt_chunked(aad.as_bytes(), &blob)).await
+            else {
+                return;
+            };
+            process(st, s, id, Bytes::from(plain.to_vec()), turn).await;
+        });
     }
 }
 
@@ -90,6 +145,8 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_owned();
+    // Without a slot the document is still stored and read at the next login.
+    let turn = processing_turn(&st);
     let id = random_token();
     let meta = s.data_key.seal(id.as_bytes(), &serde_json::to_vec(&Meta { filename, content_type })?);
     let (key_session, id2, plain) = (s.clone(), id.clone(), body.clone());
@@ -104,7 +161,9 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         "INSERT INTO documents (id, owner, size, meta) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![id, s.user_id, i64::try_from(size)?, meta],
     )?;
-    tokio::spawn(process(st.clone(), s, id.clone(), body));
+    if let Some(turn) = turn {
+        tokio::spawn(process(st.clone(), s, id.clone(), body, turn));
+    }
     Ok(Json(json!({ "id": id, "status": "pending" })))
 }
 
@@ -165,11 +224,27 @@ pub async fn search(
     if words.is_empty() || q.q.len() > 256 {
         return Err(ApiError::BadRequest("search needs 1 to 256 characters"));
     }
-    let rows = rows(&st, s.user_id)?;
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 ORDER BY created_at DESC")?;
+        q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let mut out = Vec::new();
-        for r in &rows {
-            let (v, ex) = summary(&s, r)?;
+        // One document in memory at a time.
+        for id in ids {
+            let row: Option<Row> = st
+                .db
+                .lock()
+                .expect("db lock")
+                .query_row(
+                    "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
+                    rusqlite::params![id, s.user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some(r) = row else { continue };
+            let (v, ex) = summary(&s, &r)?;
             let hay = fold(&format!(
                 "{} {} {}",
                 v["filename"].as_str().unwrap_or(""),
@@ -190,7 +265,6 @@ fn owned_meta(st: &AppState, user_id: i64, id: &str) -> Result<Vec<u8>, ApiError
     if !valid_id(id) {
         return Err(ApiError::NotFound);
     }
-    use rusqlite::OptionalExtension;
     st.db
         .lock()
         .expect("db lock")
@@ -225,12 +299,20 @@ pub async fn download(
 }
 
 fn owned_extracted(st: &AppState, s: &Session, id: &str) -> Result<(String, Option<Extracted>), ApiError> {
-    owned_meta(st, s.user_id, id)?;
-    let (status, sealed): (String, Option<Vec<u8>>) = st.db.lock().expect("db lock").query_row(
-        "SELECT status, extracted FROM documents WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    if !valid_id(id) {
+        return Err(ApiError::NotFound);
+    }
+    let (status, sealed): (String, Option<Vec<u8>>) = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            rusqlite::params![id, s.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
     Ok((status, open_extracted(s, id, sealed.as_deref())?))
 }
 
@@ -246,6 +328,20 @@ pub async fn details(
     Ok(Json(json!({ "status": status, "fields": ex.fields, "text": ex.text, "edited": ex.edited })))
 }
 
+pub const MAX_FIELDS_BODY: usize = 16 * 1024;
+
+fn check_fields(f: &Fields) -> Result<(), ApiError> {
+    let texts = [&f.title, &f.sender, &f.doctor, &f.iban, &f.invoice_number];
+    if texts.iter().any(|t| t.as_ref().is_some_and(|t| t.chars().count() > 200)) {
+        return Err(ApiError::BadRequest("fields are limited to 200 characters"));
+    }
+    let date_ok = |d: &Option<String>| d.as_deref().is_none_or(uwudocs_recognize::valid_iso_date);
+    if !date_ok(&f.date) || !date_ok(&f.due) {
+        return Err(ApiError::BadRequest("dates must be YYYY-MM-DD"));
+    }
+    Ok(())
+}
+
 /// The person corrects the fields; the text stays.
 pub async fn set_fields(
     State(st): State<AppState>,
@@ -254,7 +350,11 @@ pub async fn set_fields(
     Json(fields): Json<Fields>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    let (_, ex) = owned_extracted(&st, &s, &id)?;
+    check_fields(&fields)?;
+    let (status, ex) = owned_extracted(&st, &s, &id)?;
+    if status == "pending" {
+        return Err(ApiError::Conflict("document is still being read"));
+    }
     let text = ex.map(|e| e.text).unwrap_or_default();
     let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&Extracted { text, fields, edited: true })?);
     st.db

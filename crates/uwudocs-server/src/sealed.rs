@@ -85,7 +85,23 @@ fn bad(msg: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, msg).into_response()
 }
 
-pub async fn handle(State((st, api)): State<(AppState, Router)>, wire: Bytes) -> Response {
+/// Header the server sets on the inner request with the client's address; never taken from the app.
+pub const CLIENT_IP_HEADER: &str = "x-uwudocs-client-ip";
+
+/// The client's address: the peer, or what the trusted reverse proxy says in `X-Real-IP`.
+fn client_ip(st: &AppState, req: &axum::extract::Request) -> Option<std::net::IpAddr> {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?.0.ip();
+    if st.trusted_proxy == Some(peer) {
+        return req.headers().get("x-real-ip")?.to_str().ok()?.trim().parse().ok();
+    }
+    Some(peer)
+}
+
+pub async fn handle(State((st, api)): State<(AppState, Router)>, req: axum::extract::Request) -> Response {
+    let ip = client_ip(&st, &req);
+    let Ok(wire) = to_bytes(req.into_body(), crate::documents::MAX_UPLOAD + 64 * 1024).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response();
+    };
     // Opening, the inner request and the reply each hold about one copy of the body.
     let kib = u32::try_from((wire.len() / 1024 + 64) * 3).unwrap_or(u32::MAX);
     let Ok(_budget) = st.memory_budget.clone().try_acquire_many_owned(kib) else {
@@ -122,6 +138,9 @@ pub async fn handle(State((st, api)): State<(AppState, Router)>, wire: Bytes) ->
         return reply(StatusCode::BAD_REQUEST, b"bad path").await;
     }
     let mut req = Request::builder().method(method).uri(&head.path);
+    if let Some(ip) = ip {
+        req = req.header(CLIENT_IP_HEADER, ip.to_string());
+    }
     for (name, value) in &head.headers {
         let name = name.to_ascii_lowercase();
         if PASSED_HEADERS.contains(&name.as_str())

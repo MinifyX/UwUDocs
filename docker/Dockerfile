@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Tesseract (German + English) and Poppler's pdftotext/pdftoppm, with the libraries they need that
 # distroless lacks, gathered under /tools at their real paths. Same approach as UwUMail Server.
-FROM debian:trixie-slim AS tools
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng poppler-utils \
  && rm -rf /var/lib/apt/lists/* \
@@ -26,7 +26,7 @@ RUN apt-get update \
     done \
  && /tools/usr/bin/tesseract --list-langs
 
-FROM debian:trixie-slim AS prep
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS prep
 COPY --from=build /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-server
 RUN chmod 755 /usr/local/bin/uwudocs-server && install -d -o 10001 -g 10001 /data
 

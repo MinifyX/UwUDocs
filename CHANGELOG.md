@@ -9,3 +9,5 @@
 - Sitzungen enden nach 24 h ohne Nutzung; nach 5 falschen Passwörtern wird der Name zunehmend lange gesperrt (max. 1 h).
 - Security-Review: erstes Konto nur mit Einmal-Code aus dem Log, Login-Versuche vor der Passwortprüfung gezählt, Längengrenzen, Speicherbudget für versiegelte Anfragen, Fehler ebenfalls versiegelt, Datenordner 0700, `mem_limit` in compose.
 - Erkennung auf dem Server: Text aus PDFs (pdftotext) oder per OCR (Tesseract, Scans über pdftoppm), alles über stdin/stdout ohne Dateien. Ohne KI erkannt: Art (Arztrechnung, Arztbericht, Rechnung), Absender, Arzt, Datum, Fälligkeit, Betrag, IBAN, Rechnungsnummer, Titel. Text und Felder verschlüsselt gespeichert; Felder korrigierbar; Suche über Name, Titel und Text.
+- Security-Review Erkennung: höchstens 32 wartende Dokumente, 5 min je Dokument, Ausgabe- und Bildgrößen begrenzt, Text max. 1 MB, Suche lädt Dokumente einzeln, Korrekturen werden nicht überschrieben, liegengebliebene Dokumente werden beim nächsten Login gelesen, Basis-Images gepinnt.
+- Login-Sperre pro Adresse (5 Versuche) und lockerer pro Name (20 Versuche); die echte Adresse kommt von Caddy (`UWUDOCS_TRUSTED_PROXY`, `X-Real-IP`).

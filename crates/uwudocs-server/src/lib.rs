@@ -49,6 +49,10 @@ pub struct AppState {
     /// Bytes (in KiB) that sealed requests may hold in memory at once, against exhaustion.
     pub memory_budget: Arc<tokio::sync::Semaphore>,
     pub extractor: Arc<extract::Extractor>,
+    /// The reverse proxy (Caddy) whose `X-Real-IP` header is believed (UWUDOCS_TRUSTED_PROXY).
+    pub trusted_proxy: Option<std::net::IpAddr>,
+    /// Documents that may wait to be read at once; each holds its plaintext and the owner's key.
+    pub processing: Arc<tokio::sync::Semaphore>,
     /// One-time code for creating the first account, printed to the log while there is none.
     pub setup_code: String,
 }
@@ -72,6 +76,8 @@ impl AppState {
             memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
             setup_code: random_token()[..16].to_owned(),
             extractor: Arc::default(),
+            trusted_proxy: std::env::var("UWUDOCS_TRUSTED_PROXY").ok().and_then(|v| v.parse().ok()),
+            processing: Arc::new(tokio::sync::Semaphore::new(32)),
             login_failures: Arc::default(),
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
@@ -140,7 +146,11 @@ fn api(state: AppState) -> Router {
         .route("/api/documents", get(documents::list).post(documents::upload))
         .route("/api/documents/{id}", get(documents::download).delete(documents::delete))
         .route("/api/documents/{id}/details", get(documents::details))
-        .route("/api/documents/{id}/fields", axum::routing::put(documents::set_fields))
+        .route(
+            "/api/documents/{id}/fields",
+            axum::routing::put(documents::set_fields)
+                .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
         .route("/api/search", get(documents::search))
         .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD))
         .with_state(state)

@@ -95,7 +95,8 @@ impl Extractor {
         let mut pages = Vec::new();
         for page in 1..=MAX_PAGES {
             let p = page.to_string();
-            let args = ["-r", "200", "-gray", "-png", "-f", &p, "-l", &p, "-singlefile", "-"];
+            // -scale-to bounds the picture however large the page claims to be.
+            let args = ["-r", "200", "-scale-to", "3500", "-gray", "-png", "-f", &p, "-l", &p, "-singlefile", "-"];
             // pdftoppm fails for a page past the end: that is where the document stops.
             let Some(png) = self.run(&self.pdftoppm, &args, pdf).await.filter(|b| !b.is_empty()) else { break };
             if let Some(text) = self.ocr(&png).await {
@@ -114,6 +115,9 @@ impl Extractor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
+            // One thread per Tesseract run: the slots, not OpenMP, decide how much runs at once.
+            .env("OMP_THREAD_LIMIT", "1")
+            // shortcut: no per-process memory limit (needs setrlimit); compose's mem_limit bounds the container.
             .spawn()
             .ok()?;
         let mut stdin = child.stdin.take()?;
@@ -127,6 +131,11 @@ impl Extractor {
             let mut limited = (&mut stdout).take(MAX_OUTPUT);
             let (_, read) = tokio::join!(feed, limited.read_to_end(&mut out));
             read.ok()?;
+            if out.len() as u64 >= MAX_OUTPUT {
+                // Cut off: the program would block writing the rest until the timeout.
+                let _ = child.start_kill();
+                return None;
+            }
             child.wait().await.ok()?.success().then_some(out)
         };
         tokio::time::timeout(self.timeout, work).await.ok()?

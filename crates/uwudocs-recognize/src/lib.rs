@@ -156,6 +156,19 @@ fn sender(text: &str) -> Option<String> {
         .map(|l| l.chars().take(80).collect())
 }
 
+/// Whether `s` is a real calendar date written YYYY-MM-DD.
+pub fn valid_iso_date(s: &str) -> bool {
+    let p: Vec<&str> = s.split('-').collect();
+    let [y, m, d] = p[..] else { return false };
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return false;
+    }
+    match (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>()) {
+        (Ok(y), Ok(m), Ok(d)) => (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m),
+        _ => false,
+    }
+}
+
 fn iso(c: &regex::Captures) -> Option<String> {
     let d: u32 = c[1].parse().ok()?;
     let m: u32 = c[2].parse().ok()?;
@@ -309,6 +322,14 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(f.date, None);
         assert_eq!(f.iban, None);
         assert_eq!(recognize("").kind, Some(Kind::Other));
+    }
+
+    #[test]
+    fn iso_date_check() {
+        assert!(valid_iso_date("2028-02-29"));
+        assert!(!valid_iso_date("2026-02-29"));
+        assert!(!valid_iso_date("2026-2-01"));
+        assert!(!valid_iso_date("x"));
     }
 
     #[test]

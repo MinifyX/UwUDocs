@@ -282,3 +282,28 @@ async fn unknown_binary_is_marked_unreadable() {
     let id = serde_json::from_slice::<Value>(&b).unwrap()["id"].as_str().unwrap().to_owned();
     assert_eq!(processed(&t, &token, &id).await["status"], "unreadable");
 }
+
+async fn login_from(t: &T, ip: &str, password: &str) -> u16 {
+    let req = Request::post("/api/login")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"name": "mini", "password": password}).to_string()))
+        .unwrap();
+    let (wire, rk) = seal(t, req).await;
+    let mut outer = Request::post("/api/sealed").body(Body::from(wire)).unwrap();
+    let addr: std::net::SocketAddr = format!("{ip}:40000").parse().unwrap();
+    outer.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    let res = t.app.clone().oneshot(outer).await.unwrap();
+    let plain = rk.open(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+    serde_json::from_slice::<ResponseHead>(unframe(&plain).unwrap().0).unwrap().status
+}
+
+#[tokio::test]
+async fn guessing_from_one_address_does_not_lock_out_the_owner() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    for _ in 0..5 {
+        assert_eq!(login_from(&t, "198.51.100.7", "wrong password!!").await, 401);
+    }
+    assert_eq!(login_from(&t, "198.51.100.7", PW).await, 429, "the guessing address is locked");
+    assert_eq!(login_from(&t, "203.0.113.5", PW).await, 200, "the owner elsewhere is not");
+}

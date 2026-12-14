@@ -12,8 +12,11 @@ use uwudocs_crypto::{Key, PasswordWrapped, RecoveryKey};
 
 use crate::{ApiError, AppState, Session, now, random_token};
 
-/// Failed logins before an account name is locked, and the first lock; each further failure doubles it.
+/// Failed logins before an address is locked, and the first lock; each further failure doubles it.
 const FREE_FAILURES: u32 = 5;
+/// Failed logins on one name from all addresses together, before the name itself is locked. Higher,
+/// so somebody who only knows the name cannot easily lock its owner out.
+const FREE_FAILURES_PER_NAME: u32 = 20;
 const FIRST_LOCK_SECS: i64 = 60;
 const MAX_LOCK_SECS: i64 = 3600;
 
@@ -94,39 +97,56 @@ fn wrapped_key(st: &AppState, name: &str) -> Result<Option<(i64, PasswordWrapped
 
 fn start_session(st: &AppState, user_id: i64, data_key: Key) -> String {
     let token = random_token();
-    let session = Session { user_id, data_key, last_used: now().into() };
-    st.sessions.lock().expect("sessions lock").insert(token.clone(), Arc::new(session));
+    let session = Arc::new(Session { user_id, data_key, last_used: now().into() });
+    st.sessions.lock().expect("sessions lock").insert(token.clone(), session.clone());
+    crate::documents::resume_pending(st, &session);
     token
 }
 
-/// Counts a login attempt for `name` before the password is checked, so parallel guesses
-/// cannot slip past the lock. Undone by `login_succeeded`.
-fn reserve_attempt(st: &AppState, name: &str) -> Result<(), ApiError> {
+/// Counts a login attempt under `key` before the password is checked, so parallel guesses
+/// cannot slip past the lock. Undone on success.
+fn reserve_attempt(st: &AppState, key: &str, free: u32) -> Result<(), ApiError> {
     let t = now();
     let mut failures = st.login_failures.lock().expect("failures lock");
-    if failures.get(name).is_some_and(|(_, until)| *until > t) {
+    if failures.get(key).is_some_and(|(_, until)| *until > t) {
         return Err(ApiError::TooManyAttempts);
     }
-    if failures.len() >= MAX_TRACKED_NAMES && !failures.contains_key(name) {
+    if failures.len() >= MAX_TRACKED_NAMES && !failures.contains_key(key) {
         failures.retain(|_, (_, until)| *until > t);
         if failures.len() >= MAX_TRACKED_NAMES {
             return Err(ApiError::TooManyAttempts);
         }
     }
-    let f = failures.entry(name.to_owned()).or_insert((0, 0));
+    let f = failures.entry(key.to_owned()).or_insert((0, 0));
     f.0 += 1;
-    if f.0 >= FREE_FAILURES {
-        f.1 = t + (FIRST_LOCK_SECS << (f.0 - FREE_FAILURES).min(6)).min(MAX_LOCK_SECS);
+    if f.0 >= free {
+        f.1 = t + (FIRST_LOCK_SECS << (f.0 - free).min(6)).min(MAX_LOCK_SECS);
     }
     Ok(())
 }
 
-pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Result<Json<Value>, ApiError> {
+/// Lock keys for a login: the address (strict) and the name (lenient). Without a known address
+/// only the name, strictly.
+fn attempt_keys(headers: &HeaderMap, name: &str) -> Vec<(String, u32)> {
+    match headers.get(crate::sealed::CLIENT_IP_HEADER).and_then(|v| v.to_str().ok()) {
+        Some(ip) => vec![(format!("ip:{ip}"), FREE_FAILURES), (format!("name:{name}"), FREE_FAILURES_PER_NAME)],
+        None => vec![(format!("name:{name}"), FREE_FAILURES)],
+    }
+}
+
+pub async fn login(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(c): Json<Credentials>,
+) -> Result<Json<Value>, ApiError> {
     let name = c.name.trim().to_owned();
     check_lengths(&name, &c.password)?;
     let _slot = st.kdf_slots.acquire().await?;
     // Unknown names count too, so the lock does not reveal which names exist.
-    reserve_attempt(&st, &name)?;
+    let keys = attempt_keys(&headers, &name);
+    for (key, free) in &keys {
+        reserve_attempt(&st, key, *free)?;
+    }
     let found = wrapped_key(&st, &name)?;
     let kdf = st.kdf;
     let unlocked = tokio::task::spawn_blocking(move || match found {
@@ -140,7 +160,11 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
     })
     .await?;
     let (id, key) = unlocked.ok_or(ApiError::Unauthorized)?;
-    st.login_failures.lock().expect("failures lock").remove(&name);
+    let mut failures = st.login_failures.lock().expect("failures lock");
+    for (k, _) in &keys {
+        failures.remove(k);
+    }
+    drop(failures);
     Ok(Json(json!({ "token": start_session(&st, id, key) })))
 }
 
@@ -187,6 +211,6 @@ pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Res
     )?;
     st.sessions.lock().expect("sessions lock").retain(|_, s| s.user_id != id);
     // The recovery key proves ownership, so it also lifts a lock others caused by guessing.
-    st.login_failures.lock().expect("failures lock").remove(r.name.trim());
+    st.login_failures.lock().expect("failures lock").remove(&format!("name:{}", r.name.trim()));
     Ok(Json(json!({ "token": start_session(&st, id, key) })))
 }
