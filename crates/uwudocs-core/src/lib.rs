@@ -1,5 +1,5 @@
 //! The UwUDocs client core: everything an app needs to talk to a UwUDocs server, without UI.
-//! The desktop app (GPUI) and the mobile apps (Slint) share it.
+//! The mobile apps (Slint) and the web interface (uwudocs-wasm) share it.
 
 #[cfg(feature = "http")]
 mod client;
