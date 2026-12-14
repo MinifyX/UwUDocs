@@ -1217,6 +1217,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uwudocs-crypto",
+ "uwudocs-recognize",
 ]
 
 [[package]]

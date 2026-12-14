@@ -15,11 +15,29 @@ struct T {
     data: std::path::PathBuf,
 }
 
+/// Stand-ins for the OCR programs: each swallows its input and prints a fixed text.
+fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{output}'\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+const SCANNED: &str = "Praxis Dr. med. Erika Musterfrau\nRechnungsdatum: 03.11.2026\nPrivatrechnung nach GOÄ\nGesamtbetrag: 87,12 €\nZahlbar bis: 03.12.2026";
+
 fn setup() -> T {
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::open(dir.path()).unwrap();
+    let mut st = AppState::open(&dir.path().join("data")).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
-    T { code: st.setup_code.clone(), app: app(st), data: dir.path().to_owned(), _dir: dir }
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    st.extractor = std::sync::Arc::new(uwudocs_server::extract::Extractor::with_programs(
+        &fake_program(&bin, "tesseract", SCANNED),
+        &fake_program(&bin, "pdftotext", ""),
+        &fake_program(&bin, "pdftoppm", "PNG"),
+    ));
+    T { code: st.setup_code.clone(), app: app(st), data: dir.path().join("data"), _dir: dir }
 }
 
 /// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
@@ -193,4 +211,74 @@ async fn replay_is_refused_for_the_sender() {
     let plain = rk.open(&sealed).unwrap();
     let (head, _) = unframe(&plain).unwrap();
     assert_eq!(serde_json::from_slice::<ResponseHead>(head).unwrap().status, 400);
+}
+
+/// Waits until the document has been processed (no fixed sleep: polls the real status).
+async fn processed(t: &T, token: &str, id: &str) -> Value {
+    for _ in 0..500 {
+        let (_, b) =
+            call(t, authed("GET", &format!("/api/documents/{id}/details"), token).body(Body::empty()).unwrap()).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        if v["status"] != "pending" {
+            return v;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("document {id} was never processed");
+}
+
+#[tokio::test]
+async fn scanned_pdf_is_read_recognised_searchable_and_correctable() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token)
+        .header("x-filename", "scan.pdf")
+        .header("content-type", "application/pdf")
+        .body(Body::from("%PDF-1.4 scanned"))
+        .unwrap();
+    let (_, b) = call(&t, req).await;
+    let id = serde_json::from_slice::<Value>(&b).unwrap()["id"].as_str().unwrap().to_owned();
+
+    let d = processed(&t, &token, &id).await;
+    assert_eq!(d["status"], "done");
+    assert_eq!(d["fields"]["kind"], "medical_invoice");
+    assert_eq!(d["fields"]["total_cents"], 8712);
+    assert_eq!(d["fields"]["due"], "2026-12-03");
+    assert!(d["text"].as_str().unwrap().contains("Musterfrau"));
+    let db = std::fs::read(t.data.join("uwudocs.sqlite3")).unwrap();
+    assert!(!db.windows(10).any(|w| w == b"Musterfrau"), "text is stored sealed");
+
+    let (_, b) = call(&t, authed("GET", "/api/search?q=musterfrau%20GOAE", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["id"], id.as_str());
+    let (_, b) = call(&t, authed("GET", "/api/search?q=zahnarzt", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().len(), 0);
+
+    let fix = json!({"kind": "medical_invoice", "title": "Blutbild", "total_cents": 9000});
+    let req = authed("PUT", &format!("/api/documents/{id}/fields"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(fix.to_string()))
+        .unwrap();
+    assert_eq!(call(&t, req).await.0, StatusCode::OK);
+    let d = processed(&t, &token, &id).await;
+    assert_eq!(d["fields"]["title"], "Blutbild");
+    assert_eq!(d["edited"], true);
+    assert!(d["text"].as_str().unwrap().contains("Musterfrau"), "text stays");
+}
+
+#[tokio::test]
+async fn unknown_binary_is_marked_unreadable() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token)
+        .header("x-filename", "x.bin")
+        .body(Body::from(vec![0u8, 159, 146, 150]))
+        .unwrap();
+    let (_, b) = call(&t, req).await;
+    let id = serde_json::from_slice::<Value>(&b).unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(processed(&t, &token, &id).await["status"], "unreadable");
 }

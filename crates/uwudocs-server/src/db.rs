@@ -23,6 +23,9 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
     ) STRICT;
     CREATE INDEX documents_owner ON documents(owner, created_at);",
+    // 2: text and recognised fields, sealed together; status says how far processing got.
+    "ALTER TABLE documents ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE documents ADD COLUMN extracted BLOB;",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod db;
 pub mod documents;
+pub mod extract;
 pub mod sealed;
 
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ pub struct AppState {
     pub started_at: i64,
     /// Bytes (in KiB) that sealed requests may hold in memory at once, against exhaustion.
     pub memory_budget: Arc<tokio::sync::Semaphore>,
+    pub extractor: Arc<extract::Extractor>,
     /// One-time code for creating the first account, printed to the log while there is none.
     pub setup_code: String,
 }
@@ -69,6 +71,7 @@ impl AppState {
             started_at: now(),
             memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
             setup_code: random_token()[..16].to_owned(),
+            extractor: Arc::default(),
             login_failures: Arc::default(),
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
@@ -136,6 +139,9 @@ fn api(state: AppState) -> Router {
         .route("/api/recover", post(accounts::recover))
         .route("/api/documents", get(documents::list).post(documents::upload))
         .route("/api/documents/{id}", get(documents::download).delete(documents::delete))
+        .route("/api/documents/{id}/details", get(documents::details))
+        .route("/api/documents/{id}/fields", axum::routing::put(documents::set_fields))
+        .route("/api/search", get(documents::search))
         .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD))
         .with_state(state)
 }

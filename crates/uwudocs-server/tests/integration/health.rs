@@ -11,7 +11,7 @@ async fn health_reports_schema() {
     assert_eq!(res.status(), StatusCode::OK);
     let body: serde_json::Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
     assert_eq!(body["ok"], true);
-    assert_eq!(body["schema"], 1);
+    assert!(body["schema"].as_i64().unwrap() >= 2);
 }
 
 #[test]
