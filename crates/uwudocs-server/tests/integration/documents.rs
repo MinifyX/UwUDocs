@@ -255,6 +255,10 @@ async fn scanned_pdf_is_read_recognised_searchable_and_correctable() {
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["id"], id.as_str());
     let (_, b) = call(&t, authed("GET", "/api/search?q=zahnarzt", &token).body(Body::empty()).unwrap()).await;
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().len(), 0);
+    // art:arztrechnung betrag:>80 "Gesamtbetrag: {Betrag}"
+    let q = "art%3Aarztrechnung%20betrag%3A%3E80%20%22Gesamtbetrag%3A%20%7BBetrag%7D%22";
+    let (_, b) = call(&t, authed("GET", &format!("/api/search?q={q}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["match"], "Gesamtbetrag: 87,12 €");
 
     let fix = json!({"kind": "medical_invoice", "title": "Blutbild", "total_cents": 9000});
     let req = authed("PUT", &format!("/api/documents/{id}/fields"), &token)

@@ -8,6 +8,7 @@ pub mod extract;
 pub mod intake;
 pub mod related;
 pub mod sealed;
+pub mod search;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

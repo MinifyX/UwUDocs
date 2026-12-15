@@ -48,6 +48,8 @@ export interface Doc {
   area: string | null;
   /** Put there by hand; otherwise sorted automatically. */
   area_by_hand: boolean;
+  /** In search results: the text a building block found, e.g. "Kundennummer: 4711". */
+  match?: string | null;
 }
 
 export interface Area {

@@ -358,12 +358,7 @@ pub struct Search {
     q: String,
 }
 
-/// Lower case, umlauts and ß spelled out, so "Mueller" finds "Müller".
-fn fold(s: &str) -> String {
-    s.to_lowercase().replace('ä', "ae").replace('ö', "oe").replace('ü', "ue").replace('ß', "ss")
-}
-
-/// Finds documents whose name, title or text contains every word of `q`.
+/// Finds documents for the search field's text (see `search`).
 // shortcut: decrypts all of the user's texts per search; fine for thousands of documents, add an
 // encrypted index (tantivy) when that gets slow.
 pub async fn search(
@@ -372,10 +367,12 @@ pub async fn search(
     axum::extract::Query(q): axum::extract::Query<Search>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    let words: Vec<String> = fold(&q.q).split_whitespace().take(16).map(str::to_owned).collect();
-    if words.is_empty() || q.q.len() > 256 {
-        return Err(ApiError::BadRequest("search needs 1 to 256 characters"));
+    if q.q.len() > 1024 {
+        return Err(ApiError::BadRequest("search needs at most 1024 characters"));
     }
+    let query = crate::search::parse(&q.q);
+    let areas: std::collections::HashMap<String, String> =
+        crate::areas::load(&st, &s)?.into_iter().map(|a| (a.id, a.name)).collect();
     let ids: Vec<String> = {
         let db = st.db.lock().expect("db lock");
         let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 ORDER BY created_at DESC")?;
@@ -396,14 +393,17 @@ pub async fn search(
                 )
                 .optional()?;
             let Some(r) = row else { continue };
-            let (v, ex) = summary(&s, &r)?;
-            let hay = fold(&format!(
-                "{} {} {}",
-                v["filename"].as_str().unwrap_or(""),
-                ex.as_ref().and_then(|e| e.fields.title.as_deref()).unwrap_or(""),
-                ex.as_ref().map_or("", |e| e.text.as_str())
-            ));
-            if words.iter().all(|w| hay.contains(w.as_str())) {
+            let (mut v, ex) = summary(&s, &r)?;
+            let ex = ex.unwrap_or_default();
+            let found = query.test(&crate::search::Candidate {
+                filename: v["filename"].as_str().unwrap_or(""),
+                text: &ex.text,
+                fields: &ex.fields,
+                area: ex.area.as_ref().and_then(|a| areas.get(a)).map(String::as_str),
+                created_at: r.2,
+            });
+            if let Some(shown) = found {
+                v["match"] = json!(shown);
                 out.push(v);
             }
         }
