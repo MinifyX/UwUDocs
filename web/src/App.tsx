@@ -58,7 +58,7 @@ export function App() {
     );
   return (
     <>
-      <main className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col gap-6 px-5 py-6">{body}</main>
+      <main className="flex min-h-dvh w-full flex-col gap-6 px-4 py-5 sm:px-6">{body}</main>
       <Toaster store={toasts} />
     </>
   );
@@ -356,7 +356,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           body={query ? "Kein Dokument enthält alle Suchwörter." : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."}
         />
       ) : (
-        <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(300px,2fr)_3fr]">
+        <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(340px,1fr)_2fr] 2xl:grid-cols-[minmax(420px,1fr)_3fr]">
           {/* On small screens the list and the open document take turns. */}
           <section aria-label="Dokumente" className={`flex min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}>
             <div role="group" aria-label="Nach Art filtern" className="flex flex-wrap gap-2">
@@ -664,7 +664,7 @@ function DocumentPanel({
 }
 
 function Preview({ doc, file }: { doc: api.Doc; file: { url: string; text?: string } | null }) {
-  const box = "h-[60dvh] min-h-80 w-full shrink-0 rounded-card border border-hairline bg-elevated";
+  const box = "h-[60dvh] min-h-80 lg:h-[72dvh] w-full shrink-0 rounded-card border border-hairline bg-elevated";
   if (!file)
     return (
       <div className={`${box} grid place-items-center`}>

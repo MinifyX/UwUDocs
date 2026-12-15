@@ -169,15 +169,38 @@ fn move_into(folder: &Path, sub: &str, path: &Path) -> std::io::Result<()> {
     std::fs::rename(path, target)
 }
 
+/// The usual document, picture and office types; anything else goes as a plain file.
 fn content_type(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
-        "heic" => "image/heic",
+        "heic" | "heif" => "image/heic",
         "txt" => "text/plain",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "rtf" => "application/rtf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "pages" => "application/vnd.apple.pages",
+        "numbers" => "application/vnd.apple.numbers",
+        "key" => "application/vnd.apple.keynote",
+        "eml" => "message/rfc822",
+        "msg" => "application/vnd.ms-outlook",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
         _ => "application/octet-stream",
     }
 }
@@ -203,6 +226,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(DONE).join("1-scan.pdf")).unwrap(), b"%PDF-1");
         assert!(ready_files(&dir, &mut seen).unwrap().is_empty());
         assert_eq!(content_type("Brief.PDF"), "application/pdf");
+        assert_eq!(content_type("Tabelle.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

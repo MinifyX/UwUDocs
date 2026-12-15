@@ -62,6 +62,8 @@ fn is_picture(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"II*\0")
         || bytes.starts_with(b"MM\0*")
         || (bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"BM")
 }
 
 fn letters(text: &str) -> usize {
