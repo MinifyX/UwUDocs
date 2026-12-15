@@ -24,11 +24,18 @@ fn main() {
             if f.date.as_deref() == Some(&name[..10]) {
                 date_ok += 1;
             } else if std::env::var_os("DATES").is_some() {
-                println!("DATUM {} != {:?}", &name[..10], f.date);
+                println!("DATUM {} != {:?} {}", &name[..10], f.date, name);
             }
             if let Some(sender) = name.split(['–', '-']).map(str::trim).filter(|p| !p.is_empty()).nth(3) {
                 senders.push((sender.to_owned(), f.sender.clone().unwrap_or_default()));
             }
+        }
+        if std::env::var_os("AMOUNTS").is_some() && d["label"] == "invoice" {
+            println!(
+                "BETRAG {:>10} {}",
+                f.total_cents.map_or("-".into(), |c| format!("{},{:02}", c / 100, c % 100)),
+                name
+            );
         }
         let got = serde_json::to_value(f.kind).unwrap().as_str().unwrap_or("none").to_owned();
         let want = d["label"].as_str().unwrap_or("").to_owned();

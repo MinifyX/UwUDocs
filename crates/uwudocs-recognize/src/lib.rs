@@ -48,12 +48,35 @@ fn re(s: &str) -> Regex {
     Regex::new(s).expect("valid pattern")
 }
 
+/// 1.234,56 € · EUR 49,90 · 39,26 Euro · EUR 45.15 (English).
 static AMOUNT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})\s*(?:€|EUR\b)|(?:€|EUR)\s*(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})")
+    re(
+        r"(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})\s*(?:€|EUR\b|Euro\b)|(?:€|EUR)\s*(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})\b|(?:€|EUR)\s*(\d+)\.(\d{2})\b|\b(\d+)\.(\d{2})\s*(?:€|EUR\b)",
+    )
 });
-static TOTAL_LABEL: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)(gesamtbetrag|rechnungsbetrag|endbetrag|zu zahlen|zahlbetrag|gesamtsumme|summe|betrag)"));
-static DATE: LazyLock<Regex> = LazyLock::new(|| re(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})\b"));
+/// An amount without a currency sign, for lines that name the currency elsewhere ("Total EUR inkl. MwSt. 653,00").
+static BARE_AMOUNT: LazyLock<Regex> = LazyLock::new(|| re(r"\b(\d{1,3}(?:\.\d{3})*|\d+),(\d{2})\b"));
+static CURRENCY: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(€|\beur\b|\beuro\b)"));
+static TOTAL_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(gesamtbetrag|rechnungsbetrag|endbetrag|zu zahlen|zahlbetrag|gesamtsumme|gesamtpreis|summe|betrag|total|payout|amount due)",
+    )
+});
+/// Lines that hold part of the total, or nothing left to pay.
+static NOT_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(netto|\bnet\b|ohne (?:mwst|ust|steuer)|excl|exkl|zzgl|mwst\.?-betrag|enthaltene mwst|offener betrag|zwischensumme|subtotal)",
+    )
+});
+const MONTHS: &str = "januar|jänner|january|jan|februar|february|feb|märz|maerz|march|mär|mar|april|apr|mai|may|juni|june|jun|juli|july|jul|august|aug|september|sept|sep|oktober|october|okt|oct|november|nov|dezember|december|dez|dec";
+/// 3.11.2026, 3.11.26, 2026-11-03, 03/11/2026, 3. November 2026, 3 Nov. 2026, November 3, 2026.
+static DATE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?i)\b(?:(\d{{1,2}})\.(\d{{1,2}})\.(\d{{4}}|\d{{2}})|(\d{{4}})-(\d{{2}})-(\d{{2}})|(\d{{1,2}})/(\d{{1,2}})/(\d{{4}})|(\d{{1,2}})\.?\s+({MONTHS})\.?\s+(\d{{4}})|({MONTHS})\.?\s+(\d{{1,2}}),?\s+(\d{{4}}))\b"
+    ))
+});
+/// Dates of birth are never the document's date.
+static BIRTH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(geburt|geb\.|geboren|birth|fecha nac)"));
 static DATE_LABEL: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(rechnungsdatum|datum|ausgestellt am|befunddatum|untersuchung am)"));
 static DUE_LABEL: LazyLock<Regex> =
@@ -91,6 +114,7 @@ const RULES: &[(Kind, &[(&str, u32)])] = &[
     (
         Kind::Tax,
         &[
+            ("dac7", 4),
             ("lohnsteuerbescheinigung", 5),
             ("steuerbescheid", 4),
             ("einkommensteuer", 2),
@@ -195,7 +219,6 @@ const RULES: &[(Kind, &[(&str, u32)])] = &[
             ("meldebescheinigung", 5),
             ("zeugnis", 4),
             ("urkunde", 4),
-            ("zertifikat", 3),
             ("bescheinigung", 3),
             ("sozialversicherungsausweis", 4),
             ("bestatigung", 1),
@@ -214,6 +237,9 @@ const HEAD_CHARS: usize = 400;
 const MIN_SCORE: u32 = 3;
 
 /// Lower case, umlauts without dots (OCR often drops them), ß as ss.
+static CONTRACT_REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"vertrags(?:konto|kontonummer|nummer|nr|partner|-nr|-nummer)"));
+
 fn fold(s: &str) -> String {
     s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
@@ -229,7 +255,8 @@ fn score(text: &str, head: &str, words: &[(&str, u32)]) -> u32 {
 /// The kind with the most weight. Medical kinds only with something medical in the text, a
 /// doctor's invoice only if it also reads like an invoice.
 fn classify(text: &str) -> Kind {
-    let folded = fold(text);
+    // Reference fields on bills ("Vertragskonto 5678") do not make a bill a contract.
+    let folded = CONTRACT_REFERENCE.replace_all(&fold(text), "").into_owned();
     let mut cut = HEAD_CHARS.min(folded.len());
     while !folded.is_char_boundary(cut) {
         cut -= 1;
@@ -262,14 +289,15 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
     let medical = matches!(kind, Kind::MedicalInvoice | Kind::MedicalReport);
 
-    let date = labelled_date(text, &DATE_LABEL).or_else(|| DATE.captures_iter(text).find_map(|c| iso(&c)));
-    let due = labelled_date(text, &DUE_LABEL).or_else(|| {
+    let found = dates(text);
+    let date = labelled_date(text, &found, &DATE_LABEL).or_else(|| found.first().map(|d| d.2.clone()));
+    let due = labelled_date(text, &found, &DUE_LABEL).or_else(|| {
         let days: i64 = DUE_DAYS.captures(text)?.get(1)?.as_str().parse().ok()?;
         add_days(date.as_deref()?, days)
     });
@@ -325,13 +353,65 @@ fn german_date(iso: &str) -> String {
     format!("{}.{}.{}", p[2], p[1], p[0])
 }
 
-/// First line with letters that is not a label or a date: usually the letterhead.
+/// A company: up to six capitalised words (or a domain like "shop1.example") ending in its legal form.
+static COMPANY: LazyLock<Regex> = LazyLock::new(|| {
+    let word = r"(?:\p{Lu}[\w.&'+-]+|\p{Ll}[\w-]*\.[a-z]{2,})";
+    re(&format!(
+        r"((?:{word}[ \t]+(?:(?:für|und|der|des|&|am|im)[ \t]+)?){{0,5}}{word})[ \t]+(GmbH(?:[ \t]*&[ \t]*Co\.?[ \t]*KG)?|gGmbH|mbH|AG|KGaA|KG|OHG|eG|e\.[ \t]?V\.|UG|Ltd\.?|Limited|Inc\.?|LLC|S\.à[ \t]?r\.l\.|S\.A\.?|B\.V\.|ApS)(?:[^\w]|$)"
+    ))
+});
+/// Authorities, banks, insurers, practices and schools: names that stand alone, or a kind of
+/// place followed by its name ("Finanzamt Musterstadt", "Praxis Dr. Muster").
+static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i:\b(Deutsche Rentenversicherung(?:[ \t]+[\p{Lu}][\w-]*)?|Bundeszentralamt für Steuern|Agentur für Arbeit|Industrie- und Handelskammer|Handwerkskammer|Knappschaft|Techniker Krankenkasse|Sparkasse(?:[ \t]+[\p{Lu}][\w-]*){0,2})\b)|\b((?:\p{Lu}[\w.]*-)+(?:Gymnasium|Realschule|Gesamtschule|Grundschule|Klinik|Klinikum|Krankenhaus))\b|\b((?i:Finanzamt|Volksbank|Raiffeisenbank|Krankenkasse|Jobcenter|Stadtverwaltung|Landratsamt|Zahnarztpraxis|Arztpraxis|Praxis|Klinik|Krankenhaus|Gymnasium|Berufskolleg|Realschule|Gesamtschule|Universität|Hochschule|Amtsgericht)(?:[ \t]+(?:(?:am|im|an der|zum|zur|für)[ \t]+)?(?:Dr\.[ \t]+(?:med\.[ \t]+)?)?[\p{Lu}][\w.-]*){1,3})",
+    )
+});
+static MAIL_FROM: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?im)^\s*(?:from|von|absender)\s*:.*?@([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})"));
+/// Lines read for the letterhead.
+const SENDER_LINES: usize = 60;
+
+/// Who sent it: a company by its legal form or an institution, from the top of the letter (two
+/// lines read together, for names broken over lines); else the domain of a mail's sender. None
+/// rather than a guess: a wrong sender is worse than none.
 fn sender(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| l.len() >= 3 && l.chars().filter(|c| c.is_alphabetic()).count() >= 3)
-        .find(|l| !DATE.is_match(l) && !l.to_lowercase().starts_with("seite") && !l.to_lowercase().contains("rechnung"))
-        .map(|l| l.chars().take(80).collect())
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(SENDER_LINES).collect();
+    let tidy = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
+    // Letterheads put address parts after a separator: "Beispiel GmbH · Straße 1 · 12345 Ort".
+    let parts = |l: &str| l.split(['·', '•', '|', '\u{2022}']).map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+    let find = |l: &str| {
+        parts(l).iter().find_map(|part| {
+            COMPANY
+                .captures(part)
+                .map(|c| {
+                    // "RECHNUNG. Beispiel GmbH": a heading run into the name.
+                    let name = c[1]
+                        .split_whitespace()
+                        .skip_while(|w| w.len() > 3 && w.ends_with(['.', ':']))
+                        .collect::<Vec<_>>();
+                    tidy(&format!("{} {}", name.join(" "), &c[2]))
+                })
+                .or_else(|| {
+                    INSTITUTION
+                        .captures(part)
+                        .and_then(|c| c.get(1).or(c.get(2)).or(c.get(3)))
+                        .map(|m| tidy(m.as_str()))
+                })
+        })
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(found) = find(line) {
+            return Some(found);
+        }
+        // Read with the next line only when that line names nobody by itself.
+        if let Some(next) = lines.get(i + 1).filter(|n| find(n).is_none())
+            && let Some(found) = find(&format!("{line} {next}"))
+        {
+            return Some(found);
+        }
+    }
+    MAIL_FROM.captures(text).map(|c| c[1].to_lowercase())
 }
 
 /// Whether `s` is a real calendar date written YYYY-MM-DD.
@@ -347,10 +427,36 @@ pub fn valid_iso_date(s: &str) -> bool {
     }
 }
 
+fn month(name: &str) -> Option<u32> {
+    let n = name.to_lowercase();
+    let i = ["jan", "feb", "mar", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez"]
+        .iter()
+        .position(|p| n.starts_with(p))
+        .or_else(|| match n.chars().take(3).collect::<String>().as_str() {
+            "jän" => Some(0),
+            "mär" | "mae" => Some(2),
+            "may" => Some(4),
+            "oct" => Some(9),
+            "dec" => Some(11),
+            _ => None,
+        })?;
+    Some(i as u32 + 1)
+}
+
 fn iso(c: &regex::Captures) -> Option<String> {
-    let d: u32 = c[1].parse().ok()?;
-    let m: u32 = c[2].parse().ok()?;
-    let mut y: u32 = c[3].parse().ok()?;
+    let num = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+    let (d, m, mut y) = if let Some(d) = num(1) {
+        (d, num(2)?, num(3)?)
+    } else if let Some(y) = num(4) {
+        (num(6)?, num(5)?, y)
+    } else if let (Some(a), Some(b)) = (num(7), num(8)) {
+        // Day first as in Europe; month first (US) only when the day-first reading is impossible.
+        if b <= 12 { (a, b, num(9)?) } else { (b, a, num(9)?) }
+    } else if let Some(d) = num(10) {
+        (d, month(c.get(11)?.as_str())?, num(12)?)
+    } else {
+        (num(14)?, month(c.get(13)?.as_str())?, num(15)?)
+    };
     if y < 100 {
         y += 2000;
     }
@@ -386,36 +492,69 @@ fn add_days(iso: &str, days: i64) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
-/// A date on the same line as the label, or on the next line.
-fn labelled_date(text: &str, label: &Regex) -> Option<String> {
+/// Valid dates as (line, byte offset in the line, ISO), in reading order. Leaves out dates of
+/// birth: labelled just before on the same line, or captioned on the line above or below.
+fn dates(text: &str) -> Vec<(usize, usize, String)> {
     let lines: Vec<&str> = text.lines().collect();
+    // A caption without a date of its own, on the nearest line with text above or below.
+    let caption = |l: Option<&&str>| l.is_some_and(|l| l.len() < 120 && BIRTH.is_match(l) && !DATE.is_match(l));
+    let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if let Some(m) = label.find(line) {
-            let rest = &line[m.end()..];
-            let found = DATE.captures(rest).or_else(|| lines.get(i + 1).and_then(|l| DATE.captures(l)));
-            if let Some(d) = found.and_then(|c| iso(&c)) {
-                return Some(d);
+        let above = lines[..i].iter().rev().find(|l| !l.trim().is_empty());
+        let below = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+        for c in DATE.captures_iter(line) {
+            let m = c.get(0).expect("whole match");
+            // The 30 characters before the date, not counting the gap in a form.
+            let before = line[..m.start()].trim_end();
+            let mut from = before.len().saturating_sub(30);
+            while !before.is_char_boundary(from) {
+                from -= 1;
+            }
+            if BIRTH.is_match(&before[from..]) || caption(above) || caption(below) {
+                continue;
+            }
+            if let Some(d) = iso(&c) {
+                out.push((i, m.start(), d));
             }
         }
     }
-    None
+    out
+}
+
+/// A date on the same line after the label, or on the next line.
+fn labelled_date(text: &str, found: &[(usize, usize, String)], label: &Regex) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines.iter().enumerate().find_map(|(i, line)| {
+        let end = label.find(line)?.end();
+        // A short caption without its own date, like "Ort, Datum" under the signature line, names the line above.
+        let caption = line.trim().len() < 30 && !found.iter().any(|d| d.0 == i);
+        let above = lines[..i].iter().rposition(|l| !l.trim().is_empty());
+        found
+            .iter()
+            .find(|(l, at, _)| (*l == i && *at >= end) || *l == i + 1)
+            .or_else(|| found.iter().find(|d| caption && Some(d.0) == above))
+            .map(|d| d.2.clone())
+    })
 }
 
 fn cents(c: &regex::Captures) -> Option<i64> {
-    let (euros, ct) = match (c.get(1), c.get(2), c.get(3), c.get(4)) {
-        (Some(e), Some(ct), _, _) | (_, _, Some(e), Some(ct)) => (e.as_str(), ct.as_str()),
-        _ => return None,
-    };
+    // Euros and cents sit in the first pair of groups that matched.
+    let (euros, ct) = (1..c.len()).step_by(2).find_map(|i| Some((c.get(i)?.as_str(), c.get(i + 1)?.as_str())))?;
     let euros: i64 = euros.replace('.', "").parse().ok()?;
     euros.checked_mul(100)?.checked_add(ct.parse().ok()?)
 }
 
-/// The amount on a total line; otherwise the largest amount in the text.
+/// The first amount on a total line (the largest such line wins); otherwise the largest amount
+/// in the text. Net, tax and nothing-left-to-pay lines do not count.
 fn total(text: &str) -> Option<i64> {
     let labelled = text
         .lines()
-        .filter(|l| TOTAL_LABEL.is_match(l))
-        .filter_map(|l| AMOUNT.captures_iter(l).filter_map(|c| cents(&c)).last())
+        .filter(|l| TOTAL_LABEL.is_match(l) && !NOT_TOTAL.is_match(l))
+        .filter_map(|l| {
+            let first = AMOUNT.captures(l).and_then(|c| cents(&c));
+            first.or_else(|| CURRENCY.is_match(l).then(|| BARE_AMOUNT.captures(l).and_then(|c| cents(&c))).flatten())
+        })
+        .filter(|c| *c > 0)
         .max();
     labelled.or_else(|| AMOUNT.captures_iter(text).filter_map(|c| cents(&c)).max())
 }
@@ -522,6 +661,60 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(kind("Einverstandniserklarung\nzur Datenweitergabe"), Kind::Contract);
         assert_eq!(kind("Ihr Zugang zu Arbeitnehmer online\nErstpasswort: abc"), Kind::Other);
         assert_eq!(recognize("Abrechnung der Brutto/Netto-Bezüge\nDr. Chef GmbH").doctor, None);
+    }
+
+    #[test]
+    fn reads_dates_in_many_spellings_but_not_birthdays() {
+        let date = |t: &str| recognize(t).date;
+        assert_eq!(date("Rechnungsdatum: 17 april 2023").as_deref(), Some("2023-04-17"));
+        assert_eq!(date("Firma\n10. Sep 2025").as_deref(), Some("2025-09-10"));
+        assert_eq!(date("Firma\n31. Jan. 2026").as_deref(), Some("2026-01-31"));
+        assert_eq!(date("Willich, den 2. Juli 2021").as_deref(), Some("2021-07-02"));
+        assert_eq!(date("Printed On January 29, 2026").as_deref(), Some("2026-01-29"));
+        assert_eq!(date("Datum 3. März 2026").as_deref(), Some("2026-03-03"));
+        assert_eq!(date("Report\n11/13/2025").as_deref(), Some("2025-11-13"));
+        assert_eq!(date("Willich 11/12/2025").as_deref(), Some("2025-12-11"));
+        assert_eq!(date("Created 2026-02-01").as_deref(), Some("2026-02-01"));
+        assert_eq!(date("Geburtsdatum: 10.05.2005\nKrefeld, 28.06.2023").as_deref(), Some("2023-06-28"));
+    }
+
+    #[test]
+    fn finds_the_sender_by_legal_form_or_institution() {
+        let sender = |t: &str| recognize(t).sender;
+        assert_eq!(sender("Beispiel GmbH · Musterweg 2 · 12345 Musterstadt").as_deref(), Some("Beispiel GmbH"));
+        assert_eq!(sender("Ihre Bestellung\nMuster Handel AG\nRechnung").as_deref(), Some("Muster Handel AG"));
+        assert_eq!(sender("Max Muster\nFinanzamt Musterstadt\nBescheid").as_deref(), Some("Finanzamt Musterstadt"));
+        assert_eq!(
+            sender("Ihre Versicherungsnummer\nDeutsche\nRentenversicherung\nBund").as_deref(),
+            Some("Deutsche Rentenversicherung")
+        );
+        assert_eq!(
+            sender("Betreff: Auszahlung\nFrom: no-reply@payouts.example.com").as_deref(),
+            Some("payouts.example.com")
+        );
+        assert_eq!(sender("Jahreszeugnis\nNoten"), None);
+    }
+
+    #[test]
+    fn contract_number_on_a_bill_is_no_contract() {
+        let f = recognize("Stadtwerke Musterstadt\nAbschlag Strom Januar 2027\nZählernummer 1234 Vertragskonto 5678");
+        assert_ne!(f.kind, Some(Kind::Contract));
+    }
+
+    #[test]
+    fn finds_the_gross_total() {
+        let total = |t: &str| recognize(&format!("Rechnung\n{t}")).total_cents;
+        assert_eq!(
+            total("Gesamt EUR ohne MwSt. 548,74\nMwSt.-Betrag 19 % 104,26\nTotal EUR inkl. MwSt. 653,00"),
+            Some(65_300)
+        );
+        assert_eq!(
+            total("Rechnungsbetrag: 39,26 Euro\nenthaltene MwSt (7%) bezogen auf 39,26 Euro: 2,57 Euro"),
+            Some(3926)
+        );
+        assert_eq!(total("Gesamtpreis brutto 53,35 €\noffener Betrag 0,00 €"), Some(5335));
+        assert_eq!(total("Betrag (brutto) 5,99 € (darin 19 % USt. 0,96 €)"), Some(599));
+        assert_eq!(total("Your payout: EUR 45.15"), Some(4515));
     }
 
     #[test]
