@@ -59,7 +59,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One document as the list shows it.
+/// One document as the list shows it. Fields past `created_at` default when a server leaves them out.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Document {
     pub id: String,
@@ -67,6 +67,32 @@ pub struct Document {
     pub content_type: String,
     /// Unix seconds.
     pub created_at: i64,
+    /// `pending`, `done` or `unreadable`.
+    #[serde(default)]
+    pub status: String,
+    /// What was recognised (title, sender, date, total_cents, ...), `null` while pending. Kept as
+    /// JSON so a server with newer kinds or fields does not break an older app.
+    #[serde(default)]
+    pub fields: Option<Value>,
+    /// Ids of the areas (see `areas()`) it sits in.
+    #[serde(default)]
+    pub areas: Vec<String>,
+    /// The areas were chosen by hand; otherwise sorted automatically.
+    #[serde(default)]
+    pub area_by_hand: bool,
+    /// Where the intake agent took it from, e.g. `uwumail:<emailId>/<blobId>`.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// An area documents are sorted into.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Area {
+    pub id: String,
+    pub name: String,
+    /// Words that put a document into this area.
+    #[serde(default)]
+    pub words: Vec<String>,
 }
 
 /// A connection to one server. Cheap to clone; clones share the login.
@@ -125,6 +151,17 @@ impl Client {
         self.token.lock().expect("token lock").is_some()
     }
 
+    /// The session token, for the app to keep (e.g. in the OS keychain). Sessions end on the
+    /// server after 30 idle days or at logout; then calls fail with `Error::Unauthorized`.
+    pub fn token(&self) -> Option<Zeroizing<String>> {
+        self.token.lock().expect("token lock").clone()
+    }
+
+    /// Takes up a session kept from an earlier `token()`, without logging in again.
+    pub fn set_token(&self, token: &str) {
+        *self.token.lock().expect("token lock") = Some(Zeroizing::new(token.to_owned()));
+    }
+
     /// Creates the first account with the one-time code from the server log. Returns the
     /// recovery key, shown this once. Does not log in.
     pub fn setup(&self, name: &str, password: &str, setup_code: &str) -> Result<Zeroizing<String>, Error> {
@@ -164,6 +201,23 @@ impl Client {
             documents: Vec<Document>,
         }
         serde_json::from_slice::<List>(&body).map(|l| l.documents).map_err(|_| Error::Protocol("Liste unlesbar"))
+    }
+
+    pub fn areas(&self) -> Result<Vec<Area>, Error> {
+        let body = self.call("GET", "/api/areas", &[], &[])?;
+        #[derive(Deserialize)]
+        struct List {
+            areas: Vec<Area>,
+        }
+        serde_json::from_slice::<List>(&body).map(|l| l.areas).map_err(|_| Error::Protocol("Bereiche unlesbar"))
+    }
+
+    /// Puts the document into these areas by hand (`Some(&[])`: into none); `None` hands it back
+    /// to automatic sorting.
+    pub fn set_area(&self, id: &str, areas: Option<&[String]>) -> Result<(), Error> {
+        let body = json!({ "areas": areas }).to_string();
+        let path = format!("/api/documents/{}/area", percent_encode(id));
+        self.call("PUT", &path, &[("content-type", "application/json")], body.as_bytes()).map(drop)
     }
 
     /// Returns the new document's id.

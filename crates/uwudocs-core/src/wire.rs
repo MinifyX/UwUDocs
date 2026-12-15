@@ -29,6 +29,17 @@ pub struct IntakeHead {
     pub content_type: String,
     /// Unix seconds; when the file arrived at the agent.
     pub created_at: i64,
+    /// Where the file comes from, e.g. `uwumail:<emailId>` or `uwumail:<emailId>/<blobId>`.
+    /// At most 200 bytes of printable ASCII (`valid_source`); otherwise the server drops it.
+    /// Older servers ignore it, older agents leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+pub const MAX_SOURCE: usize = 200;
+
+pub fn valid_source(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_SOURCE && s.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
 pub fn frame(head: &[u8], body: &[u8]) -> Vec<u8> {
@@ -52,5 +63,16 @@ mod tests {
         assert_eq!(unframe(&f), Some((&b"{}"[..], &b"body"[..])));
         assert_eq!(unframe(&f[..5]), None);
         assert_eq!(unframe(&[0xff; 4]), None);
+    }
+
+    #[test]
+    fn source_is_optional_and_checked() {
+        let old: IntakeHead = serde_json::from_str(r#"{"filename":"a","content_type":"b","created_at":1}"#).unwrap();
+        assert_eq!(old.source, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("source"));
+        assert!(valid_source("uwumail:M1/B2"));
+        for bad in ["", "uwumail:ä", "a\nb", &"x".repeat(201)] {
+            assert!(!valid_source(bad), "{bad}");
+        }
     }
 }

@@ -8,7 +8,12 @@ use uwudocs_core::{Client, Error};
 use crate::client::{PW, serve};
 
 fn head(name: &str) -> IntakeHead {
-    IntakeHead { filename: name.into(), content_type: "application/pdf".into(), created_at: 1_700_000_000 }
+    IntakeHead {
+        filename: name.into(),
+        content_type: "application/pdf".into(),
+        created_at: 1_700_000_000,
+        source: None,
+    }
 }
 
 fn wait_for(c: &Client, n: usize) -> Vec<uwudocs_core::Document> {
@@ -49,8 +54,12 @@ fn agent_files_arrive_sealed_and_are_taken_in() {
     // While logged in it arrives at once; a second pairing keeps the same key.
     let (token2, key2) = c.pair_agent().unwrap();
     assert_eq!(key, key2);
-    agent.send_to_inbox(&token2, &key2, &head("Zweiter.pdf"), b"%PDF-1.7 zwei").unwrap();
-    assert_eq!(wait_for(&c, 2).len(), 2);
+    let from_mail = IntakeHead { source: Some("uwumail:M1/B2".into()), ..head("Zweiter.pdf") };
+    agent.send_to_inbox(&token2, &key2, &from_mail, b"%PDF-1.7 zwei").unwrap();
+    let docs = wait_for(&c, 2);
+    assert_eq!(docs.len(), 2);
+    let sources: Vec<_> = docs.iter().map(|d| (d.filename.as_str(), d.source.as_deref())).collect();
+    assert!(sources.contains(&("Zweiter.pdf", Some("uwumail:M1/B2"))) && sources.contains(&("Scan Brief.pdf", None)));
     assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
 
     c.revoke_agents().unwrap();
@@ -70,12 +79,17 @@ fn a_lost_or_odd_agent_file_does_not_block_the_others() {
     agent.send_to_inbox(&token, &key, &head("Weg.pdf"), b"%PDF-1.7 weg").unwrap();
     let lost = std::fs::read_dir(dir.path().join("inbox")).unwrap().next().unwrap().unwrap().path();
     std::fs::remove_file(lost).unwrap();
-    let odd = IntakeHead { content_type: "text/plain\r\nX-Evil: 1".into(), ..head("Brief.txt") };
+    let odd = IntakeHead {
+        content_type: "text/plain\r\nX-Evil: 1".into(),
+        source: Some("uwumail:\n".into()),
+        ..head("Brief.txt")
+    };
     agent.send_to_inbox(&token, &key, &odd, b"Hallo").unwrap();
 
     c.login("mini", PW).unwrap();
     let docs = wait_for(&c, 1);
     assert_eq!((docs[0].filename.as_str(), docs[0].content_type.as_str()), ("Brief.txt", "application/octet-stream"));
+    assert_eq!(docs[0].source, None);
     assert_eq!(&**c.download(&docs[0].id).unwrap(), b"Hallo");
     assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
 }

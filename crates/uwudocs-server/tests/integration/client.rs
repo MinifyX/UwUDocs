@@ -55,9 +55,25 @@ fn client_round_trip_with_pinned_key() {
         c.upload_dated("x.pdf", "application/pdf", b"x", Some(i64::MAX)),
         Err(Error::Server { status: 400, .. })
     ));
+
+    // Areas by hand, and back to automatic sorting.
+    assert!(c.areas().unwrap().is_empty());
+    assert_eq!(
+        c.set_area(&id, Some(&["nope".into()])).err().map(|e| matches!(e, Error::Server { status: 400, .. })),
+        Some(true)
+    );
+    let doc = &c.documents().unwrap()[0];
+    assert_eq!((doc.source.as_deref(), doc.areas.len(), doc.area_by_hand), (None, 0, false));
     c.delete(&id).unwrap();
 
+    // A kept token takes up the session in a new client.
+    let token = c.token().unwrap();
+    let again = Client::connect(&url, Some(&pin)).unwrap();
+    again.set_token(&token);
+    assert!(again.documents().unwrap().is_empty());
+
     c.logout().unwrap();
+    assert_eq!(again.documents().err(), Some(Error::Unauthorized));
     assert_eq!(c.documents().err(), Some(Error::Unauthorized));
     c.recover("mini", &recovery, "a new long password").unwrap();
     assert!(c.documents().unwrap().is_empty());

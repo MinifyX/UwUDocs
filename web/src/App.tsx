@@ -398,6 +398,21 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const groups = groupByMonth(shown);
   // The fresh copy from the list if it is there, else the one that was opened.
   const selected = docs?.find((d) => d.id === open?.id) ?? open;
+
+  // Deep link `#/d/<id>` (e.g. from UwUMail) opens that document once it is in the list.
+  const [linked, setLinked] = useState(linkedId);
+  useEffect(() => {
+    const onHash = () => setLinked(linkedId());
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, []);
+  const linkedDoc = linked ? docs?.find((d) => d.id === linked) : undefined;
+  if (linkedDoc) {
+    setOpen(linkedDoc);
+    setLinked(null);
+    // Cleared, so the same link opens it again later.
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   const reading = shown.filter((d) => d.status === "pending").length;
 
   useEffect(() => {
@@ -832,6 +847,10 @@ const MONTH = new Intl.DateTimeFormat("de-DE", {
 });
 
 /** Newest first, as the server sends them; one group per month the document was filed. */
+function linkedId(): string | null {
+  return /^#\/d\/([0-9a-f]{64})$/.exec(location.hash)?.[1] ?? null;
+}
+
 function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {
   const groups = new Map<string, api.Doc[]>();
   for (const d of docs) {
