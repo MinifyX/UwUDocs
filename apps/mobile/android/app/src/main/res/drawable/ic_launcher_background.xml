@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The pastel pink tile of brand/uwumail-app-icon.svg. -->
+<!-- The dark tile of the app icon (web/public/icon-512.png). -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <gradient
-        android:angle="270"
-        android:endColor="#FFD3E5"
-        android:startColor="#FFF3F8"
-        android:type="linear" />
+    <solid android:color="#1A1620" />
 </shape>
