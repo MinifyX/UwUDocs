@@ -117,9 +117,9 @@ fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option
 }
 
 #[derive(Serialize, Deserialize)]
-struct Meta {
-    filename: String,
-    content_type: String,
+pub(crate) struct Meta {
+    pub filename: String,
+    pub content_type: String,
 }
 
 fn blob_path(st: &AppState, id: &str) -> std::path::PathBuf {
@@ -154,26 +154,38 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
             .filter(|t| (1..=crate::now()).contains(t))
             .ok_or(ApiError::BadRequest("X-Created-At must be Unix seconds in the past"))?,
     };
+    let id = store(&st, &s, Meta { filename, content_type }, created_at, body).await?;
+    Ok(Json(json!({ "id": id, "status": "pending" })))
+}
+
+/// Stores a document encrypted for the session's owner and starts reading it.
+pub(crate) async fn store(
+    st: &AppState,
+    s: &Arc<Session>,
+    meta: Meta,
+    created_at: i64,
+    body: Bytes,
+) -> Result<String, ApiError> {
     // Without a slot the document is still stored and read at the next login.
-    let turn = processing_turn(&st);
+    let turn = processing_turn(st);
     let id = random_token();
-    let meta = s.data_key.seal(id.as_bytes(), &serde_json::to_vec(&Meta { filename, content_type })?);
+    let meta = s.data_key.seal(id.as_bytes(), &serde_json::to_vec(&meta)?);
     let (key_session, id2, plain) = (s.clone(), id.clone(), body.clone());
     let blob =
         tokio::task::spawn_blocking(move || key_session.data_key.encrypt_chunked(id2.as_bytes(), &plain)).await?;
     let size = blob.len();
     // Write to a temporary name first, so a crash never leaves a half-written file under the real one.
-    let tmp = blob_path(&st, &format!("{id}.tmp"));
+    let tmp = blob_path(st, &format!("{id}.tmp"));
     tokio::fs::write(&tmp, &blob).await?;
-    tokio::fs::rename(&tmp, blob_path(&st, &id)).await?;
+    tokio::fs::rename(&tmp, blob_path(st, &id)).await?;
     st.db.lock().expect("db lock").execute(
         "INSERT INTO documents (id, owner, size, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![id, s.user_id, i64::try_from(size)?, meta, created_at],
     )?;
     if let Some(turn) = turn {
-        tokio::spawn(process(st.clone(), s, id.clone(), body, turn));
+        tokio::spawn(process(st.clone(), s.clone(), id.clone(), body, turn));
     }
-    Ok(Json(json!({ "id": id, "status": "pending" })))
+    Ok(id)
 }
 
 type Row = (String, Vec<u8>, i64, String, Option<Vec<u8>>);

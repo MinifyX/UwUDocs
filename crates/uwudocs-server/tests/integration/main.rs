@@ -3,3 +3,4 @@
 mod client;
 mod documents;
 mod health;
+mod intake;

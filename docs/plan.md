@@ -111,7 +111,10 @@ mit Erkennung, später.
    (`apps/mobile`) mit Verbinden, Konto, Liste, Suche, Öffnen, Löschen, Upload und Scan; offen sind
    lokale Erinnerungen und der Scan-Test auf einem echten iPhone.
 6. **M6 Web:** WASM-Kern + Weboberfläche + Admin.
-7. **M7 Eingangs-Agent:** NAS-Ordner, Scanner; UwUMail-Knopf + Mail als Dokument.
+7. **M7 Eingangs-Agent:** NAS-Ordner, Scanner; UwUMail-Knopf + Mail als Dokument. Stand: Ordner-Agent
+   fertig (`crates/uwudocs-agent`, `POST /api/intake` mit Upload-Token, Schlüsselpaar je Nutzer,
+   Geheimteil mit dem Datenschlüssel versiegelt; Warteschlange `inbox/`, max. 1000 Dateien). Offen:
+   UwUMail, Token-Sperre in der Weboberfläche (bisher nur über die API).
 8. **M8 Extras:** Steuer-Export Krankheitskosten, optionale KI, Server-Erinnerungen.
 
 Später: Erstattungs-Tracking (Krankenkasse/PKV).

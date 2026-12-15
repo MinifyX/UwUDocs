@@ -12,3 +12,20 @@ services:
       - "${UWUDOCS_BIND:-127.0.0.1:8080}:8080"
     volumes:
       - ./data:/data
+
+  # Eingangs-Agent (optional): schickt neue Dateien aus einem Ordner (NAS, Scanner) verschlüsselt an
+  # dein Konto. Einmal koppeln (fragt dein Passwort, speichert nur ein Upload-Token):
+  #   docker compose run --rm -it uwudocs-agent pair /config/agent.json https://docs.example.com <konto>
+  # uwudocs-agent:
+  #   image: ghcr.io/minifyx/uwudocs-server:${UWUDOCS_VERSION:-latest}
+  #   container_name: uwudocs-agent
+  #   restart: unless-stopped
+  #   read_only: true
+  #   cap_drop: [ALL]
+  #   security_opt: ["no-new-privileges:true"]
+  #   user: "1000:1000"  # darf im Eingangsordner verschieben
+  #   entrypoint: ["/usr/local/bin/uwudocs-agent"]
+  #   command: ["watch", "/config/agent.json", "/inbox"]
+  #   volumes:
+  #     - ./agent:/config
+  #     - /pfad/zum/eingang:/inbox

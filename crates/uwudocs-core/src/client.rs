@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uwudocs_crypto::transport::seal_request;
 use zeroize::Zeroizing;
 
-use crate::wire::{RequestHead, ResponseHead, frame, unframe};
+use crate::wire::{IntakeHead, RequestHead, ResponseHead, frame, unframe};
 
 /// The server takes up to 100 MiB; its reply carries a little more.
 const MAX_REPLY: u64 = 101 * 1024 * 1024;
@@ -193,6 +193,39 @@ impl Client {
 
     pub fn delete(&self, id: &str) -> Result<(), Error> {
         self.call("DELETE", &format!("/api/documents/{}", percent_encode(id)), &[], &[]).map(drop)
+    }
+
+    /// Logged in: a new token for the intake agent and the owner's intake key (hex), to seal to.
+    pub fn pair_agent(&self) -> Result<(Zeroizing<String>, String), Error> {
+        let v = self.json("/api/intake/pair", json!({}))?;
+        match (v["token"].as_str(), v["public_key"].as_str()) {
+            (Some(t), Some(k)) => Ok((Zeroizing::new(t.to_owned()), k.to_owned())),
+            _ => Err(Error::Protocol("keine Agent-Daten")),
+        }
+    }
+
+    /// Logged in: every agent token stops working.
+    pub fn revoke_agents(&self) -> Result<(), Error> {
+        self.json("/api/intake/revoke", json!({})).map(drop)
+    }
+
+    /// The intake agent, without login: seals the file to the owner's intake key, so the server
+    /// can only read it once the owner is logged in.
+    pub fn send_to_inbox(
+        &self,
+        agent_token: &str,
+        intake_key: &str,
+        head: &IntakeHead,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let key = from_hex(intake_key.trim())
+            .filter(|k| k.len() == 32)
+            .ok_or(Error::Protocol("Eingangsschlüssel ungültig"))?;
+        let head = serde_json::to_vec(head).expect("serializable head");
+        let plain = Zeroizing::new(frame(&head, bytes));
+        let (sealed, _) = seal_request(&key, &plain).map_err(|_| Error::Protocol("Eingangsschlüssel ungültig"))?;
+        drop(plain);
+        self.call("POST", "/api/intake", &[("x-intake-token", agent_token)], &sealed).map(drop)
     }
 
     fn take_token(&self, v: &Value) -> Result<(), Error> {

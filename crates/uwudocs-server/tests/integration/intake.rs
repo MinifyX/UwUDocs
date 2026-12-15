@@ -1,0 +1,58 @@
+//! The intake agent's way in: sealed to the owner's key, taken in at login or at once.
+
+use std::time::{Duration, Instant};
+
+use uwudocs_core::wire::IntakeHead;
+use uwudocs_core::{Client, Error};
+
+use crate::client::{PW, serve};
+
+fn head(name: &str) -> IntakeHead {
+    IntakeHead { filename: name.into(), content_type: "application/pdf".into(), created_at: 1_700_000_000 }
+}
+
+fn wait_for(c: &Client, n: usize) -> Vec<uwudocs_core::Document> {
+    let start = Instant::now();
+    loop {
+        let docs = c.documents().unwrap();
+        if docs.len() >= n || start.elapsed() > Duration::from_secs(10) {
+            return docs;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn agent_files_arrive_sealed_and_are_taken_in() {
+    let (url, code, dir) = serve();
+    let c = Client::connect(&url, None).unwrap();
+    c.setup("mini", PW, &code).unwrap();
+    c.login("mini", PW).unwrap();
+    let (token, key) = c.pair_agent().unwrap();
+    c.logout().unwrap();
+
+    let agent = Client::connect(&url, Some(&c.server_key())).unwrap();
+    agent.send_to_inbox(&token, &key, &head("Scan Brief.pdf"), b"%PDF-1.7 geheim").unwrap();
+    assert_eq!(agent.send_to_inbox("falsch", &key, &head("x.pdf"), b"x").err(), Some(Error::Unauthorized));
+    // Waiting on disk only as sealed bytes.
+    let waiting: Vec<_> = std::fs::read_dir(dir.path().join("inbox")).unwrap().collect();
+    assert_eq!(waiting.len(), 1);
+    let raw = std::fs::read(waiting[0].as_ref().unwrap().path()).unwrap();
+    assert!(!raw.windows(6).any(|w| w == b"geheim") && !raw.windows(5).any(|w| w == b"Brief"));
+
+    // Taken in at login, with its name and date.
+    c.login("mini", PW).unwrap();
+    let docs = wait_for(&c, 1);
+    assert_eq!((docs[0].filename.as_str(), docs[0].created_at), ("Scan Brief.pdf", 1_700_000_000));
+    assert_eq!(&**c.download(&docs[0].id).unwrap(), b"%PDF-1.7 geheim");
+
+    // While logged in it arrives at once; a second pairing keeps the same key.
+    let (token2, key2) = c.pair_agent().unwrap();
+    assert_eq!(key, key2);
+    agent.send_to_inbox(&token2, &key2, &head("Zweiter.pdf"), b"%PDF-1.7 zwei").unwrap();
+    assert_eq!(wait_for(&c, 2).len(), 2);
+    assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
+
+    c.revoke_agents().unwrap();
+    assert_eq!(agent.send_to_inbox(&token, &key, &head("x.pdf"), b"x").err(), Some(Error::Unauthorized));
+}

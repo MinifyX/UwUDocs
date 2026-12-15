@@ -50,7 +50,7 @@ impl SeenRequests {
 }
 
 /// Only these request headers are passed on to the API.
-const PASSED_HEADERS: &[&str] = &["authorization", "content-type", "x-filename", "x-created-at"];
+const PASSED_HEADERS: &[&str] = &["authorization", "content-type", "x-filename", "x-created-at", "x-intake-token"];
 
 pub use uwudocs_core::wire::{RequestHead, ResponseHead, frame, unframe};
 

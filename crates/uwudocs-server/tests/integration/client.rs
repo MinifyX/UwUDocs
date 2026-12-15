@@ -4,10 +4,10 @@ use uwudocs_core::{Client, Error};
 use uwudocs_crypto::KdfParams;
 use uwudocs_server::{AppState, app};
 
-const PW: &str = "correct horse battery";
+pub const PW: &str = "correct horse battery";
 
 /// Starts a server on a free port in its own runtime; returns its address and setup code.
-fn serve() -> (String, String, tempfile::TempDir) {
+pub fn serve() -> (String, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::open(dir.path()).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;

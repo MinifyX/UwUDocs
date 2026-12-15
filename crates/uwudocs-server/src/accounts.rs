@@ -100,6 +100,7 @@ fn start_session(st: &AppState, user_id: i64, data_key: Key) -> String {
     let session = Arc::new(Session { user_id, data_key, last_used: now().into() });
     st.sessions.lock().expect("sessions lock").insert(token.clone(), session.clone());
     crate::documents::resume_pending(st, &session);
+    crate::intake::take_in(st, &session);
     token
 }
 
