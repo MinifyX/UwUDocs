@@ -28,3 +28,11 @@ export function keepTouched(server: Fields, current: Fields | null, touched: Set
   for (const k of touched) (out as Record<string, unknown>)[k] = current[k];
   return out;
 }
+
+/** The code UwUMail takes to file mails here: `uwudocs1:` + base64url (no padding) of the JSON. */
+export function pairingCode(c: { url: string; key: string; token: string; intake: string }) {
+  const json = new TextEncoder().encode(JSON.stringify({ url: c.url, key: c.key, token: c.token, intake: c.intake }));
+  // A few hundred bytes: spreading into fromCharCode is safe at this size.
+  const b64 = btoa(String.fromCharCode(...json));
+  return `uwudocs1:${b64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
+}

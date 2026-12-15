@@ -24,7 +24,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import * as api from "./api";
 import * as search from "./search";
-import { euro, euroInput, isoToDe, keepTouched, parseEuro } from "./format";
+import { euro, euroInput, isoToDe, keepTouched, pairingCode, parseEuro } from "./format";
 
 const toasts = createToasts();
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -279,6 +279,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   // "all", "none" (in no area) or an area id.
   const [area, setArea] = useState("all");
   const [editAreas, setEditAreas] = useState(false);
+  const [link, setLink] = useState<"pair" | "revoke" | null>(null);
   const [uploading, setUploading] = useState<{
     name: string;
     done: number;
@@ -435,6 +436,15 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           progress={uploading ? uploading.done / uploading.total : undefined}
           error={uploadError}
           label="Dokument ablegen"
+        />
+        <Menu
+          align="end"
+          label="Verbindungen"
+          trigger={(p) => <IconButton icon={ICONS.connect} label="Verbindungen" {...p} onClick={p.toggle} />}
+          items={[
+            { label: "Mit UwUMail verbinden", icon: ICONS.mail, onSelect: () => setLink("pair") },
+            { label: "Verbindungen trennen", icon: ICONS.disconnect, danger: true, onSelect: () => setLink("revoke") },
+          ]}
         />
         <IconButton
           icon={ICONS.signOut}
@@ -615,7 +625,94 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           onError={fail}
         />
       )}
+      {link === "pair" && <PairDialog onClose={() => setLink(null)} onError={fail} />}
+      {link === "revoke" && <RevokeDialog onClose={() => setLink(null)} onError={fail} />}
     </>
+  );
+}
+
+/** A new pairing code for UwUMail, shown this once: UwUDocs keeps only the token's hash. */
+function PairDialog({ onClose, onError }: { onClose: () => void; onError: (e: unknown) => void }) {
+  const [code, setCode] = useState("");
+  const started = useRef(false);
+  useEffect(() => {
+    // Once, also under StrictMode: every call makes another valid token.
+    if (started.current) return;
+    started.current = true;
+    api
+      .pairIntake()
+      .then((r) => {
+        const key = api.pinnedKey();
+        if (!key) throw new Error("Nicht verbunden.");
+        setCode(pairingCode({ url: location.origin, key, token: r.token, intake: r.public_key }));
+      })
+      .catch((e: unknown) => {
+        onClose();
+        onError(e);
+      });
+  }, [onClose, onError]);
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Mit UwUMail verbinden"
+      width="md"
+      padded
+      footer={<Button onClick={onClose}>Fertig</Button>}
+    >
+      <div className="flex flex-col gap-4">
+        <p className="text-muted">
+          Füge diesen Code in UwUMail unter Einstellungen → UwUDocs ein. Danach kann UwUMail Mails und Anhänge hier
+          ablegen, aber nichts lesen. Abgelegtes wird zum Dokument, sobald du hier angemeldet bist.
+        </p>
+        {code ? (
+          <SecretField value={code} label="Verbindungscode" onCopied={(m) => toasts.show(m, { tone: "success" })} />
+        ) : (
+          <Spinner />
+        )}
+        <Hint>Der Code wird nur jetzt angezeigt. Wer ihn hat, kann Dateien in dein UwUDocs legen.</Hint>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Every agent token stops working: UwUMail and the scanner/NAS agent alike. */
+function RevokeDialog({ onClose, onError }: { onClose: () => void; onError: (e: unknown) => void }) {
+  const [busy, setBusy] = useState(false);
+  async function revoke() {
+    setBusy(true);
+    try {
+      await api.revokeIntake();
+      toasts.show("Alle Verbindungen getrennt.", { tone: "success" });
+      onClose();
+    } catch (e) {
+      onError(e);
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Verbindungen trennen?"
+      tone="warning"
+      width="sm"
+      padded
+      footer={
+        <div className="flex w-full justify-end gap-2">
+          <Button onClick={onClose}>Abbrechen</Button>
+          <Button variant="danger" busy={busy} onClick={() => void revoke()}>
+            Trennen
+          </Button>
+        </div>
+      }
+    >
+      <p>
+        UwUMail und der Eingangs-Agent (Scanner, NAS) können danach nichts mehr ablegen. Zum erneuten Verbinden brauchst
+        du für jeden einen neuen Code.
+      </p>
+    </Dialog>
   );
 }
 
