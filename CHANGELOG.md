@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Erkennung genauer: Datum auch als „10. Sep 2025“, „11 Juli 2023“, „January 29, 2026“, 11/13/2025 und 2026-02-01, Geburtsdaten zählen nicht, „Ort, Datum“ unter der Unterschrift. Absender über Rechtsform (GmbH, AG, eG, Ltd …) oder Behörde/Bank/Praxis/Schule, sonst die Domain der Absender-Mail, lieber leer als geraten. Betrag: erster Betrag der Gesamtzeile, auch „Euro“, „EUR 45.15“ und Zeilen mit Währung irgendwo; Netto-, Steuer- und „offener Betrag“-Zeilen zählen nicht. „Vertragskonto“ auf Rechnungen macht keinen Vertrag mehr. Bestehende Dokumente werden beim Login neu erkannt.
 - Bereiche (z. B. Privat, Firma, Twitch): frei anlegbar, jedes Dokument liegt in genau einem oder keinem. Automatisch einsortiert nach den Wörtern des Bereichs, sonst wie von Hand einsortierte Dokumente desselben Absenders oder mit ähnlichem Text; Filter in der Liste, Auswahl im Dokument. Bereichsliste und Zuordnung verschlüsselt gespeichert (Migration 4).
 - Erkennung neu: neue Arten Lohnabrechnung, Steuer, Vertrag & Vollmacht, Versicherung, Bescheinigung; Punkte je Stichwort (Kopfbereich zählt doppelt, GOÄ/GOZ stark) statt Zählen; Arztrechnung/Arzt-Unterlagen nur mit echtem Arztbezug, sonst „Sonstiges“. Arzt nur bei Arzt-Arten, Betrag nur bei Rechnungen. Bestehende, nicht korrigierte Dokumente werden beim nächsten Login neu eingeordnet (`Extracted.version`).
 - Dokumentliste scrollt im eigenen Bereich und wird nicht mehr abgeschnitten.
