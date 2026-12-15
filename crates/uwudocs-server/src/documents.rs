@@ -131,7 +131,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Body = the file. Its name comes in `X-Filename` (percent-encoded UTF-8 allowed), its type in
-/// `Content-Type`.
+/// `Content-Type`. `X-Created-At` (Unix seconds, optional) keeps the date of an import.
 pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let filename = headers
@@ -145,6 +145,15 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_owned();
+    let created_at = match headers.get("x-created-at") {
+        None => crate::now(),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|t| (1..=crate::now()).contains(t))
+            .ok_or(ApiError::BadRequest("X-Created-At must be Unix seconds in the past"))?,
+    };
     // Without a slot the document is still stored and read at the next login.
     let turn = processing_turn(&st);
     let id = random_token();
@@ -158,8 +167,8 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     tokio::fs::write(&tmp, &blob).await?;
     tokio::fs::rename(&tmp, blob_path(&st, &id)).await?;
     st.db.lock().expect("db lock").execute(
-        "INSERT INTO documents (id, owner, size, meta) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![id, s.user_id, i64::try_from(size)?, meta],
+        "INSERT INTO documents (id, owner, size, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![id, s.user_id, i64::try_from(size)?, meta, created_at],
     )?;
     if let Some(turn) = turn {
         tokio::spawn(process(st.clone(), s, id.clone(), body, turn));

@@ -1,0 +1,13 @@
+[package]
+name = "uwudocs-papra-import"
+description = "Moves the documents of a Papra instance into UwUDocs, read straight from Papra's database and storage folder."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rusqlite.workspace = true
+uwudocs-core = { path = "../uwudocs-core" }

@@ -158,11 +158,33 @@ impl Client {
 
     /// Returns the new document's id.
     pub fn upload(&self, filename: &str, content_type: &str, bytes: &[u8]) -> Result<String, Error> {
+        self.upload_dated(filename, content_type, bytes, None)
+    }
+
+    /// Like `upload`, keeping the date (Unix seconds) the document had elsewhere, for imports.
+    pub fn upload_dated(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+        created_at: Option<i64>,
+    ) -> Result<String, Error> {
         let name = percent_encode(filename);
-        let body =
-            self.call("POST", "/api/documents", &[("x-filename", &name), ("content-type", content_type)], bytes)?;
+        let date = created_at.map(|t| t.to_string());
+        let mut headers = vec![("x-filename", name.as_str()), ("content-type", content_type)];
+        if let Some(date) = &date {
+            headers.push(("x-created-at", date));
+        }
+        let body = self.call("POST", "/api/documents", &headers, bytes)?;
         let v: Value = serde_json::from_slice(&body).map_err(|_| Error::Protocol("Antwort unlesbar"))?;
         v["id"].as_str().map(str::to_owned).ok_or(Error::Protocol("keine Dokument-ID"))
+    }
+
+    /// How far reading the document got: `pending`, `done` or `unreadable`.
+    pub fn status(&self, id: &str) -> Result<String, Error> {
+        let body = self.call("GET", &format!("/api/documents/{}/details", percent_encode(id)), &[], &[])?;
+        let v: Value = serde_json::from_slice(&body).map_err(|_| Error::Protocol("Antwort unlesbar"))?;
+        v["status"].as_str().map(str::to_owned).ok_or(Error::Protocol("kein Status"))
     }
 
     pub fn download(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
