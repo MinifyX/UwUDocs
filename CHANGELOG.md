@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bessere Titel: Statt „Rechnung Absender vom Datum“ nimmt UwUDocs jetzt, was im Dokument selbst steht: den Betreff, die Zeile über der Anrede oder die Überschrift, die sagt, was das Dokument ist (z. B. „Kündigung Ihres Mobilfunkvertrags“, „Lohnabrechnung März 2026“). Adresszeilen, Codes, Werbezeilen und abgebrochene Zeilen werden übersprungen; sagt der Titel nur die Art („Rechnung“), kommen Absender und Datum dazu. Selbst geänderte Titel bleiben, alle anderen werden beim nächsten Anmelden neu erkannt.
 - Bereiche: Ein Dokument kann jetzt in keinem, einem oder mehreren Bereichen liegen. Im Dokument schaltest du Bereiche per Knopf an und aus („von Hand“, auch „in keinem“), „wieder automatisch“ gibt es an die automatische Einsortierung zurück, die weiterhin höchstens einen Bereich wählt. API: `PUT /api/documents/{id}/area` nimmt `{"areas": [...]}` bzw. `null`; Dokumente liefern `areas` statt `area` (alte Zuordnungen werden übernommen).
 - Mit UwUMail verbinden: Im Menü „Verbindungen“ erzeugt „Mit UwUMail verbinden“ einen Verbindungscode (einmal angezeigt, mit Kopieren-Knopf), mit dem UwUMail Mails und Anhänge hier ablegen kann, ohne etwas lesen zu können. „Verbindungen trennen“ sperrt alle Verbindungen, auch die des Scanner-/NAS-Agenten.
 - Abgelegte Mails (`.eml`) werden gelesen: Absender, Empfänger, Datum, Betreff und der Text der Mail (HTML als Text) gehen in Erkennung und Suche, die Mail selbst bleibt das Dokument.
