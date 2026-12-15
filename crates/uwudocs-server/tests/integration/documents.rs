@@ -362,3 +362,20 @@ async fn documents_learn_their_area_from_hand_sorted_ones() {
     assert_eq!(put_json(&t, &format!("/api/documents/{first}/fields"), &token, fix).await, StatusCode::OK);
     area_of(&t, &token, &first, "firma").await;
 }
+
+#[tokio::test]
+async fn the_same_scan_twice_is_shown_as_related() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let first = upload_scan(&t, &token).await;
+    let second = upload_scan(&t, &token).await;
+    let (s, b) =
+        call(&t, authed("GET", &format!("/api/documents/{first}/related"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["related"][0]["id"], second.as_str());
+    assert_eq!(v["related"][0]["reason"], "vermutlich doppelt abgelegt");
+    assert_eq!(v["related"].as_array().unwrap().len(), 1, "not itself");
+}

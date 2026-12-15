@@ -496,6 +496,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
               key={selected.id}
               doc={selected}
               areas={areas}
+              onOpen={setOpenId}
               onClose={() => setOpenId(null)}
               onChanged={(deleted) => {
                 if (deleted) setOpenId(null);
@@ -666,17 +667,20 @@ const TEXT_FIELDS = [
 function DocumentPanel({
   doc,
   areas,
+  onOpen,
   onClose,
   onChanged,
   onError,
 }: {
   doc: api.Doc;
   areas: api.Area[];
+  onOpen: (id: string) => void;
   onClose: () => void;
   onChanged: (deleted: boolean) => void;
   onError: (e: unknown) => void;
 }) {
   const [details, setDetails] = useState<api.Details | null>(null);
+  const [related, setRelated] = useState<(api.Doc & { reason: string })[]>([]);
   const [fields, setFields] = useState<api.Fields | null>(null);
   const [total, setTotal] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "delete">("");
@@ -718,6 +722,11 @@ function DocumentPanel({
       if (url) URL.revokeObjectURL(url);
     };
   }, [doc.id, doc.content_type, inline, onError]);
+
+  useEffect(() => {
+    if (doc.status === "pending") return;
+    api.related(doc.id).then(setRelated).catch(onError);
+  }, [doc.id, doc.status, onError]);
 
   const cents = parseEuro(total);
 
@@ -811,6 +820,32 @@ function DocumentPanel({
             )}
           </Field>
         </div>
+      )}
+      {related.length > 0 && (
+        <section aria-label="Verknüpfte Dokumente" className="flex flex-col gap-1">
+          <h2 className="px-1 text-meta font-semibold text-muted">Verknüpfte Dokumente</h2>
+          <ul className="flex flex-col divide-y divide-hairline rounded-card border border-hairline bg-surface">
+            {related.map((r) => (
+              <li key={r.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpen(r.id)}
+                  className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-semibold">{label(r)}</span>
+                    <span className="truncate text-meta text-muted">
+                      {subtitle(r)} · {r.reason}
+                    </span>
+                  </span>
+                  {r.fields?.total_cents != null && (
+                    <span className="shrink-0 tabular-nums text-meta font-semibold">{euro(r.fields.total_cents)}</span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       <Preview doc={doc} file={file} />
       {!fields ? (

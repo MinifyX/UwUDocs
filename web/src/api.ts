@@ -181,6 +181,9 @@ export const areas = () => json<{ areas: Area[] }>("GET", "/api/areas").then((r)
 export const saveAreas = (areas: Area[]) => json("PUT", "/api/areas", { areas });
 /** `null` hands the document back to automatic sorting. */
 export const setArea = (id: string, area: string | null) => json("PUT", `/api/documents/${id}/area`, { area });
+/** Documents that belong with this one, each with the reason in words. */
+export const related = (id: string) =>
+  json<{ related: (Doc & { reason: string })[] }>("GET", `/api/documents/${id}/related`).then((r) => r.related);
 export const remove = (id: string) => json("DELETE", `/api/documents/${id}`);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
 

@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex = "1.13"
 anyhow.workspace = true
 getrandom = "0.4"
 uwudocs-core = { path = "../uwudocs-core", default-features = false }

@@ -1631,6 +1631,7 @@ dependencies = [
  "anyhow",
  "axum",
  "getrandom 0.4.4",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
