@@ -36,6 +36,8 @@ services:
   #   user: "1000:1000"  # darf im Eingangsordner verschieben
   #   entrypoint: ["/usr/local/bin/uwudocs-agent"]
   #   command: ["watch", "/config/agent.json", "/inbox"]
+  #   healthcheck:
+  #     disable: true  # der Healthcheck im Image prüft den Server, der Agent hat keinen Port
   #   volumes:
   #     - ./agent:/config
   #     - /pfad/zum/eingang:/inbox
