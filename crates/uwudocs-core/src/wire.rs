@@ -30,16 +30,22 @@ pub struct IntakeHead {
     /// Unix seconds; when the file arrived at the agent.
     pub created_at: i64,
     /// Where the file comes from, e.g. `uwumail:<emailId>` or `uwumail:<emailId>/<blobId>`.
-    /// At most 200 bytes of printable ASCII (`valid_source`); otherwise the server drops it.
+    /// Only that form, with JMAP ids of `[A-Za-z0-9_-]{1,255}` (`valid_source`); otherwise the
+    /// server drops it.
     /// Older servers ignore it, older agents leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
 
-pub const MAX_SOURCE: usize = 200;
-
+/// `uwumail:<id>` or `uwumail:<id>/<id>`; clients build links from it, so nothing else passes.
 pub fn valid_source(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_SOURCE && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+    let jmap_id = |x: &str| {
+        (1..=255).contains(&x.len()) && x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    s.strip_prefix("uwumail:").is_some_and(|rest| match rest.split_once('/') {
+        Some((mail, blob)) => jmap_id(mail) && jmap_id(blob),
+        None => jmap_id(rest),
+    })
 }
 
 pub fn frame(head: &[u8], body: &[u8]) -> Vec<u8> {
@@ -70,8 +76,10 @@ mod tests {
         let old: IntakeHead = serde_json::from_str(r#"{"filename":"a","content_type":"b","created_at":1}"#).unwrap();
         assert_eq!(old.source, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("source"));
-        assert!(valid_source("uwumail:M1/B2"));
-        for bad in ["", "uwumail:ä", "a\nb", &"x".repeat(201)] {
+        assert!(valid_source("uwumail:M1/B2") && valid_source("uwumail:a-b_C"));
+        let long = format!("uwumail:{}", "x".repeat(256));
+        for bad in ["", "uwumail:", "uwumail:ä", "uwumail:a b", "uwumail:a/", "uwumail:a/b/c", "other:a", "a\nb", &long]
+        {
             assert!(!valid_source(bad), "{bad}");
         }
     }

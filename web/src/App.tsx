@@ -406,13 +406,19 @@ function Documents({ onLogout }: { onLogout: () => void }) {
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
   }, []);
-  const linkedDoc = linked ? docs?.find((d) => d.id === linked) : undefined;
-  if (linkedDoc) {
-    setOpen(linkedDoc);
+  useEffect(() => {
+    if (!linked || !docs) return;
+    const doc = docs.find((d) => d.id === linked);
+    // A search may hide it: wait until the list is unfiltered before saying it is gone.
+    if (!doc && query) return;
+    // Syncs from the URL hash, an outside source, once per link.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (doc) setOpen(doc);
+    else toasts.show("Dokument nicht gefunden.", { tone: "error" });
     setLinked(null);
     // Cleared, so the same link opens it again later.
     history.replaceState(null, "", location.pathname + location.search);
-  }
+  }, [linked, docs, query]);
   const reading = shown.filter((d) => d.status === "pending").length;
 
   useEffect(() => {
@@ -846,11 +852,12 @@ const MONTH = new Intl.DateTimeFormat("de-DE", {
   year: "numeric",
 });
 
-/** Newest first, as the server sends them; one group per month the document was filed. */
+/** The document id of a `#/d/<id>` deep link, if the hash is one. */
 function linkedId(): string | null {
   return /^#\/d\/([0-9a-f]{64})$/.exec(location.hash)?.[1] ?? null;
 }
 
+/** Newest first, as the server sends them; one group per month the document was filed. */
 function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {
   const groups = new Map<string, api.Doc[]>();
   for (const d of docs) {

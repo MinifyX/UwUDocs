@@ -29,7 +29,7 @@ sperrt alle Tokens, auch die des Scanner-/NAS-Agenten.
 1. `IntakeHead` (siehe `crates/uwudocs-core/src/wire.rs`) mit Dateiname, Content-Type,
    `created_at` und optional `source` bauen, `frame(head, bytes)` per HPKE an `intake` versiegeln.
    `source` sagt, woher die Datei kommt: `uwumail:<emailId>` für eine ganze Mail,
-   `uwumail:<emailId>/<blobId>` für einen Anhang (höchstens 200 Byte druckbares ASCII, sonst
+   `uwumail:<emailId>/<blobId>` für einen Anhang (IDs nur `[A-Za-z0-9_-]`, je 1–255 Zeichen, sonst
    verwirft UwUDocs nur die Angabe, nicht die Datei). Ältere UwUDocs-Server ignorieren das Feld.
 2. Als API-Aufruf `POST /api/intake` mit Header `X-Intake-Token: <token>` durch die versiegelte Tür:
    `RequestHead {method, path, headers, ts}` + Body framen, an `key` versiegeln und an
@@ -79,6 +79,8 @@ Wiederherstellung), Token löschen und neu anmelden. Sitzungen überstehen Neust
 `areas` (Bereichs-IDs), `area_by_hand`, `source` (siehe oben, sonst `null`).
 `Area` (aus `GET /api/areas`): `id`, `name`, `words`.
 `GET /api/documents/{id}/details` liefert ebenfalls `source`.
+`source` kann jeder setzen, der ein Eingangs-Token hat (auch der NAS-Agent): der Client prüft es
+streng (`uwumail:<id>` oder `uwumail:<id>/<blobId>`) und sucht die Mail nur im eigenen JMAP-Konto.
 
 ## Link in die Weboberfläche
 
