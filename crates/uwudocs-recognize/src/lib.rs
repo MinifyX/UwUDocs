@@ -289,7 +289,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -467,6 +467,17 @@ fn title(f: &Fields, text: &str) -> String {
     {
         return format!("Lohnabrechnung {} {}", month_name(m), &c[2]);
     }
+    // An invoice is named by what was bought and where: "Amazon: In-Ear-Monitor".
+    if f.kind == Some(Kind::Invoice)
+        && let Some((item, more)) = items(text)
+    {
+        let item = if more > 0 { format!("{item} + {more} weitere") } else { item };
+        return match shop(f, text) {
+            // "Secretlab TITAN Evo" names its shop already.
+            Some(s) if !item.to_lowercase().starts_with(&s.to_lowercase()) => format!("{s}: {item}"),
+            _ => item,
+        };
+    }
     if let Some(s) = subject(text).map(|s| shorten(&s)) {
         // Only kind words ("Rechnung", "Auftragsbestätigung / Rechnung") say too little alone:
         // they get sender and date like the fallback.
@@ -477,6 +488,108 @@ fn title(f: &Fields, text: &str) -> String {
         return if generic { named(&s, f) } else { s };
     }
     fallback(f)
+}
+
+/// The head of an invoice's table of items: a column naming the item and one for amount or price.
+static ITEM_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(beschreibung|bezeichnung|artikel|description|leistung|produkt|item)"));
+static ITEM_HEAD_NUM: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(menge|anzahl|qty|quantity|preis|betrag|price|amount)"));
+static PRICE: LazyLock<Regex> = LazyLock::new(|| re(r"\d,\d{2}\b|\d\.\d{2}\b"));
+/// The table has ended.
+static ITEMS_END: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^\s*(zwischensumme|gesamt|summe|subtotal|total|net\b|netto|umsatzsteuer|steuer|mwst|ust\b|enthaltene)")
+});
+/// Rows that are no item: shipping, labels, the address block.
+static NOT_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(versand|porto|shipping|lieferung|lieferanschrift|warenpost|\bdhl\b|\bdpd\b|\bgls\b|hermes|verpackung|rabatt|gutschein|discount|^\(|inkl\.|exkl\.|^ohne\b|^netto|^brutto|\bust\b|mwst)",
+    )
+});
+/// Where a long product name can be cut: "Nux B-7 In-Ear Monitor-System mit Lade-Case …".
+static ITEM_CUT: LazyLock<Regex> = LazyLock::new(|| re(r"\p{L},|,\s|\s[-–|]\s|\s(?:mit|für|inkl\.|with|for)\s|\s\("));
+
+/// The item cell of a row: the longest run of words with letters; item numbers and prices are not.
+fn item_cell(row: &str) -> Option<String> {
+    row.split("  ")
+        .map(|c| c.trim().trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.').trim())
+        .filter(|c| {
+            let letters = c.chars().filter(|ch| ch.is_alphabetic()).count();
+            let digits = c.chars().filter(|ch| ch.is_ascii_digit()).count();
+            // One word with a digit is an item number ("402033-001", "11-SB3_B").
+            let code = !c.contains(' ') && digits > 0;
+            letters >= 4
+                && digits <= letters
+                && !code
+                && !c.ends_with(':')
+                && !NOT_ITEM.is_match(c)
+                && !ITEMS_END.is_match(c)
+                && !EMAIL.is_match(c)
+                && !c.contains("www.")
+        })
+        .max_by_key(|c| c.chars().filter(|ch| ch.is_alphabetic()).count())
+        .map(|c| {
+            let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+            let c = ITEM_CUT
+                .find_iter(&c)
+                // "Adapter,4K": the cut is after the letter.
+                .map(|m| {
+                    m.start() + m.as_str().chars().next().filter(|ch| ch.is_alphabetic()).map_or(0, char::len_utf8)
+                })
+                .find(|&i| c[..i].split(' ').count() >= 2)
+                .map_or(c.as_str(), |i| &c[..i]);
+            shorten(c.trim_end_matches([',', '-', ' ']))
+        })
+}
+
+/// The first item of the invoice's table and how many more there are. Rows indented more than
+/// the first item are its details ("Inkl. Garantie"), not items of their own.
+fn items(text: &str) -> Option<(String, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| ITEM_HEAD.is_match(l) && ITEM_HEAD_NUM.is_match(l))?;
+    let mut first: Option<(String, usize)> = None;
+    let mut more = 0;
+    for (i, row) in lines.iter().enumerate().skip(start + 1).take(30) {
+        if ITEMS_END.is_match(row) && first.is_some() {
+            break;
+        }
+        // A row has a price, on its line or (wrapped) the next one.
+        let priced =
+            PRICE.is_match(row) || lines.get(i + 1).is_some_and(|n| PRICE.is_match(n) && item_cell(n).is_none());
+        let indent = row.len() - row.trim_start().len();
+        let Some(cell) = item_cell(row).filter(|_| priced) else { continue };
+        match &first {
+            None => first = Some((cell, indent)),
+            Some((_, at)) if indent <= *at => more += 1,
+            _ => {}
+        }
+    }
+    first.map(|(item, _)| (item, more))
+}
+
+/// Legal forms and regional suffixes do not belong in a shop's name: "Amazon EU S.à r.l." is Amazon.
+static NAME_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(?:(?:^|[ \t]+)(?:GmbH(?:[ \t]*&[ \t]*Co\.?[ \t]*KG)?|gGmbH|mbH|AG|KGaA|KG|OHG|eG|e\.[ \t]?V\.|UG|Ltd\.?|Limited|Inc\.?|LLC|S\.à[ \t]?r\.l\.|S\.A\.?|B\.V\.|ApS|EU|Europe|Deutschland|Germany|Commerce|International|NL|DE))+$",
+    )
+});
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| re(r"\S@[\w-]+\.\w"));
+static WEB_SHOP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bwww\.([a-z0-9-]{2,})\.[a-z]{2,}"));
+
+/// The shop's short name. Marketplace orders name the platform, not the seller.
+fn shop(f: &Fields, text: &str) -> Option<String> {
+    if text.to_lowercase().contains("amazon.") {
+        return Some("Amazon".into());
+    }
+    let short = |s: &str| {
+        Some(NAME_TAIL.replace(s, "").trim().to_owned())
+            .filter(|s| s.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+    };
+    f.sender.as_deref().filter(|s| !s.contains('@')).and_then(short).or_else(|| {
+        let d = WEB_SHOP.captures(text)?[1].to_owned();
+        let mut c = d.chars();
+        Some(c.next()?.to_uppercase().chain(c).collect())
+    })
 }
 
 fn fallback(f: &Fields) -> String {
@@ -921,5 +1034,12 @@ IBAN DE89 3704 0044 0532 0130 00";
             title(&f, "Auftragsbestätigung / Rechnung\n"),
             "Auftragsbestätigung / Rechnung Muster AG vom 11.01.2026"
         );
+    }
+    #[test]
+    fn invoices_are_named_by_shop_and_item() {
+        let amazon = "Rechnung\nVerkauft von Erika Muster\nwww.amazon.de/contact-us\nRechnungsdatum 30.07.2026\n\n Beschreibung      Menge   Stückpreis   Zwischensumme\n              (ohne USt.)   (inkl. USt.)\n\n Muster B-7 In-Ear Monitor-System mit Lade-Case + Ohrhörer    1    142,77 €   169,90 €\n Lichterkette, 2 Stück\n ASIN: B000000000\n\n Versandkosten    0,00 €   0,00 €\n Gesamtpreis    169,90 €";
+        assert_eq!(recognize(amazon).title.as_deref(), Some("Amazon: Muster B-7 In-Ear Monitor-System"));
+        let shop = "Beispiel Optik GmbH\nRechnung\nRechnungsnummer 2026-118\n\nArt.-Nr.   Bezeichnung                    Menge   Preis\n402033-001   Kamera Adapter,4K Typ D   1   36,89 €\n  Inkl. Garantie   1   9,60 €\nSD1-200321   Speicherkarte 32 GB    1    4,62 €\nDHL Warenpost    1    3,95 €\nGesamtbetrag    51,16 €";
+        assert_eq!(recognize(shop).title.as_deref(), Some("Beispiel Optik: Kamera Adapter + 1 weitere"));
     }
 }
