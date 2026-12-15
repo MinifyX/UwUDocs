@@ -33,7 +33,7 @@ fn main() {
                 link(mine, f, named, names_me, &counts).map(|(s, why)| (s, n.as_str(), why))
             })
             .collect();
-        links.sort_by(|a, b| b.0.cmp(&a.0));
+        links.sort_by_key(|a| std::cmp::Reverse(a.0));
         if !links.is_empty() {
             linked += 1;
             println!("{}", name);
