@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { euroInput, isoToDe, parseEuro } from "./format";
+import { euroInput, isoToDe, keepTouched, parseEuro } from "./format";
 
 test("parseEuro reads German and plain amounts", () => {
   expect(parseEuro("1.234,56 €")).toBe(123456);
@@ -14,4 +14,22 @@ test("parseEuro reads German and plain amounts", () => {
 
 test("isoToDe", () => {
   expect(isoToDe("2026-12-14")).toBe("14.12.2026");
+});
+
+test("keepTouched keeps what the person changed", () => {
+  const empty = {
+    kind: null,
+    title: null,
+    sender: null,
+    doctor: null,
+    date: null,
+    due: null,
+    total_cents: null,
+    iban: null,
+    invoice_number: null,
+  };
+  const server = { ...empty, title: "Rechnung", sender: "Praxis" };
+  expect(keepTouched(server, null, new Set())).toBe(server);
+  const mine = { ...empty, title: "Meine" };
+  expect(keepTouched(server, mine, new Set(["title"] as const))).toEqual({ ...server, title: "Meine" });
 });

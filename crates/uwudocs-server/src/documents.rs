@@ -59,13 +59,66 @@ fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
-/// Reads the text and recognises fields while the owner's key is unlocked; only the sealed
-/// result is stored. Holds `_turn`, one of the server's slots for waiting documents.
-async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: tokio::sync::OwnedSemaphorePermit) {
-    let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&body)).await.ok().flatten();
-    drop(body);
+/// A live session of the owner: a background job carries on with it after its own one ended.
+fn session_of(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
+    st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == user_id).cloned()
+}
+
+/// Marks the owner's job as running; when it already runs, asks it to run once more and says false.
+fn start_job(st: &AppState, key: (&'static str, i64)) -> bool {
+    let mut jobs = st.jobs.lock().expect("jobs lock");
+    if let Some(again) = jobs.get_mut(&key) {
+        *again = true;
+        return false;
+    }
+    jobs.insert(key, false);
+    true
+}
+
+/// After a run: true when the job was asked for again meanwhile; otherwise it ends.
+fn job_again(st: &AppState, key: (&'static str, i64)) -> bool {
+    let mut jobs = st.jobs.lock().expect("jobs lock");
+    if jobs.get(&key) == Some(&true) {
+        jobs.insert(key, false);
+        return true;
+    }
+    jobs.remove(&key);
+    false
+}
+
+/// Missing or broken file: nothing can ever read it.
+fn give_up(st: &AppState, id: &str) {
+    tracing::warn!("document {id} cannot be decrypted, marking it unreadable");
+    let res = st
+        .db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET status = 'unreadable' WHERE id = ?1 AND status = 'pending'", [id]);
+    if let Err(e) = res {
+        tracing::error!("marking document unreadable: {e}");
+    }
+}
+
+/// Reads one pending document's text and recognises fields while the owner's key is unlocked;
+/// only the sealed result is stored. Holds one of the server's processing slots throughout.
+async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
+    let Ok(_turn) = st.processing.clone().acquire_owned().await else { return };
+    let blob = match tokio::fs::read(blob_path(st, id)).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return give_up(st, id),
+        Err(e) => return tracing::error!("reading document {id}: {e}"),
+    };
+    let (key, aad) = (s.clone(), id.to_owned());
+    let Ok(Ok(plain)) = tokio::task::spawn_blocking(move || key.data_key.decrypt_chunked(aad.as_bytes(), &blob)).await
+    else {
+        return give_up(st, id);
+    };
+    // No waiting inside the deadline (as many slots as extractor programs), so too slow stays too
+    // slow: unreadable, instead of holding back the owner's newer documents in every later run.
+    let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&plain)).await.ok().flatten();
+    drop(plain);
     // Logged out or expired meanwhile: leave it pending, the next login picks it up again.
-    if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, &s)) {
+    if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, s)) {
         return;
     }
     let status = if text.is_some() { "done" } else { "unreadable" };
@@ -81,21 +134,15 @@ async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: 
     else {
         return;
     };
-    let sealed = s.data_key.seal(&extracted_aad(&id), &json);
+    let sealed = s.data_key.seal(&extracted_aad(id), &json);
     // Only while still pending: a correction made meanwhile wins.
     let res = st.db.lock().expect("db lock").execute(
         "UPDATE documents SET status = ?1, extracted = ?2 WHERE id = ?3 AND status = 'pending'",
         rusqlite::params![status, sealed, id],
     );
-    match res {
-        Err(e) => tracing::error!("saving recognised fields: {e}"),
-        Ok(_) => sort_into_areas(&st, &s, Some(id)),
+    if let Err(e) = res {
+        tracing::error!("saving recognised fields: {e}");
     }
-}
-
-/// Takes one slot for a document waiting to be read; refused when the server is busy.
-fn processing_turn(st: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    st.processing.clone().try_acquire_owned().ok()
 }
 
 /// After login: recognises again, from the stored text, every document read by older rules and
@@ -141,14 +188,24 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
                 return;
             }
         }
-        sort_blocking(&st, &s, None);
+        sort_into_areas(&st, &s);
     });
 }
 
-/// Sorts documents not sorted by hand into areas; `only` limits it to one document.
-pub fn sort_into_areas(st: &AppState, s: &Arc<Session>, only: Option<String>) {
+/// Sorts the documents not sorted by hand into areas, in the background. One run per owner at a
+/// time; asked again meanwhile, it runs once more afterwards.
+pub fn sort_into_areas(st: &AppState, s: &Arc<Session>) {
+    let key = ("sort", s.user_id);
+    if !start_job(st, key) {
+        return;
+    }
     let (st, s) = (st.clone(), s.clone());
-    tokio::task::spawn_blocking(move || sort_blocking(&st, &s, only.as_deref()));
+    tokio::task::spawn_blocking(move || {
+        sort_blocking(&st, &s);
+        while job_again(&st, key) {
+            sort_blocking(&st, &s);
+        }
+    });
 }
 
 fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Extracted)> {
@@ -168,8 +225,10 @@ fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Ex
 }
 
 // shortcut: decrypts every document twice per run, like search; fine for thousands of documents.
-fn sort_blocking(st: &AppState, s: &Session, only: Option<&str>) {
+fn sort_blocking(st: &AppState, s: &Session) {
     let Ok(areas) = crate::areas::load(st, s) else { return };
+    // Put by hand into an area removed since: sorted automatically again.
+    let by_hand = |ex: &Extracted| ex.area_by_hand && ex.area.as_ref().is_none_or(|a| areas.iter().any(|x| &x.id == a));
     let ids: Vec<String> = {
         let db = st.db.lock().expect("db lock");
         let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
@@ -182,24 +241,26 @@ fn sort_blocking(st: &AppState, s: &Session, only: Option<&str>) {
     let mut targets = Vec::new();
     for id in ids {
         let Some((_, ex)) = sealed_extracted(st, s, &id) else { continue };
-        match (ex.area_by_hand, ex.area) {
-            (true, Some(area)) => examples.push(crate::areas::Example {
+        if !by_hand(&ex) {
+            targets.push(id);
+        } else if let Some(area) = ex.area {
+            examples.push(crate::areas::Example {
                 area,
                 sender: ex.fields.sender.as_deref().map(crate::areas::fold),
                 words: crate::areas::words(&ex.text),
-            }),
-            (true, None) => {}
-            (false, _) if only.is_none_or(|o| o == id) => targets.push(id),
-            _ => {}
+            });
         }
     }
     for id in targets {
         let Some((old, ex)) = sealed_extracted(st, s, &id) else { continue };
-        let area = crate::areas::guess(&areas, &examples, ex.fields.sender.as_deref(), &ex.text);
-        if ex.area_by_hand || area == ex.area {
+        if by_hand(&ex) {
             continue;
         }
-        let Ok(json) = serde_json::to_vec(&Extracted { area, ..ex }) else { continue };
+        let area = crate::areas::guess(&areas, &examples, ex.fields.sender.as_deref(), &ex.text);
+        if area == ex.area && !ex.area_by_hand {
+            continue;
+        }
+        let Ok(json) = serde_json::to_vec(&Extracted { area, area_by_hand: false, ..ex }) else { continue };
         let sealed = s.data_key.seal(&extracted_aad(&id), &json);
         // Only if nobody changed it meanwhile.
         let res = st.db.lock().expect("db lock").execute(
@@ -213,30 +274,40 @@ fn sort_blocking(st: &AppState, s: &Session, only: Option<&str>) {
     }
 }
 
-/// After login: reads the user's documents left pending (server restart, logout, busy server).
+/// The owner's oldest pending document not tried in this run.
+fn next_pending(st: &AppState, user_id: i64, tried: &std::collections::HashSet<String>) -> Option<String> {
+    let db = st.db.lock().expect("db lock");
+    let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND status = 'pending' ORDER BY rowid").ok()?;
+    q.query_map([user_id], |r| r.get::<_, String>(0)).ok()?.filter_map(Result::ok).find(|id| !tried.contains(id))
+}
+
+/// Reads the owner's pending documents one at a time, oldest first (after upload, intake, login,
+/// server restart). One run per owner; it carries on with any live session of the owner.
 pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
-    let ids: Vec<String> = {
-        let db = st.db.lock().expect("db lock");
-        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND status = 'pending' LIMIT 20") else {
-            return;
-        };
-        q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
-    };
-    for id in ids {
-        let Some(turn) = processing_turn(st) else { return };
-        let (st, s) = (st.clone(), s.clone());
-        tokio::spawn(async move {
-            let Ok(blob) = tokio::fs::read(blob_path(&st, &id)).await else { return };
-            let key = s.clone();
-            let aad = id.clone();
-            let Ok(Ok(plain)) =
-                tokio::task::spawn_blocking(move || key.data_key.decrypt_chunked(aad.as_bytes(), &blob)).await
-            else {
-                return;
-            };
-            process(st, s, id, Bytes::from(plain.to_vec()), turn).await;
-        });
+    let key = ("read", s.user_id);
+    if !start_job(st, key) {
+        return;
     }
+    let st = st.clone();
+    tokio::spawn(async move {
+        let mut tried = std::collections::HashSet::new();
+        loop {
+            while let Some(s) = session_of(&st, key.1)
+                && let Some(id) = next_pending(&st, key.1, &tried)
+            {
+                process(&st, &s, &id).await;
+                tried.insert(id);
+            }
+            if !job_again(&st, key) {
+                break;
+            }
+        }
+        if !tried.is_empty()
+            && let Some(s) = session_of(&st, key.1)
+        {
+            sort_into_areas(&st, &s);
+        }
+    });
 }
 
 fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option<Extracted>, ApiError> {
@@ -295,11 +366,9 @@ pub(crate) async fn store(
     created_at: i64,
     body: Bytes,
 ) -> Result<String, ApiError> {
-    // Without a slot the document is still stored and read at the next login.
-    let turn = processing_turn(st);
     let id = random_token();
     let meta = s.data_key.seal(id.as_bytes(), &serde_json::to_vec(&meta)?);
-    let (key_session, id2, plain) = (s.clone(), id.clone(), body.clone());
+    let (key_session, id2, plain) = (s.clone(), id.clone(), body);
     let blob =
         tokio::task::spawn_blocking(move || key_session.data_key.encrypt_chunked(id2.as_bytes(), &plain)).await?;
     let size = blob.len();
@@ -311,21 +380,39 @@ pub(crate) async fn store(
         "INSERT INTO documents (id, owner, size, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![id, s.user_id, i64::try_from(size)?, meta, created_at],
     )?;
-    if let Some(turn) = turn {
-        tokio::spawn(process(st.clone(), s.clone(), id.clone(), body, turn));
-    }
+    resume_pending(st, s);
     Ok(id)
 }
 
 type Row = (String, Vec<u8>, i64, String, Option<Vec<u8>>);
 
-fn rows(st: &AppState, user_id: i64) -> Result<Vec<Row>, ApiError> {
-    let db = st.db.lock().expect("db lock");
-    let mut q = db.prepare(
-        "SELECT id, meta, created_at, status, extracted FROM documents WHERE owner = ?1 ORDER BY created_at DESC",
-    )?;
-    Ok(q.query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<Result<_, _>>()?)
+fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
+    Ok(st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            rusqlite::params![id, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?)
+}
+
+/// Every document of the user, newest first, with one sealed text in memory at a time. Blocking.
+fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 ORDER BY created_at DESC")?;
+        q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for id in ids {
+        if let Some(r) = row(st, s.user_id, &id)? {
+            let (v, ex) = summary(s, &r)?;
+            f(v, ex);
+        }
+    }
+    Ok(())
 }
 
 fn summary(
@@ -349,7 +436,12 @@ fn summary(
 
 pub async fn list(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    let out = rows(&st, s.user_id)?.iter().map(|r| summary(&s, r).map(|(v, _)| v)).collect::<Result<Vec<_>, _>>()?;
+    let out = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
+        let mut out = Vec::new();
+        each_document(&st, &s, |v, _| out.push(v))?;
+        Ok(out)
+    })
+    .await??;
     Ok(Json(json!({ "documents": out })))
 }
 
@@ -373,40 +465,22 @@ pub async fn search(
     let query = crate::search::parse(&q.q);
     let areas: std::collections::HashMap<String, String> =
         crate::areas::load(&st, &s)?.into_iter().map(|a| (a.id, a.name)).collect();
-    let ids: Vec<String> = {
-        let db = st.db.lock().expect("db lock");
-        let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 ORDER BY created_at DESC")?;
-        q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let mut out = Vec::new();
-        // One document in memory at a time.
-        for id in ids {
-            let row: Option<Row> = st
-                .db
-                .lock()
-                .expect("db lock")
-                .query_row(
-                    "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
-                    rusqlite::params![id, s.user_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            let Some(r) = row else { continue };
-            let (mut v, ex) = summary(&s, &r)?;
+        each_document(&st, &s, |mut v, ex| {
             let ex = ex.unwrap_or_default();
             let found = query.test(&crate::search::Candidate {
                 filename: v["filename"].as_str().unwrap_or(""),
                 text: &ex.text,
                 fields: &ex.fields,
                 area: ex.area.as_ref().and_then(|a| areas.get(a)).map(String::as_str),
-                created_at: r.2,
+                created_at: v["created_at"].as_i64().unwrap_or(0),
             });
             if let Some(shown) = found {
                 v["match"] = json!(shown);
                 out.push(v);
             }
-        }
+        })?;
         Ok(out)
     })
     .await??;
@@ -436,17 +510,23 @@ pub async fn download(
     let meta = owned_meta(&st, s.user_id, &id)?;
     let m: Meta = serde_json::from_slice(&s.data_key.open(id.as_bytes(), &meta).map_err(anyhow::Error::from)?)?;
     let blob = tokio::fs::read(blob_path(&st, &id)).await?;
-    let plain = tokio::task::spawn_blocking(move || s.data_key.decrypt_chunked(id.as_bytes(), &blob))
+    let mut plain = tokio::task::spawn_blocking(move || s.data_key.decrypt_chunked(id.as_bytes(), &blob))
         .await?
         .map_err(anyhow::Error::from)?;
-    // shortcut: the plaintext is copied out of its zeroizing buffer for the response body.
+    // A type that is no valid header (older intake files) would turn the whole reply into an error.
+    let content_type = if header::HeaderValue::from_str(&m.content_type).is_ok() {
+        m.content_type
+    } else {
+        "application/octet-stream".to_owned()
+    };
+    // shortcut: the plaintext leaves its zeroizing buffer (moved, not copied) for the response body.
     Ok((
         [
-            (header::CONTENT_TYPE, m.content_type),
+            (header::CONTENT_TYPE, content_type),
             (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{}", percent_encode(&m.filename))),
             (header::CACHE_CONTROL, "no-store".to_owned()),
         ],
-        plain.to_vec(),
+        std::mem::take(&mut *plain),
     ))
 }
 
@@ -494,9 +574,9 @@ pub async fn related(
     let (_, target) = owned_extracted(&st, &s, &id)?;
     let Some(target) = target else { return Ok(Json(json!({ "related": [] }))) };
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
-        use crate::related::{compact, features, link};
+        use crate::related::{features, link, names};
         let mine = features(&target.text, &target.fields);
-        let my_text = compact(&target.text);
+        let my_text = target.text.to_uppercase();
         drop(target);
         let ids: Vec<(String, i64)> = {
             let db = st.db.lock().expect("db lock");
@@ -517,8 +597,8 @@ pub async fn related(
             if other == id {
                 continue;
             }
-            let names_me = mine.invoice_number.as_ref().is_some_and(|n| compact(&ex.text).contains(n.as_str()));
-            let named = f.invoice_number.as_ref().is_some_and(|n| my_text.contains(n.as_str()));
+            let names_me = mine.invoice_number.as_ref().is_some_and(|n| names(&ex.text.to_uppercase(), n));
+            let named = f.invoice_number.as_ref().is_some_and(|n| names(&my_text, n));
             others.push((other, time, f, named, names_me));
         }
         let mut links: Vec<(u8, i64, String, String)> = others
@@ -531,17 +611,7 @@ pub async fn related(
         links.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut out = Vec::new();
         for (_, _, other, why) in links.into_iter().take(MAX_RELATED) {
-            let row: Option<Row> = st
-                .db
-                .lock()
-                .expect("db lock")
-                .query_row(
-                    "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
-                    rusqlite::params![other, s.user_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            if let Some(r) = row {
+            if let Some(r) = row(&st, s.user_id, &other)? {
                 let (mut v, _) = summary(&s, &r)?;
                 v["reason"] = json!(why);
                 out.push(v);
@@ -618,7 +688,7 @@ pub async fn set_area(
         .lock()
         .expect("db lock")
         .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
-    sort_into_areas(&st, &s, None);
+    sort_into_areas(&st, &s);
     Ok(Json(json!({})))
 }
 

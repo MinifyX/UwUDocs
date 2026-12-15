@@ -19,6 +19,8 @@ use crate::{ApiError, AppState, Session, hex, now, random_token};
 
 /// Sealed files waiting per owner; more are refused until the owner logs in.
 pub const MAX_WAITING: i64 = 1000;
+/// Bytes waiting per owner, so a leaked agent token cannot fill the disk.
+pub const MAX_WAITING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Body limit of `POST /api/intake`: a file plus head and sealing.
 pub const MAX_INTAKE_BODY: usize = MAX_UPLOAD + 16 * 1024;
 const SECRET_AAD: &[u8] = b"intake-key";
@@ -69,25 +71,34 @@ pub async fn revoke(State(st): State<AppState>, headers: HeaderMap) -> Result<Js
 pub async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
     let token = headers.get("x-intake-token").and_then(|v| v.to_str().ok()).ok_or(ApiError::Unauthorized)?;
     let id = random_token();
-    let owner = {
-        let db = st.db.lock().expect("db lock");
-        let owner: i64 = db
-            .query_row("SELECT owner FROM intake_tokens WHERE hash = ?1", [token_hash(token)], |r| r.get(0))
-            .map_err(|_| ApiError::Unauthorized)?;
-        let waiting: i64 = db.query_row("SELECT count(*) FROM inbox WHERE owner = ?1", [owner], |r| r.get(0))?;
-        if waiting >= MAX_WAITING {
-            return Err(ApiError::Conflict("inbox full, log in to take the waiting files"));
-        }
-        owner
-    };
+    let owner: i64 = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row("SELECT owner FROM intake_tokens WHERE hash = ?1", [token_hash(token)], |r| r.get(0))
+        .map_err(|_| ApiError::Unauthorized)?;
     // Write to a temporary name first, so a crash never leaves a half-written file under the real one.
     let tmp = inbox_path(&st, &format!("{id}.tmp"));
     tokio::fs::write(&tmp, &body).await?;
     tokio::fs::rename(&tmp, inbox_path(&st, &id)).await?;
-    st.db
-        .lock()
-        .expect("db lock")
-        .execute("INSERT INTO inbox (id, owner) VALUES (?1, ?2)", rusqlite::params![id, owner])?;
+    // Checked and added under one lock, so parallel uploads cannot pass the limits together.
+    let added = (|| -> Result<bool, ApiError> {
+        let db = st.db.lock().expect("db lock");
+        let mut q = db.prepare("SELECT id FROM inbox WHERE owner = ?1")?;
+        let waiting: Vec<String> = q.query_map([owner], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let bytes: u64 =
+            waiting.iter().filter_map(|w| std::fs::metadata(inbox_path(&st, w)).ok()).map(|m| m.len()).sum();
+        if i64::try_from(waiting.len())? >= MAX_WAITING || bytes + body.len() as u64 > MAX_WAITING_BYTES {
+            return Ok(false);
+        }
+        db.execute("INSERT INTO inbox (id, owner) VALUES (?1, ?2)", rusqlite::params![id, owner])?;
+        Ok(true)
+    })();
+    if !matches!(added, Ok(true)) {
+        let _ = tokio::fs::remove_file(inbox_path(&st, &id)).await;
+        added?;
+        return Err(ApiError::Conflict("inbox full, log in to take the waiting files"));
+    }
     // The owner is logged in right now: take it in at once.
     let session = st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == owner).cloned();
     if let Some(s) = session {
@@ -111,12 +122,19 @@ pub fn take_in(st: &AppState, s: &Arc<Session>) {
 }
 
 async fn take_in_all(st: &AppState, s: &Arc<Session>) -> Result<(), ApiError> {
+    // Files that failed for now (disk, database): tried again in the next run, not blocking the rest.
+    let mut skipped = std::collections::HashSet::new();
     loop {
         let (secret, ids): (Option<Vec<u8>>, Vec<(String, i64)>) = {
             let db = st.db.lock().expect("db lock");
             let secret = db.query_row("SELECT intake_secret FROM users WHERE id = ?1", [s.user_id], |r| r.get(0))?;
-            let mut q = db.prepare("SELECT id, created_at FROM inbox WHERE owner = ?1 ORDER BY created_at LIMIT 50")?;
-            let ids = q.query_map([s.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            // Files skipped in this run stay at the front: offset past them.
+            let mut q = db.prepare(
+                "SELECT id, created_at FROM inbox WHERE owner = ?1 ORDER BY created_at, id LIMIT 50 OFFSET ?2",
+            )?;
+            let ids = q
+                .query_map(rusqlite::params![s.user_id, skipped.len() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
             (secret, ids)
         };
         let Some(secret) = secret else { return Ok(()) };
@@ -127,11 +145,24 @@ async fn take_in_all(st: &AppState, s: &Arc<Session>) -> Result<(), ApiError> {
             ServerKey::from_secret_bytes(&s.data_key.open(SECRET_AAD, &secret).map_err(anyhow::Error::from)?)
                 .map_err(anyhow::Error::from)?,
         );
+        let mut progress = false;
         for (id, received_at) in ids {
-            let wire = tokio::fs::read(inbox_path(st, &id)).await?;
+            if skipped.contains(&id) {
+                continue;
+            }
+            let wire = match tokio::fs::read(inbox_path(st, &id)).await {
+                Ok(w) => Some(w),
+                // Lost (crash, restore): nothing to take in, the row goes.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    tracing::error!("reading agent file {id}: {e}");
+                    skipped.insert(id);
+                    continue;
+                }
+            };
             let key = key.clone();
             let opened =
-                tokio::task::spawn_blocking(move || key.open_request(&wire).ok().map(|(plain, _, _)| plain)).await?;
+                tokio::task::spawn_blocking(move || key.open_request(&wire?).ok().map(|(plain, _, _)| plain)).await?;
             let file = opened.as_deref().and_then(|p| unframe(p)).and_then(|(head, file)| {
                 let head: IntakeHead = serde_json::from_slice(head).ok()?;
                 let ok = !head.filename.is_empty() && head.filename.len() <= 255 && head.content_type.len() <= 255;
@@ -140,14 +171,26 @@ async fn take_in_all(st: &AppState, s: &Arc<Session>) -> Result<(), ApiError> {
             match file {
                 Some((head, file)) => {
                     let created_at = if (1..=now()).contains(&head.created_at) { head.created_at } else { received_at };
-                    let meta = Meta { filename: head.filename, content_type: head.content_type };
-                    store(st, s, meta, created_at, file).await?;
+                    // The type goes into a header when downloaded: anything else is a plain file.
+                    let valid = head.content_type.contains('/')
+                        && axum::http::HeaderValue::from_str(&head.content_type).is_ok();
+                    let content_type = if valid { head.content_type } else { "application/octet-stream".to_owned() };
+                    let meta = Meta { filename: head.filename, content_type };
+                    if let Err(e) = store(st, s, meta, created_at, file).await {
+                        tracing::error!("taking in agent file {id}: {e:?}");
+                        skipped.insert(id);
+                        continue;
+                    }
                 }
                 // Not sealed for this key or broken: nobody can ever read it.
                 None => tracing::warn!("dropping unreadable agent file {id}"),
             }
             st.db.lock().expect("db lock").execute("DELETE FROM inbox WHERE id = ?1", [&id])?;
             let _ = tokio::fs::remove_file(inbox_path(st, &id)).await;
+            progress = true;
+        }
+        if !progress {
+            return Ok(());
         }
     }
 }

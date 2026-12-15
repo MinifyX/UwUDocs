@@ -13,6 +13,8 @@ const AT_ONCE: usize = 2;
 /// Scanned PDFs: only the first pages are read.
 const MAX_PAGES: u32 = 20;
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+/// Address space per program: a picture that unpacks to gigabytes makes it fail, not the server.
+const MAX_MEMORY: u64 = 1024 * 1024 * 1024;
 /// A PDF whose text layer has fewer letters and digits than this counts as scanned.
 const MIN_TEXT_CHARS: usize = 40;
 
@@ -111,7 +113,9 @@ impl Extractor {
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
     async fn run(&self, program: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
-        let mut child = tokio::process::Command::new(program)
+        let mut cmd = tokio::process::Command::new(program);
+        limit_memory(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -119,15 +123,13 @@ impl Extractor {
             .kill_on_drop(true)
             // One thread per Tesseract run: the slots, not OpenMP, decide how much runs at once.
             .env("OMP_THREAD_LIMIT", "1")
-            // shortcut: no per-process memory limit (needs setrlimit); compose's mem_limit bounds the container.
             .spawn()
             .ok()?;
         let mut stdin = child.stdin.take()?;
         let mut stdout = child.stdout.take()?;
-        let input = input.to_vec();
         let work = async move {
             let feed = async move {
-                let _ = stdin.write_all(&input).await;
+                let _ = stdin.write_all(input).await;
             };
             let mut out = Vec::new();
             let mut limited = (&mut stdout).take(MAX_OUTPUT);
@@ -143,3 +145,25 @@ impl Extractor {
         tokio::time::timeout(self.timeout, work).await.ok()?
     }
 }
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn limit_memory(cmd: &mut tokio::process::Command) {
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const [u64; 2]) -> i32;
+    }
+    const RLIMIT_AS: i32 = 9;
+    // SAFETY: runs in the forked child before exec; setrlimit is async-signal-safe and allocates nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setrlimit(RLIMIT_AS, &[MAX_MEMORY, MAX_MEMORY]) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+}
+
+// shortcut: no per-program memory limit elsewhere; compose's mem_limit bounds the container.
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn limit_memory(_: &mut tokio::process::Command) {}

@@ -54,9 +54,10 @@ pub struct AppState {
     /// Bytes (in KiB) that sealed requests may hold in memory at once, against exhaustion.
     pub memory_budget: Arc<tokio::sync::Semaphore>,
     pub extractor: Arc<extract::Extractor>,
-    /// The reverse proxy (Caddy) whose `X-Real-IP` header is believed (UWUDOCS_TRUSTED_PROXY).
-    pub trusted_proxy: Option<std::net::IpAddr>,
-    /// Documents that may wait to be read at once; each holds its plaintext and the owner's key.
+    /// Reverse proxies (Caddy) whose `X-Forwarded-For` is believed: addresses or CIDR ranges
+    /// (UWUDOCS_TRUSTED_PROXY).
+    pub trusted_proxies: Vec<(std::net::IpAddr, u8)>,
+    /// Documents read at once, each with its plaintext in memory; as many as the extractor runs programs.
     pub processing: Arc<tokio::sync::Semaphore>,
     /// One-time code for creating the first account, printed to the log while there is none.
     pub setup_code: String,
@@ -64,6 +65,8 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     /// Owners whose waiting agent files are being taken in right now.
     pub taking_in: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// Background jobs per (kind, owner) running now; true: run once more when done.
+    pub jobs: Arc<Mutex<HashMap<(&'static str, i64), bool>>>,
 }
 
 impl AppState {
@@ -73,7 +76,10 @@ impl AppState {
         dirs.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-        dirs.create(data_dir.join("blobs"))?;
+        // The image runs as uid 10001; a bind-mounted data directory must belong to it.
+        anyhow::Context::with_context(dirs.create(data_dir.join("blobs")), || {
+            format!("cannot write data directory {} (owned by uid 10001?)", data_dir.display())
+        })?;
         dirs.create(data_dir.join("inbox"))?;
         #[cfg(unix)]
         std::fs::set_permissions(data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -86,8 +92,8 @@ impl AppState {
             memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
             setup_code: random_token()[..16].to_owned(),
             extractor: Arc::default(),
-            trusted_proxy: std::env::var("UWUDOCS_TRUSTED_PROXY").ok().and_then(|v| v.parse().ok()),
-            processing: Arc::new(tokio::sync::Semaphore::new(32)),
+            trusted_proxies: sealed::parse_proxies(&std::env::var("UWUDOCS_TRUSTED_PROXY").unwrap_or_default())?,
+            processing: Arc::new(tokio::sync::Semaphore::new(2)),
             login_failures: Arc::default(),
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
@@ -96,6 +102,7 @@ impl AppState {
             kdf: KdfParams::DEFAULT,
             web_dir: std::env::var_os("UWUDOCS_WEB_DIR").map(PathBuf::from),
             taking_in: Arc::default(),
+            jobs: Arc::default(),
         })
     }
 
@@ -249,6 +256,7 @@ pub fn random_token() -> String {
 pub enum ApiError {
     Unauthorized,
     TooManyAttempts,
+    Busy,
     NotFound,
     Conflict(&'static str),
     BadRequest(&'static str),
@@ -266,6 +274,7 @@ impl IntoResponse for ApiError {
         let (status, msg) = match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             ApiError::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts, try again later"),
+            ApiError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy, try again"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found"),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),

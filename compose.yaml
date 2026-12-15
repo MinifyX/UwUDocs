@@ -1,4 +1,9 @@
-# UwUDocs Server. Put a reverse proxy with TLS (e.g. Caddy) in front of port 8080.
+# UwUDocs Server. Put a reverse proxy with TLS (e.g. Caddy) in front of port 8080:
+#   docs.example.com {
+#     reverse_proxy 127.0.0.1:8080
+#   }
+# Before the first start (the containers do not run as root):
+#   mkdir -p data agent && sudo chown 10001:10001 data && sudo chown 1000:1000 agent
 services:
   uwudocs:
     image: ghcr.io/minifyx/uwudocs-server:${UWUDOCS_VERSION:-latest}
@@ -10,6 +15,11 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports:
       - "${UWUDOCS_BIND:-127.0.0.1:8080}:8080"
+    environment:
+      # Where the proxy's requests come from (Docker networks). Without it every client shares the
+      # proxy's address, and 5 wrong logins by anyone lock everybody out. The client address is
+      # the last X-Forwarded-For entry, which Caddy sets by default. Addresses or CIDR ranges.
+      UWUDOCS_TRUSTED_PROXY: ${UWUDOCS_TRUSTED_PROXY:-172.16.0.0/12}
     volumes:
       - ./data:/data
 

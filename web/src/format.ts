@@ -1,3 +1,4 @@
+import type { Fields } from "./api";
 // Amounts and dates between the server's form (cents, YYYY-MM-DD) and what people type.
 
 /** 123456 → "1.234,56 €". */
@@ -19,3 +20,11 @@ export const euroInput = (cents: number | null) =>
 
 /** "2026-12-14" → "14.12.2026". */
 export const isoToDe = (iso: string) => iso.split("-").reverse().join(".");
+
+/** Fresh fields from the server, with the ones the person already changed kept. */
+export function keepTouched(server: Fields, current: Fields | null, touched: Set<keyof Fields>): Fields {
+  if (!current) return server;
+  const out = { ...server };
+  for (const k of touched) (out as Record<string, unknown>)[k] = current[k];
+  return out;
+}

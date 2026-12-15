@@ -1,13 +1,13 @@
 name: Mobile
 
 # The phone app (apps/mobile) is a Cargo workspace of its own, so the server CI never builds Slint.
-# This runs only when the app or the client core changes.
+# This runs only when the app, the client core or the root manifest it inherits from changes.
 on:
   push:
     branches: [main]
-    paths: ["apps/mobile/**", "crates/uwudocs-core/**", "crates/uwudocs-crypto/**", ".github/workflows/mobile.yml"]
+    paths: ["apps/mobile/**", "crates/uwudocs-core/**", "crates/uwudocs-crypto/**", "Cargo.toml", "rust-toolchain.toml", ".github/workflows/mobile.yml"]
   pull_request:
-    paths: ["apps/mobile/**", "crates/uwudocs-core/**", "crates/uwudocs-crypto/**", ".github/workflows/mobile.yml"]
+    paths: ["apps/mobile/**", "crates/uwudocs-core/**", "crates/uwudocs-crypto/**", "Cargo.toml", "rust-toolchain.toml", ".github/workflows/mobile.yml"]
   workflow_dispatch:
 
 concurrency:

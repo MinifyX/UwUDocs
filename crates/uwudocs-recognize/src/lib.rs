@@ -500,9 +500,14 @@ fn dates(text: &str) -> Vec<(usize, usize, String)> {
     let caption = |l: Option<&&str>| l.is_some_and(|l| l.len() < 120 && BIRTH.is_match(l) && !DATE.is_match(l));
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        let mut found = DATE.captures_iter(line).peekable();
+        // Looked for only on lines with a date: long blank stretches would make it quadratic.
+        if found.peek().is_none() {
+            continue;
+        }
         let above = lines[..i].iter().rev().find(|l| !l.trim().is_empty());
         let below = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
-        for c in DATE.captures_iter(line) {
+        for c in found {
             let m = c.get(0).expect("whole match");
             // The 30 characters before the date, not counting the gap in a form.
             let before = line[..m.start()].trim_end();

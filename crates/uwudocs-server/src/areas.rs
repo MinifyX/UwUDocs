@@ -148,7 +148,7 @@ pub async fn set(
         .lock()
         .expect("db lock")
         .execute("UPDATE users SET areas = ?1 WHERE id = ?2", rusqlite::params![sealed, s.user_id])?;
-    crate::documents::sort_into_areas(&st, &s, None);
+    crate::documents::sort_into_areas(&st, &s);
     Ok(Json(json!({})))
 }
 

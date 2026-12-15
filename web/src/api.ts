@@ -138,7 +138,10 @@ async function call(method: string, path: string, body: Uint8Array = new Uint8Ar
       } catch {
         // not JSON: the plain text is the reason
       }
-      message = `Der Server lehnt ab (${status}): ${reason}`;
+      message =
+        status === 400 && reason.includes("clock wrong")
+          ? "Die Uhr dieses Geräts geht falsch. Bitte Datum und Uhrzeit prüfen."
+          : `Der Server lehnt ab (${status}): ${reason}`;
     }
     throw new ApiError(message, status);
   } finally {

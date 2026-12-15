@@ -3,7 +3,7 @@
 //! The file is a JSON list of {"name", "text"}.
 
 use std::collections::HashMap;
-use uwudocs_server::related::{compact, features, link};
+use uwudocs_server::related::{features, link, names};
 
 fn main() {
     let path = std::env::args().nth(1).expect("real.json");
@@ -13,7 +13,7 @@ fn main() {
         .map(|d| {
             let text = d["text"].as_str().unwrap_or("");
             let f = uwudocs_recognize::recognize(text);
-            (d["name"].as_str().unwrap_or("").to_owned(), compact(text), features(text, &f))
+            (d["name"].as_str().unwrap_or("").to_owned(), text.to_uppercase(), features(text, &f))
         })
         .collect();
     let mut counts = HashMap::new();
@@ -28,8 +28,8 @@ fn main() {
             .iter()
             .filter(|(n, _, _)| n != name)
             .filter_map(|(n, t, f)| {
-                let named = f.invoice_number.as_ref().is_some_and(|x| text.contains(x.as_str()));
-                let names_me = mine.invoice_number.as_ref().is_some_and(|x| t.contains(x.as_str()));
+                let named = f.invoice_number.as_ref().is_some_and(|x| names(text, x));
+                let names_me = mine.invoice_number.as_ref().is_some_and(|x| names(t, x));
                 link(mine, f, named, names_me, &counts).map(|(s, why)| (s, n.as_str(), why))
             })
             .collect();

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,9 @@ pub enum Error {
     Server {
         status: u16,
         message: String,
+        /// False when the refusal came unsealed (a proxy, or the server before opening the
+        /// request): not authenticated, and often temporary.
+        sealed: bool,
     },
     /// The reply did not open or made no sense.
     Protocol(&'static str),
@@ -47,7 +51,7 @@ impl std::fmt::Display for Error {
             Error::Unauthorized => f.write_str("Name oder Passwort stimmt nicht, oder die Sitzung ist abgelaufen."),
             Error::TooManyAttempts => f.write_str("Zu viele Fehlversuche. Bitte später noch einmal versuchen."),
             Error::NotFound => f.write_str("Nicht gefunden."),
-            Error::Server { status, message } => write!(f, "Der Server lehnt ab ({status}): {message}"),
+            Error::Server { status, message, .. } => write!(f, "Der Server lehnt ab ({status}): {message}"),
             Error::Protocol(e) => write!(f, "Unerwartete Antwort vom Server: {e}"),
         }
     }
@@ -79,12 +83,18 @@ impl Client {
     /// a different key is refused with `Error::KeyChanged`.
     pub fn connect(base_url: &str, pinned: Option<&str>) -> Result<Self, Error> {
         let base = base_url.trim().trim_end_matches('/').to_owned();
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err(Error::Network("die Adresse muss mit https:// beginnen".into()));
+        // With a pinned key the sealed channel is authenticated; only first contact needs a safe path.
+        let plain_ok = pinned.is_some() || base.strip_prefix("http://").is_some_and(is_local_host);
+        if !(base.starts_with("https://") || base.starts_with("http://") && plain_ok) {
+            return Err(Error::Network(
+                "die Adresse muss mit https:// beginnen (http:// nur für localhost und private IP-Adressen)".into(),
+            ));
         }
+        // Per read and write, not for the whole request: a large upload over a slow line may take long.
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(300))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
             .build();
         let text = agent.get(&format!("{base}/api/server-key")).call().map_err(network)?.into_string();
         let v: Value = text
@@ -275,7 +285,7 @@ impl Client {
             // Refusals before the request was opened (busy, unreadable) come unsealed: shown, never trusted.
             Err(ureq::Error::Status(status, res)) => {
                 let message = res.into_string().unwrap_or_default().chars().take(200).collect();
-                return Err(Error::Server { status, message });
+                return Err(Error::Server { status, message, sealed: false });
             }
             Err(e) => return Err(network(e)),
         };
@@ -299,15 +309,33 @@ impl Client {
             401 => Error::Unauthorized,
             404 => Error::NotFound,
             429 => Error::TooManyAttempts,
-            status => Error::Server { status, message },
+            status => Error::Server { status, message, sealed: true },
         })
     }
 }
 
 fn network(e: ureq::Error) -> Error {
     match e {
-        ureq::Error::Status(status, _) => Error::Server { status, message: "keine UwUDocs-Antwort".into() },
+        ureq::Error::Status(status, _) => {
+            Error::Server { status, message: "keine UwUDocs-Antwort".into(), sealed: false }
+        }
         ureq::Error::Transport(t) => Error::Network(t.to_string()),
+    }
+}
+
+/// Plain http only where no one else sits on the path: this host, or a literal private address.
+/// Anywhere else an attacker could hand out their own transport key on first contact.
+fn is_local_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -328,4 +356,20 @@ fn percent_encode(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_only_for_local_hosts() {
+        for ok in ["127.0.0.1:8080/", "localhost", "192.168.1.5", "10.0.0.2:80/x", "[::1]:8080", "[fd00::1]"] {
+            assert!(is_local_host(ok), "{ok}");
+        }
+        for bad in ["docs.example.com", "203.0.113.5", "[2001:db8::1]:80", "127.0.0.1.example.com", "a@docs.test"] {
+            assert!(!is_local_host(bad), "{bad}");
+        }
+        assert!(matches!(Client::connect("http://docs.example.com", None), Err(Error::Network(_))));
+    }
 }
