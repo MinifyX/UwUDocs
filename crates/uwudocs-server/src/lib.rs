@@ -29,7 +29,8 @@ pub struct Session {
     pub last_used: std::sync::atomic::AtomicI64,
 }
 
-pub const SESSION_IDLE_SECS: i64 = 24 * 3600;
+/// Logins stay for 30 days after the last request, also across restarts.
+pub const SESSION_IDLE_SECS: i64 = 30 * 24 * 3600;
 /// 1 GiB for sealed requests in flight; an upload holds about three copies of its size.
 pub const MEMORY_BUDGET_KIB: usize = 1024 * 1024;
 
@@ -37,7 +38,7 @@ pub const MEMORY_BUDGET_KIB: usize = 1024 * 1024;
 pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub data_dir: PathBuf,
-    // Sessions live in memory only (they hold unlocked keys): a restart logs everybody out.
+    // Unlocked sessions; after a restart each comes back on its next request (accounts::restore).
     pub sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     pub kdf: KdfParams,
     /// Failed logins per account name: (count, unix seconds until which logins are refused).
@@ -104,11 +105,22 @@ impl AppState {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         let now = now();
-        let mut sessions = self.sessions.lock().expect("sessions lock");
-        let expired = |s: &Session| now - s.last_used.load(std::sync::atomic::Ordering::Relaxed) > SESSION_IDLE_SECS;
-        sessions.retain(|_, s| !expired(s));
-        let s = sessions.get(token).cloned().ok_or(ApiError::Unauthorized)?;
-        s.last_used.store(now, std::sync::atomic::Ordering::Relaxed);
+        let found = {
+            let mut sessions = self.sessions.lock().expect("sessions lock");
+            let expired =
+                |s: &Session| now - s.last_used.load(std::sync::atomic::Ordering::Relaxed) > SESSION_IDLE_SECS;
+            sessions.retain(|_, s| !expired(s));
+            sessions.get(token).cloned()
+        };
+        let s = match found {
+            Some(s) => s,
+            None => accounts::restore(self, token)?.ok_or(ApiError::Unauthorized)?,
+        };
+        let before = s.last_used.swap(now, std::sync::atomic::Ordering::Relaxed);
+        // The stored time only needs to be about right; one write per hour at most.
+        if now - before > 3600 {
+            accounts::touch(self, token, now)?;
+        }
         Ok(s)
     }
 }

@@ -8,6 +8,7 @@ use axum::http::HeaderMap;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uwudocs_crypto::{Key, PasswordWrapped, RecoveryKey};
 
 use crate::{ApiError, AppState, Session, now, random_token};
@@ -95,14 +96,78 @@ fn wrapped_key(st: &AppState, name: &str) -> Result<Option<(i64, PasswordWrapped
     })
 }
 
-fn start_session(st: &AppState, user_id: i64, data_key: Key) -> String {
+const SESSION_AAD: &[u8] = b"session";
+
+/// Where a kept login is stored: a hash of its token, unlike the key that unwraps it.
+fn session_id(token: &str) -> Vec<u8> {
+    Sha256::digest([b"uwudocs session id\0", token.as_bytes()].concat()).to_vec()
+}
+
+fn session_key(token: &str) -> Key {
+    let mut hash = Sha256::digest([b"uwudocs session key\0", token.as_bytes()].concat());
+    let key = Key::from_bytes(&hash).expect("32-byte hash");
+    hash.fill(0);
+    key
+}
+
+fn start_session(st: &AppState, user_id: i64, data_key: Key) -> Result<String, ApiError> {
     let token = random_token();
-    let session = Arc::new(Session { user_id, data_key, last_used: now().into() });
+    let t = now();
+    let db = st.db.lock().expect("db lock");
+    db.execute("DELETE FROM sessions WHERE last_used < ?1", [t - crate::SESSION_IDLE_SECS])?;
+    db.execute(
+        "INSERT INTO sessions (id, user_id, wrapped, last_used) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![session_id(&token), user_id, session_key(&token).wrap(SESSION_AAD, &data_key), t],
+    )?;
+    drop(db);
+    let session = Arc::new(Session { user_id, data_key, last_used: t.into() });
     st.sessions.lock().expect("sessions lock").insert(token.clone(), session.clone());
-    crate::documents::resume_pending(st, &session);
-    crate::documents::refresh_fields(st, &session);
-    crate::intake::take_in(st, &session);
-    token
+    begin(st, &session);
+    Ok(token)
+}
+
+/// Work that waits for the owner's key: unfinished uploads, re-reading, the agent inbox.
+fn begin(st: &AppState, session: &Arc<Session>) {
+    crate::documents::resume_pending(st, session);
+    crate::documents::refresh_fields(st, session);
+    crate::intake::take_in(st, session);
+}
+
+/// Unlocks a kept login after a restart with the token the browser sent.
+pub(crate) fn restore(st: &AppState, token: &str) -> Result<Option<Arc<Session>>, ApiError> {
+    if token.len() != 64 {
+        return Ok(None);
+    }
+    let row: Option<(i64, Vec<u8>, i64)> = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT user_id, wrapped, last_used FROM sessions WHERE id = ?1 AND last_used >= ?2",
+            rusqlite::params![session_id(token), now() - crate::SESSION_IDLE_SECS],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((user_id, wrapped, last_used)) = row else { return Ok(None) };
+    let Ok(data_key) = session_key(token).unwrap(SESSION_AAD, &wrapped) else { return Ok(None) };
+    let fresh = Arc::new(Session { user_id, data_key, last_used: last_used.into() });
+    // Two requests may restore at once: keep one session, so background work is not dropped.
+    let (session, new) = match st.sessions.lock().expect("sessions lock").entry(token.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), false),
+        std::collections::hash_map::Entry::Vacant(e) => (e.insert(fresh).clone(), true),
+    };
+    if new {
+        begin(st, &session);
+    }
+    Ok(Some(session))
+}
+
+pub(crate) fn touch(st: &AppState, token: &str, t: i64) -> Result<(), ApiError> {
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE sessions SET last_used = ?1 WHERE id = ?2", rusqlite::params![t, session_id(token)])?;
+    Ok(())
 }
 
 /// Counts a login attempt under `key` before the password is checked, so parallel guesses
@@ -167,13 +232,14 @@ pub async fn login(
         failures.remove(k);
     }
     drop(failures);
-    Ok(Json(json!({ "token": start_session(&st, id, key) })))
+    Ok(Json(json!({ "token": start_session(&st, id, key)? })))
 }
 
 pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     st.session(&headers)?;
     let token = headers["authorization"].to_str()?.trim_start_matches("Bearer ").to_owned();
     st.sessions.lock().expect("sessions lock").remove(&token);
+    st.db.lock().expect("db lock").execute("DELETE FROM sessions WHERE id = ?1", [session_id(&token)])?;
     Ok(Json(json!({})))
 }
 
@@ -212,7 +278,8 @@ pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Res
         rusqlite::params![serde_json::to_string(&wrapped)?, id],
     )?;
     st.sessions.lock().expect("sessions lock").retain(|_, s| s.user_id != id);
+    st.db.lock().expect("db lock").execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
     // The recovery key proves ownership, so it also lifts a lock others caused by guessing.
     st.login_failures.lock().expect("failures lock").remove(&format!("name:{}", r.name.trim()));
-    Ok(Json(json!({ "token": start_session(&st, id, key) })))
+    Ok(Json(json!({ "token": start_session(&st, id, key)? })))
 }

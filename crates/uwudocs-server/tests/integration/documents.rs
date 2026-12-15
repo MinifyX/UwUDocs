@@ -379,3 +379,28 @@ async fn the_same_scan_twice_is_shown_as_related() {
     assert_eq!(v["related"][0]["reason"], "vermutlich doppelt abgelegt");
     assert_eq!(v["related"].as_array().unwrap().len(), 1, "not itself");
 }
+
+#[tokio::test]
+async fn login_survives_a_restart_until_logout() {
+    let mut t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token).header("x-filename", "a.txt").body(Body::from("hallo")).unwrap();
+    call(&t, req).await;
+    let db = std::fs::read(t.data.join("uwudocs.sqlite3")).unwrap();
+    assert!(!db.windows(token.len()).any(|w| w == token.as_bytes()), "the token itself is not stored");
+
+    t.app = app(AppState::open(&t.data).unwrap());
+    let (s, b) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "still logged in after a restart");
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["filename"], "a.txt");
+    let (s, _) = call(&t, authed("GET", "/api/documents", &token[..63]).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, _) = call(&t, authed("POST", "/api/logout", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    t.app = app(AppState::open(&t.data).unwrap());
+    let (s, _) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "logout ends the kept login too");
+}
