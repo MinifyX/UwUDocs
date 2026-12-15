@@ -328,12 +328,14 @@ async fn upload_scan(t: &T, token: &str) -> String {
     id
 }
 
-/// Waits until the list shows `id` in `area` (sorting runs in the background).
+/// Waits until the list shows `id` in exactly the areas in `area` (comma-separated; sorting runs
+/// in the background).
 async fn area_of(t: &T, token: &str, id: &str, area: &str) {
+    let want: Vec<&str> = area.split(',').filter(|a| !a.is_empty()).collect();
     for _ in 0..500 {
         let (_, b) = call(t, authed("GET", "/api/documents", token).body(Body::empty()).unwrap()).await;
         let v: Value = serde_json::from_slice(&b).unwrap();
-        if v["documents"].as_array().unwrap().iter().any(|d| d["id"] == id && d["area"] == area) {
+        if v["documents"].as_array().unwrap().iter().any(|d| d["id"] == id && d["areas"] == json!(want)) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -356,8 +358,8 @@ async fn documents_learn_their_area_from_hand_sorted_ones() {
 
     let first = upload_scan(&t, &token).await;
     let path = format!("/api/documents/{first}/area");
-    assert_eq!(put_json(&t, &path, &token, json!({"area": "nope"})).await, StatusCode::BAD_REQUEST);
-    assert_eq!(put_json(&t, &path, &token, json!({"area": "firma"})).await, StatusCode::OK);
+    assert_eq!(put_json(&t, &path, &token, json!({"areas": ["nope"]})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(put_json(&t, &path, &token, json!({"areas": ["firma"]})).await, StatusCode::OK);
     // Same sender and text as the hand-sorted one.
     let second = upload_scan(&t, &token).await;
     area_of(&t, &token, &second, "firma").await;
@@ -365,6 +367,15 @@ async fn documents_learn_their_area_from_hand_sorted_ones() {
     let fix = json!({"kind": "invoice", "title": "Server"});
     assert_eq!(put_json(&t, &format!("/api/documents/{first}/fields"), &token, fix).await, StatusCode::OK);
     area_of(&t, &token, &first, "firma").await;
+    // Several areas, or none, by hand; automatic sorting leaves both alone.
+    assert_eq!(put_json(&t, &path, &token, json!({"areas": ["privat", "firma"]})).await, StatusCode::OK);
+    area_of(&t, &token, &first, "firma,privat").await;
+    assert_eq!(put_json(&t, &path, &token, json!({"areas": []})).await, StatusCode::OK);
+    assert_eq!(
+        put_json(&t, &format!("/api/documents/{second}/area"), &token, json!({"areas": null})).await,
+        StatusCode::OK
+    );
+    area_of(&t, &token, &first, "").await;
 }
 
 #[tokio::test]
@@ -448,7 +459,7 @@ async fn documents_of_a_removed_area_are_sorted_again() {
     assert_eq!(put_json(&t, "/api/areas", &token, areas).await, StatusCode::OK);
     let id = upload_scan(&t, &token).await;
     assert_eq!(
-        put_json(&t, &format!("/api/documents/{id}/area"), &token, json!({"area": "twitch"})).await,
+        put_json(&t, &format!("/api/documents/{id}/area"), &token, json!({"areas": ["twitch"]})).await,
         StatusCode::OK
     );
     let areas = json!({"areas": [{"id": "privat", "name": "Privat", "words": ["Musterfrau"]}]});

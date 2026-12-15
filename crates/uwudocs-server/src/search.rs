@@ -54,7 +54,8 @@ pub struct Candidate<'a> {
     pub filename: &'a str,
     pub text: &'a str,
     pub fields: &'a Fields,
-    pub area: Option<&'a str>,
+    /// Names of the document's areas.
+    pub areas: &'a [&'a str],
     pub created_at: i64,
 }
 
@@ -280,8 +281,11 @@ impl Query {
             return None;
         }
         if !self.areas.is_empty() {
-            let area = c.area.map(fold).unwrap_or_default();
-            if !self.areas.iter().any(|a| if a.is_empty() { area.is_empty() } else { area.starts_with(a.as_str()) }) {
+            let mine: Vec<String> = c.areas.iter().map(|a| fold(a)).collect();
+            let hit = |a: &String| {
+                if a.is_empty() { mine.is_empty() } else { mine.iter().any(|m| m.starts_with(a.as_str())) }
+            };
+            if !self.areas.iter().any(hit) {
                 return None;
             }
         }
@@ -334,7 +338,7 @@ mod tests {
     }
 
     fn hit(q: &str, (text, fields): &(String, Fields)) -> Option<Option<String>> {
-        parse(q).test(&Candidate { filename: "scan.pdf", text, fields, area: Some("Privat"), created_at: 0 })
+        parse(q).test(&Candidate { filename: "scan.pdf", text, fields, areas: &["Privat", "Twitch"], created_at: 0 })
     }
 
     #[test]
@@ -370,6 +374,7 @@ mod tests {
             "art:rech",
             "art:Rechnung von:telekom",
             "bereich:priv",
+            "bereich:twitch",
             "ab:2025",
             "bis:03.2025",
             "jahr:2025",
