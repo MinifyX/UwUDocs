@@ -30,6 +30,13 @@ fn main() {
                 senders.push((sender.to_owned(), f.sender.clone().unwrap_or_default()));
             }
         }
+        if std::env::var_os("TITLES").is_some() {
+            println!(
+                "TITEL {:60} | {}",
+                name.chars().take(60).collect::<String>(),
+                f.title.clone().unwrap_or_default()
+            );
+        }
         if std::env::var_os("AMOUNTS").is_some() && d["label"] == "invoice" {
             println!(
                 "BETRAG {:>10} {}",

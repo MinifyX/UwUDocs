@@ -289,7 +289,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -319,11 +319,167 @@ pub fn recognize(text: &str) -> Fields {
             .filter(|n| n.chars().any(|ch| ch.is_ascii_digit())),
         title: None,
     };
-    f.title = Some(title(&f));
+    f.title = Some(title(&f, text));
     f
 }
 
-fn title(f: &Fields) -> String {
+static SUBJECT_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)^\W*(?:betreff|betr\.|betrifft|subject|ihr anliegen)\s*:?\s*(.*)$"));
+static SALUTATION: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^\s*(?:sehr geehrte|guten tag|hallo\b|liebe[rs]?\b|hi\b|dear\b|moin\b|servus\b|grüß gott)")
+});
+/// Words that name what a document is: a line with one of them is likely its heading.
+static DOC_NOUN: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(bescheinigung|bestätigung|bescheid|rechnung|abrechnung|mitteilung|vertrag|vereinbarung|vollmacht|kündigung|zertifikat|urkunde|zeugnis|erklärung|einwilligung|aufklärung|antrag|mahnung|erinnerung|police|versicherungsschein|gutschrift|quittung|beleg|befund|arztbrief|bericht|fragebogen|nachweis|auskunft|angebot|bestellung|lieferschein|kontoauszug|anmeldung|abmeldung|protokoll|anamnese|rezept|attest|check|invoice|receipt|confirmation|certificate|statement)",
+    )
+});
+static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)(@|www\.|https?:|\bseite\s+\d|\bpage\s+\d|\b\d{5}\s+\p{L}|(str\.|straße|strasse|strabße)\s*\d|\b(str\.|postfach|tel\.|telefon|fax|iban|bic)\b|^\s*(herrn?|frau)\s*$)",
+    )
+});
+/// Labels after a heading on the same line ("… Datum: 15.12.2022").
+static LABEL_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\s+(datum|date|seite|page|kundennummer|kunden-nr\.?|rechnungsnummer|nr\.)\s*:.*$"));
+/// A heading does not end in a word that needs more after it ("Bescheinigung über die").
+static DANGLING: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(die|der|das|den|dem|des|ein|eine|über|für|und|oder|sowie|zur|zum|von|vom|mit|an|in|im|auf|of|the|and|for|to)$",
+    )
+});
+static PERIOD: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i)\bfür\s+({MONTHS})\.?\s+(\d{{4}})\b")));
+
+/// One heading line, cleaned; None when it does not read like one.
+fn heading(line: &str) -> Option<String> {
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = LABEL_TAIL.replace(&line, "");
+    let line = line.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, ')' | '"' | '“' | '”'));
+    // Reference codes ("BCU5-7K2Q", "RE-2024-118") are not headings.
+    let code = line
+        .split_whitespace()
+        .any(|w| w.chars().count() >= 5 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic));
+    let unbalanced = line.matches(')').count() > line.matches('(').count();
+    let letters = line.chars().filter(|c| c.is_alphabetic()).count();
+    let digits = line.chars().filter(|c| c.is_ascii_digit()).count();
+    let words = line.split_whitespace().count();
+    let ok = letters >= 5
+        && digits * 4 <= letters
+        && words <= 14
+        && line.chars().count() <= 110
+        && !NOISE.is_match(line)
+        && !code
+        && !unbalanced;
+    ok.then(|| line.to_owned())
+}
+
+/// A heading continued on the next lines ("Bestätigung" / "über die Reservierung …").
+fn continued(lines: &[&str], i: usize) -> Option<String> {
+    let mut t = heading(lines[i])?;
+    for next in lines.iter().skip(i + 1).take(2) {
+        let n = next.trim();
+        let goes_on = t.ends_with('-') || n.chars().next().is_some_and(char::is_lowercase);
+        let Some(h) = heading(n).filter(|_| goes_on) else { break };
+        t = if t.ends_with('-') { format!("{t}{h}") } else { format!("{t} {h}") };
+    }
+    Some(t)
+}
+
+/// What the document is about, as its author put it: the subject line, the line above the
+/// salutation (DIN 5008), or a heading naming the kind of document near the top.
+pub fn subject(text: &str) -> Option<String> {
+    // PDF text keeps the layout: columns are runs of spaces apart, the left one is the letter.
+    let lines: Vec<&str> =
+        text.lines().filter_map(|l| l.split("   ").map(str::trim).find(|c| !c.is_empty())).take(60).collect();
+    // A whole subject starts like one and does not break off mid-phrase.
+    let whole = |t: String| {
+        let t = SUBJECT_LABEL.captures(&t).map_or_else(|| t.clone(), |c| c[1].trim().to_owned());
+        (t.chars().count() >= 4 && !t.chars().next().is_some_and(char::is_lowercase) && !DANGLING.is_match(&t))
+            .then_some(t)
+    };
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(c) = SUBJECT_LABEL.captures(l) {
+            let rest = c[1].trim();
+            let h = if rest.is_empty() { lines.get(i + 1).and_then(|n| heading(n)) } else { heading(rest) };
+            if let Some(h) = h.and_then(whole) {
+                return Some(h);
+            }
+        }
+    }
+    // The line above the salutation, with a lowercase start joined to the line before it.
+    let above = lines.iter().position(|l| SALUTATION.is_match(l)).and_then(|s| {
+        let k = lines[..s].iter().rev().take(4).position(|l| heading(l).is_some() && !DATE.is_match(l))?;
+        let i = s - 1 - k;
+        let lower = lines[i].chars().next().is_some_and(char::is_lowercase);
+        let start = if i > 0 && lower && heading(lines[i - 1]).is_some() { i - 1 } else { i };
+        continued(&lines, start).and_then(whole)
+    });
+    // A line that names the kind of document beats a slogan above the salutation.
+    let noun = || {
+        lines
+            .iter()
+            .take(25)
+            .enumerate()
+            .filter(|(_, l)| DOC_NOUN.is_match(l))
+            .find_map(|(i, _)| continued(&lines, i).and_then(whole))
+    };
+    match above {
+        Some(a) if DOC_NOUN.is_match(&a) => Some(a),
+        a => noun().or(a),
+    }
+}
+
+/// A title is short; long subjects are cut at a dash or the last whole word.
+fn shorten(t: &str) -> String {
+    if let Some((head, _)) =
+        t.split_once(" - ").or_else(|| t.split_once(" – ")).filter(|(h, _)| h.split_whitespace().count() >= 2)
+    {
+        return head.to_owned();
+    }
+    if t.chars().count() <= 70 {
+        return t.to_owned();
+    }
+    let cut: String = t.chars().take(70).collect();
+    format!("{} …", cut.rsplit_once(' ').map_or(cut.as_str(), |c| c.0))
+}
+
+fn month_name(m: u32) -> &'static str {
+    [
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
+    ][(m as usize).saturating_sub(1).min(11)]
+}
+
+fn title(f: &Fields, text: &str) -> String {
+    if f.kind == Some(Kind::Payslip)
+        && let Some(c) = PERIOD.captures(text)
+        && let Some(m) = month(&c[1])
+    {
+        return format!("Lohnabrechnung {} {}", month_name(m), &c[2]);
+    }
+    if let Some(s) = subject(text).map(|s| shorten(&s)) {
+        // Only kind words ("Rechnung", "Auftragsbestätigung / Rechnung") say too little alone:
+        // they get sender and date like the fallback.
+        let generic = s
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .all(|w| DOC_NOUN.is_match(w) || matches!(w.to_lowercase().as_str(), "und" | "and" | "ihre" | "your"));
+        return if generic { named(&s, f) } else { s };
+    }
+    fallback(f)
+}
+
+fn fallback(f: &Fields) -> String {
     let kind = match f.kind {
         Some(Kind::MedicalInvoice) => "Arztrechnung",
         Some(Kind::MedicalReport) => "Arzt-Unterlage",
@@ -335,6 +491,11 @@ fn title(f: &Fields) -> String {
         Some(Kind::Certificate) => "Bescheinigung",
         _ => "Dokument",
     };
+    named(kind, f)
+}
+
+/// "<what> <who> vom <date>", leaving out what is unknown.
+fn named(kind: &str, f: &Fields) -> String {
     let who = f.doctor.as_deref().or(f.sender.as_deref());
     let mut t = kind.to_owned();
     if let Some(w) = who {
@@ -612,7 +773,7 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(f.total_cents, Some(102_144));
         assert_eq!(f.iban.as_deref(), Some("DE89370400440532013000"));
         assert_eq!(f.invoice_number.as_deref(), Some("R-2026/0815"));
-        assert_eq!(f.title.as_deref(), Some("Arztrechnung Dr. med. Erika Musterfrau vom 03.11.2026"));
+        assert_eq!(f.title.as_deref(), Some("Privatrechnung nach GOÄ"));
     }
 
     #[test]
@@ -735,5 +896,30 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(add_days("2026-12-20", 30).as_deref(), Some("2027-01-19"));
         assert_eq!(add_days("2028-02-28", 1).as_deref(), Some("2028-02-29"));
         assert_eq!(total("Betrag 99999999999999999999,00 €"), None);
+    }
+
+    #[test]
+    fn titles_from_the_content() {
+        // The subject line, without its label.
+        let t = recognize("Muster GmbH\nBetreff: Kündigung Ihres Mobilfunkvertrags\nSehr geehrte Damen und Herren,");
+        assert_eq!(t.title.as_deref(), Some("Kündigung Ihres Mobilfunkvertrags"));
+        // Columns: the left one is the letter, the right one does not join the heading.
+        let t =
+            subject("Ausdruck der elektronischen Lohnsteuerbescheinigung für 2024        1. Bescheinigungszeitraum");
+        assert_eq!(t.as_deref(), Some("Ausdruck der elektronischen Lohnsteuerbescheinigung für 2024"));
+        // Addresses, reference codes, a label tail and a heading that breaks off are not taken.
+        assert_eq!(heading("Musterstr. 12"), None);
+        assert_eq!(heading("Verifizierungscode BCU5-7K2Q"), None);
+        assert_eq!(
+            heading("Meldebescheinigung zur Sozialversicherung Datum: 15.12.2022").as_deref(),
+            Some("Meldebescheinigung zur Sozialversicherung")
+        );
+        assert_eq!(subject("Bescheinigung über die\n\nSehr geehrte Frau Muster,"), None);
+        // A subject of kind words only gets sender and date.
+        let f = Fields { sender: Some("Muster AG".into()), date: Some("2026-01-11".into()), ..Default::default() };
+        assert_eq!(
+            title(&f, "Auftragsbestätigung / Rechnung\n"),
+            "Auftragsbestätigung / Rechnung Muster AG vom 11.01.2026"
+        );
     }
 }
