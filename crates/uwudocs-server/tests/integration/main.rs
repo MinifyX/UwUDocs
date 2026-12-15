@@ -2,5 +2,6 @@
 
 mod client;
 mod documents;
+mod gate;
 mod health;
 mod intake;

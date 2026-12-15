@@ -56,3 +56,26 @@ fn agent_files_arrive_sealed_and_are_taken_in() {
     c.revoke_agents().unwrap();
     assert_eq!(agent.send_to_inbox(&token, &key, &head("x.pdf"), b"x").err(), Some(Error::Unauthorized));
 }
+
+#[test]
+fn a_lost_or_odd_agent_file_does_not_block_the_others() {
+    let (url, code, dir) = serve();
+    let c = Client::connect(&url, None).unwrap();
+    c.setup("mini", PW, &code).unwrap();
+    c.login("mini", PW).unwrap();
+    let (token, key) = c.pair_agent().unwrap();
+    c.logout().unwrap();
+
+    let agent = Client::connect(&url, Some(&c.server_key())).unwrap();
+    agent.send_to_inbox(&token, &key, &head("Weg.pdf"), b"%PDF-1.7 weg").unwrap();
+    let lost = std::fs::read_dir(dir.path().join("inbox")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(lost).unwrap();
+    let odd = IntakeHead { content_type: "text/plain\r\nX-Evil: 1".into(), ..head("Brief.txt") };
+    agent.send_to_inbox(&token, &key, &odd, b"Hallo").unwrap();
+
+    c.login("mini", PW).unwrap();
+    let docs = wait_for(&c, 1);
+    assert_eq!((docs[0].filename.as_str(), docs[0].content_type.as_str()), ("Brief.txt", "application/octet-stream"));
+    assert_eq!(&**c.download(&docs[0].id).unwrap(), b"Hallo");
+    assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
+}

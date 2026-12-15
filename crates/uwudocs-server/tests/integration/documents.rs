@@ -408,3 +408,52 @@ async fn login_survives_a_restart_until_logout() {
     let (s, _) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "logout ends the kept login too");
 }
+
+#[tokio::test]
+async fn every_waiting_document_is_read_and_a_lost_file_is_given_up() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    // More uploads than processing slots: none is left behind.
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let req = authed("POST", "/api/documents", &token)
+            .header("x-filename", "scan.pdf")
+            .body(Body::from("%PDF-1.4 scanned"))
+            .unwrap();
+        ids.push(serde_json::from_slice::<Value>(&call(&t, req).await.1).unwrap()["id"].as_str().unwrap().to_owned());
+    }
+    for id in &ids {
+        assert_eq!(processed(&t, &token, id).await["status"], "done");
+    }
+    // Left pending (restart), one of them without its file (restore): the next login settles both.
+    let db = rusqlite::Connection::open(t.data.join("uwudocs.sqlite3")).unwrap();
+    db.execute("UPDATE documents SET status = 'pending', extracted = NULL WHERE id IN (?1, ?2)", [&ids[0], &ids[1]])
+        .unwrap();
+    std::fs::remove_file(t.data.join("blobs").join(&ids[0])).unwrap();
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    assert_eq!(processed(&t, &token, &ids[0]).await["status"], "unreadable");
+    assert_eq!(processed(&t, &token, &ids[1]).await["status"], "done");
+}
+
+#[tokio::test]
+async fn documents_of_a_removed_area_are_sorted_again() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let areas = json!({"areas": [{"id": "privat", "name": "Privat"}, {"id": "twitch", "name": "Twitch"}]});
+    assert_eq!(put_json(&t, "/api/areas", &token, areas).await, StatusCode::OK);
+    let id = upload_scan(&t, &token).await;
+    assert_eq!(
+        put_json(&t, &format!("/api/documents/{id}/area"), &token, json!({"area": "twitch"})).await,
+        StatusCode::OK
+    );
+    let areas = json!({"areas": [{"id": "privat", "name": "Privat", "words": ["Musterfrau"]}]});
+    assert_eq!(put_json(&t, "/api/areas", &token, areas).await, StatusCode::OK);
+    area_of(&t, &token, &id, "privat").await;
+    let (_, b) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["area_by_hand"], false);
+}

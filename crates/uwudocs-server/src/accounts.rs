@@ -25,8 +25,10 @@ const MIN_PASSWORD: usize = 12;
 /// Upper bounds before anything is looked up or hashed.
 const MAX_NAME: usize = 64;
 const MAX_PASSWORD: usize = 1024;
-/// Account names with recorded failures; when full, logins of new names wait.
+/// Names and addresses with recorded failures; when full, the lock ending first is dropped.
 const MAX_TRACKED_NAMES: usize = 10_000;
+/// How long a login waits for a free password check before it is refused as busy.
+const KDF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Deserialize)]
 pub struct Credentials {
@@ -180,8 +182,11 @@ fn reserve_attempt(st: &AppState, key: &str, free: u32) -> Result<(), ApiError> 
     }
     if failures.len() >= MAX_TRACKED_NAMES && !failures.contains_key(key) {
         failures.retain(|_, (_, until)| *until > t);
-        if failures.len() >= MAX_TRACKED_NAMES {
-            return Err(ApiError::TooManyAttempts);
+        // Full of live locks (a flood): dropping the mildest beats refusing every new address.
+        if failures.len() >= MAX_TRACKED_NAMES
+            && let Some(k) = failures.iter().min_by_key(|(_, (_, until))| *until).map(|(k, _)| k.clone())
+        {
+            failures.remove(&k);
         }
     }
     let f = failures.entry(key.to_owned()).or_insert((0, 0));
@@ -208,7 +213,7 @@ pub async fn login(
 ) -> Result<Json<Value>, ApiError> {
     let name = c.name.trim().to_owned();
     check_lengths(&name, &c.password)?;
-    let _slot = st.kdf_slots.acquire().await?;
+    let _slot = tokio::time::timeout(KDF_WAIT, st.kdf_slots.acquire()).await.map_err(|_| ApiError::Busy)??;
     // Unknown names count too, so the lock does not reveal which names exist.
     let keys = attempt_keys(&headers, &name);
     for (key, free) in &keys {
@@ -282,4 +287,24 @@ pub async fn recover(State(st): State<AppState>, Json(r): Json<Recovery>) -> Res
     // The recovery key proves ownership, so it also lifts a lock others caused by guessing.
     st.login_failures.lock().expect("failures lock").remove(&format!("name:{}", r.name.trim()));
     Ok(Json(json!({ "token": start_session(&st, id, key)? })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_lock_table_still_admits_new_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::open(dir.path()).unwrap();
+        let t = now();
+        st.login_failures
+            .lock()
+            .unwrap()
+            .extend((0..MAX_TRACKED_NAMES as i64).map(|i| (format!("ip:flood{i}"), (5, t + 60 + i))));
+        assert!(reserve_attempt(&st, "ip:192.0.2.1", FREE_FAILURES).is_ok());
+        let failures = st.login_failures.lock().unwrap();
+        assert_eq!(failures.len(), MAX_TRACKED_NAMES);
+        assert!(!failures.contains_key("ip:flood0"), "the lock ending first made room");
+    }
 }

@@ -278,6 +278,11 @@ impl PickDelegate {
 /// Reads the picker's copy of the file (in the app's tmp folder) and removes it.
 fn read_picked(url: &NSURL) -> Result<Incoming, String> {
     let path = url.path().map(|p| PathBuf::from(p.to_string())).ok_or("Die Datei hat keinen Pfad.")?;
+    // Check before reading: a file of several GB would get the app killed.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > crate::MAX_UPLOAD as u64) {
+        let _ = std::fs::remove_file(&path);
+        return Err("Die Datei ist größer als 100 MB.".into());
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("Die Datei ließ sich nicht lesen: {e}"))?;
     let _ = std::fs::remove_file(&path);
     let name = url.lastPathComponent().map_or_else(|| "Dokument".into(), |n| n.to_string());

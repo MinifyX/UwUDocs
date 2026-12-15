@@ -158,6 +158,7 @@ fn wire(ui: &AppWindow) {
                 std::thread::spawn(move || drop(client.logout()));
             }
             set_documents(app, ui, Vec::new());
+            clear_cache();
             ui.set_error(SharedString::new());
             ui.set_page(Page::Connect);
         });
@@ -168,6 +169,8 @@ fn wire(ui: &AppWindow) {
                 std::thread::spawn(move || drop(client.logout()));
             }
             set_documents(app, ui, Vec::new());
+            // Opened documents lie decrypted in the cache.
+            clear_cache();
             ui.set_page(Page::Login);
         });
     });
@@ -387,7 +390,13 @@ fn open_document(index: i32) {
 fn delete_document(index: i32) {
     let Some((client, doc)) = with_app(|app, _| chosen(app, index)).flatten() else { return };
     background(
-        move || client.delete(&doc.id).map(|()| doc.filename),
+        move || {
+            client.delete(&doc.id).map(|()| {
+                // Drop the decrypted copy from opening it.
+                let _ = std::fs::remove_dir_all(platform::cache_dir().join(files::upload_name(&doc.id, "x", "")));
+                doc.filename
+            })
+        },
         |_, ui, result| match result {
             Ok(name) => {
                 toast(ui, &format!("„{name}“ gelöscht"), false);

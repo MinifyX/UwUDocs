@@ -1,12 +1,13 @@
 name: CI
 
+# apps/ is the phone app, built by mobile.yml only.
 on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore: ["docs/**", "**/*.md", "apps/**"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore: ["docs/**", "**/*.md", "apps/**"]
   workflow_dispatch:
 
 concurrency:

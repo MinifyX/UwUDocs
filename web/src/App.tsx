@@ -23,7 +23,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import * as api from "./api";
 import * as search from "./search";
-import { euro, euroInput, isoToDe, parseEuro } from "./format";
+import { euro, euroInput, isoToDe, keepTouched, parseEuro } from "./format";
 
 const toasts = createToasts();
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -34,7 +34,7 @@ export function App() {
   useAppearance({ theme: "system" });
   const [phase, setPhase] = useState<Phase>("connecting");
 
-  useEffect(() => {
+  const connect = useCallback(() => {
     api
       .connect()
       .then((c) =>
@@ -42,12 +42,28 @@ export function App() {
       )
       .catch((e: unknown) => setPhase({ error: message(e) }));
   }, []);
+  useEffect(connect, [connect]);
 
   let body: ReactNode;
   if (phase === "connecting") body = <Spinner />;
   else if (phase === "auth") body = <Auth onDone={() => setPhase("docs")} />;
   else if (phase === "docs") body = <Documents onLogout={() => setPhase("auth")} />;
-  else if ("error" in phase) body = <Hint tone="danger">{phase.error}</Hint>;
+  else if ("error" in phase)
+    body = (
+      <section className="mx-auto flex w-full max-w-md flex-col gap-4 pt-12">
+        <Wordmark product="Docs" className="text-2xl" />
+        <Hint tone="danger">{phase.error}</Hint>
+        <Button
+          variant="primary"
+          onClick={() => {
+            setPhase("connecting");
+            connect();
+          }}
+        >
+          Erneut versuchen
+        </Button>
+      </section>
+    );
   else
     body = (
       <KeyChanged
@@ -255,7 +271,8 @@ const INLINE_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/gif",
 function Documents({ onLogout }: { onLogout: () => void }) {
   const [query, setQuery] = useState("");
   const [docs, setDocs] = useState<api.Doc[] | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // Kept apart from the list, so a search that leaves it out does not close it.
+  const [open, setOpen] = useState<api.Doc | null>(null);
   const [kind, setKind] = useState<api.Kind | "all">("all");
   const [areas, setAreas] = useState<api.Area[]>([]);
   // "all", "none" (in no area) or an area id.
@@ -271,6 +288,9 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const loadId = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const queryChips = search.chips(query, areas);
+  const uploadBusy = useRef(false);
+  // List entry to focus again after Back.
+  const backTo = useRef<string | null>(null);
 
   const fail = useCallback(
     (e: unknown) => {
@@ -287,6 +307,11 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       .then((d) => id === loadId.current && setDocs(d))
       .catch(fail);
   }, [query, fail]);
+  // After an await or a timer, reload with the query of now, not the one from when it started.
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
 
   const loadAreas = useCallback(() => {
     api.areas().then(setAreas).catch(fail);
@@ -308,6 +333,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   }, [pending, load]);
 
   async function uploadFiles(files: File[]) {
+    if (uploadBusy.current) return toasts.show("Bitte warten, bis der Upload fertig ist.", { tone: "info" });
+    uploadBusy.current = true;
     setUploadError("");
     for (const [i, file] of files.entries()) {
       setUploading({ name: file.name, done: i, total: files.length });
@@ -318,8 +345,9 @@ function Documents({ onLogout }: { onLogout: () => void }) {
         break;
       }
     }
+    uploadBusy.current = false;
     setUploading(null);
-    load();
+    loadRef.current();
   }
 
   // Files dropped anywhere on the page.
@@ -352,15 +380,26 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const areaOf = (d: api.Doc) => (d.area && areas.some((a) => a.id === d.area) ? d.area : "none");
   const areaCounts = new Map<string, number>([["all", docs?.length ?? 0]]);
   for (const d of docs ?? []) areaCounts.set(areaOf(d), (areaCounts.get(areaOf(d)) ?? 0) + 1);
-  const inArea = (docs ?? []).filter((d) => area === "all" || areaOf(d) === area);
+  // A filter whose button is gone (area removed, nothing left after a search) falls back to all.
+  const activeArea = areas.length && areaCounts.get(area) ? area : "all";
+  const inArea = (docs ?? []).filter((d) => activeArea === "all" || areaOf(d) === activeArea);
   const counts = new Map<api.Kind | "all", number>([["all", inArea.length]]);
   for (const d of inArea) {
     const k = d.fields?.kind ?? "other";
     counts.set(k, (counts.get(k) ?? 0) + 1);
   }
-  const shown = inArea.filter((d) => kind === "all" || (d.fields?.kind ?? "other") === kind);
+  const activeKind = counts.get(kind) ? kind : "all";
+  const shown = inArea.filter((d) => activeKind === "all" || (d.fields?.kind ?? "other") === activeKind);
   const groups = groupByMonth(shown);
-  const selected = docs?.find((d) => d.id === openId) ?? null;
+  // The fresh copy from the list if it is there, else the one that was opened.
+  const selected = docs?.find((d) => d.id === open?.id) ?? open;
+  const reading = shown.filter((d) => d.status === "pending").length;
+
+  useEffect(() => {
+    if (selected || !backTo.current) return;
+    document.getElementById(`doc-${backTo.current}`)?.focus();
+    backTo.current = null;
+  }, [selected]);
 
   return (
     <>
@@ -426,9 +465,18 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           Loslassen zum Hochladen
         </div>
       )}
+      <p role="status" className="sr-only">
+        {docs === null
+          ? ""
+          : shown.length === 0
+            ? query || docs.length
+              ? "Nichts gefunden"
+              : "Noch keine Dokumente"
+            : `${shown.length} ${shown.length === 1 ? "Dokument" : "Dokumente"}${reading ? `, ${reading} werden noch gelesen` : ""}`}
+      </p>
       {docs === null ? (
         <Spinner />
-      ) : docs.length === 0 ? (
+      ) : docs.length === 0 && !selected ? (
         <EmptyState
           title={query ? "Nichts gefunden" : "Noch keine Dokumente"}
           body={
@@ -452,8 +500,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                     <Button
                       key={a.id}
                       size="sm"
-                      variant={area === a.id ? "secondary" : "ghost"}
-                      aria-pressed={area === a.id}
+                      variant={activeArea === a.id ? "secondary" : "ghost"}
+                      aria-pressed={activeArea === a.id}
                       onClick={() => setArea(a.id)}
                     >
                       {a.name} <span className="tabular-nums opacity-70">{areaCounts.get(a.id) ?? 0}</span>
@@ -470,8 +518,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                   <Button
                     key={k}
                     size="sm"
-                    variant={kind === k ? "primary" : "ghost"}
-                    aria-pressed={kind === k}
+                    variant={activeKind === k ? "primary" : "ghost"}
+                    aria-pressed={activeKind === k}
                     onClick={() => setKind(k as api.Kind | "all")}
                   >
                     {k === "all" ? "Alle" : KINDS[k as api.Kind]}{" "}
@@ -488,8 +536,9 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                       <li key={d.id}>
                         <button
                           type="button"
-                          aria-current={d.id === openId || undefined}
-                          onClick={() => setOpenId(d.id)}
+                          id={`doc-${d.id}`}
+                          aria-current={d.id === selected?.id || undefined}
+                          onClick={() => setOpen(d)}
                           className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent aria-[current=true]:bg-accent-tint"
                         >
                           <span className="flex min-w-0 flex-1 flex-col">
@@ -506,7 +555,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                               <span className="tabular-nums text-meta font-semibold">{euro(d.fields.total_cents)}</span>
                             )}
                             <span className="flex flex-wrap justify-end gap-1">
-                              {area === "all" && areaOf(d) !== "none" && (
+                              {activeArea === "all" && areaOf(d) !== "none" && (
                                 <Tag>{areas.find((a) => a.id === d.area)?.name}</Tag>
                               )}
                               {d.status === "pending" && <Tag>wird gelesen</Tag>}
@@ -522,7 +571,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                   </ul>
                 </section>
               ))}
-              {shown.length === 0 && <p className="text-muted">Keine Dokumente dieser Art.</p>}
+              {shown.length === 0 && <p className="text-muted">Nichts gefunden.</p>}
             </div>
           </section>
           {selected ? (
@@ -530,11 +579,14 @@ function Documents({ onLogout }: { onLogout: () => void }) {
               key={selected.id}
               doc={selected}
               areas={areas}
-              onOpen={setOpenId}
-              onClose={() => setOpenId(null)}
+              onOpen={setOpen}
+              onClose={() => {
+                backTo.current = selected.id;
+                setOpen(null);
+              }}
               onChanged={(deleted) => {
-                if (deleted) setOpenId(null);
-                load();
+                if (deleted) setOpen(null);
+                loadRef.current();
               }}
               onError={fail}
             />
@@ -553,7 +605,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
             setEditAreas(false);
             loadAreas();
             // The server sorts again in the background.
-            setTimeout(load, 1500);
+            setTimeout(() => loadRef.current(), 1500);
           }}
           onError={fail}
         />
@@ -632,6 +684,10 @@ function AreasDialog({
             key={r.id}
             className="grid gap-3 rounded-card border border-hairline p-3 sm:grid-cols-[1fr_2fr_auto]"
           >
+            <legend className="sr-only">
+              Bereich {i + 1}
+              {r.name && `: ${r.name}`}
+            </legend>
             <Field label="Name">
               {(id) => (
                 <TextInput id={id} maxLength={40} value={r.name} onChange={(e) => set(i, "name", e.target.value)} />
@@ -649,7 +705,7 @@ function AreasDialog({
             </Field>
             <IconButton
               icon={ICONS.delete}
-              label={`Bereich „${r.name}“ entfernen`}
+              label={r.name ? `Bereich „${r.name}“ entfernen` : `Bereich ${i + 1} entfernen`}
               className="self-end"
               onClick={() => setRows(rows.filter((_, j) => j !== i))}
             />
@@ -760,7 +816,7 @@ function DocumentPanel({
 }: {
   doc: api.Doc;
   areas: api.Area[];
-  onOpen: (id: string) => void;
+  onOpen: (doc: api.Doc) => void;
   onClose: () => void;
   onChanged: (deleted: boolean) => void;
   onError: (e: unknown) => void;
@@ -771,19 +827,35 @@ function DocumentPanel({
   const [total, setTotal] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "delete">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Shown at once; the list brings the server's answer later.
+  const [areaPick, setAreaPick] = useState<string | null>(null);
+  // Fields the person changed; a reload (reading finished) keeps them.
+  const touched = useRef(new Set<keyof api.Fields>());
+  const heading = useRef<HTMLHeadingElement>(null);
   // The decrypted file, once, for the preview and for opening or saving it.
   const [file, setFile] = useState<{ url: string; text?: string } | null>(null);
   const inline = INLINE_TYPES.includes(doc.content_type);
 
+  // Where the list was hidden or the opening button removed, focus would fall to the page.
   useEffect(() => {
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (lost || !window.matchMedia("(min-width: 64rem)").matches) heading.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     api
       .details(doc.id)
       .then((d) => {
+        if (cancelled) return;
         setDetails(d);
-        setFields(d.fields);
-        setTotal(euroInput(d.fields.total_cents));
+        setFields((f) => keepTouched(d.fields, f, touched.current));
+        if (!touched.current.has("total_cents")) setTotal(euroInput(d.fields.total_cents));
       })
       .catch(onError);
+    return () => {
+      cancelled = true;
+    };
   }, [doc.id, doc.status, onError]);
 
   useEffect(() => {
@@ -830,6 +902,8 @@ function DocumentPanel({
     setBusy("save");
     try {
       await api.saveFields(doc.id, { ...fields, total_cents: cents });
+      touched.current.clear();
+      setDetails((d) => d && { ...d, edited: true });
       toasts.show("Gespeichert.", { tone: "success" });
       onChanged(false);
     } catch (e) {
@@ -848,32 +922,37 @@ function DocumentPanel({
     } catch (e) {
       onError(e);
       setBusy("");
+      setConfirmDelete(false);
     }
   }
 
   async function moveTo(area: string) {
+    setAreaPick(area);
     try {
       await api.setArea(doc.id, area || null);
       onChanged(false);
     } catch (e) {
+      setAreaPick(null);
       onError(e);
     }
   }
   const autoArea = areas.find((a) => a.id === doc.area)?.name ?? "keiner";
 
   const text = (k: (typeof TEXT_FIELDS)[number][0]) => fields?.[k] ?? "";
-  const setText = (k: keyof api.Fields) => (e: { target: { value: string } }) =>
-    fields &&
-    setFields({
-      ...fields,
-      [k]: e.target.value.trim() ? e.target.value : null,
-    });
+  const setText = (k: keyof api.Fields) => (e: { target: { value: string } }) => {
+    touched.current.add(k);
+    if (fields)
+      setFields({
+        ...fields,
+        [k]: e.target.value.trim() ? e.target.value : null,
+      });
+  };
 
   return (
     <section aria-label={doc.filename} className="flex min-h-0 min-w-0 flex-col gap-4 pb-2 lg:overflow-y-auto">
       <div className="flex flex-wrap items-center gap-2">
         <IconButton icon={ICONS.back} label="Zurück zur Liste" onClick={onClose} className="lg:hidden" />
-        <h1 className="min-w-0 flex-1 truncate text-lg font-bold" title={doc.filename}>
+        <h1 ref={heading} tabIndex={-1} className="min-w-0 flex-1 truncate text-lg font-bold" title={doc.filename}>
           {label(doc)}
         </h1>
         {inline && (
@@ -885,7 +964,7 @@ function DocumentPanel({
           />
         )}
         <IconButton icon={ICONS.download} label="Herunterladen" disabled={!file} onClick={saveFile} />
-        <IconButton icon={ICONS.delete} label="Löschen" onClick={() => setConfirmDelete(true)} />
+        <IconButton icon={ICONS.delete} label="Löschen" disabled={busy !== ""} onClick={() => setConfirmDelete(true)} />
       </div>
       {areas.length > 0 && doc.status !== "pending" && (
         <div className="w-full max-w-xs">
@@ -893,7 +972,7 @@ function DocumentPanel({
             {(id) => (
               <Select
                 id={id}
-                value={doc.area_by_hand ? (doc.area ?? "") : ""}
+                value={areaPick ?? (doc.area_by_hand ? (doc.area ?? "") : "")}
                 onChange={(e) => void moveTo(e.target.value)}
               >
                 <option value="">Automatisch{doc.area_by_hand ? "" : ` (${autoArea})`}</option>
@@ -915,7 +994,7 @@ function DocumentPanel({
               <li key={r.id}>
                 <button
                   type="button"
-                  onClick={() => onOpen(r.id)}
+                  onClick={() => onOpen(r)}
                   className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent"
                 >
                   <span className="flex min-w-0 flex-1 flex-col">
@@ -946,12 +1025,13 @@ function DocumentPanel({
                 <Select
                   id={id}
                   value={fields.kind ?? ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    touched.current.add("kind");
                     setFields({
                       ...fields,
                       kind: (e.target.value || null) as api.Kind | null,
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="">Unbekannt</option>
                   {Object.entries(KINDS).map(([k, v]) => (
@@ -975,7 +1055,15 @@ function DocumentPanel({
             </Field>
             <Field label="Betrag" error={cents === undefined ? "Zum Beispiel 123,45" : undefined}>
               {(id) => (
-                <TextInput id={id} inputMode="decimal" value={total} onChange={(e) => setTotal(e.target.value)} />
+                <TextInput
+                  id={id}
+                  inputMode="decimal"
+                  value={total}
+                  onChange={(e) => {
+                    touched.current.add("total_cents");
+                    setTotal(e.target.value);
+                  }}
+                />
               )}
             </Field>
           </div>
@@ -1014,10 +1102,7 @@ function DocumentPanel({
             <Button
               variant="danger"
               busy={busy === "delete"}
-              onClick={() => {
-                setConfirmDelete(false);
-                void del();
-              }}
+              onClick={() => void del()}
             >
               Löschen
             </Button>
