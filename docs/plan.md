@@ -113,8 +113,9 @@ mit Erkennung, später.
 6. **M6 Web:** WASM-Kern + Weboberfläche + Admin.
 7. **M7 Eingangs-Agent:** NAS-Ordner, Scanner; UwUMail-Knopf + Mail als Dokument. Stand: Ordner-Agent
    fertig (`crates/uwudocs-agent`, `POST /api/intake` mit Upload-Token, Schlüsselpaar je Nutzer,
-   Geheimteil mit dem Datenschlüssel versiegelt; Warteschlange `inbox/`, max. 1000 Dateien). Offen:
-   UwUMail, Token-Sperre in der Weboberfläche (bisher nur über die API).
+   Geheimteil mit dem Datenschlüssel versiegelt; Warteschlange `inbox/`, max. 1000 Dateien).
+   UwUMail: Server legt nur ab (mit `source`), der Client liest mit eigener Anmeldung
+   (`docs/uwumail.md`).
 8. **M8 Extras:** Steuer-Export Krankheitskosten, optionale KI, Server-Erinnerungen.
 
 Später: Erstattungs-Tracking (Krankenkasse/PKV).
