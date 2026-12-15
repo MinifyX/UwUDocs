@@ -55,8 +55,9 @@ impl Extractor {
     }
 }
 
+/// Readers accept the header anywhere in the first KiB, and some banks' PDFs put bytes before it.
 fn is_pdf(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"%PDF-")
+    bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
 fn is_picture(bytes: &[u8]) -> bool {
@@ -82,13 +83,27 @@ impl Extractor {
             if letters(&layer) >= MIN_TEXT_CHARS {
                 return Some(layer);
             }
-            return self.ocr_pdf(bytes).await.or(Some(layer).filter(|l| !l.trim().is_empty()));
+            let text = self.ocr_pdf(bytes).await.or(Some(layer).filter(|l| !l.trim().is_empty()));
+            if text.is_none() {
+                // Only the reason, never content: the server must not leak what it reads.
+                tracing::warn!("PDF without text: no text layer and OCR failed (encrypted, damaged or too slow?)");
+            }
+            return text;
         }
         if is_picture(bytes) {
-            return self.ocr(bytes).await;
+            let text = self.ocr(bytes).await;
+            if text.is_none() {
+                tracing::warn!("picture without text: OCR failed or took too long");
+            }
+            return text;
         }
         // Plain text and the like: taken as it is when it is valid UTF-8.
-        std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(str::to_owned)
+        let text = std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(str::to_owned);
+        if text.is_none() {
+            let head: String = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            tracing::warn!("unknown file type, starts with {head}");
+        }
+        text
     }
 
     async fn ocr(&self, picture: &[u8]) -> Option<String> {
@@ -196,6 +211,15 @@ fn limit_memory(_: &mut tokio::process::Command) {}
 
 #[cfg(test)]
 mod tests {
+    use super::is_pdf;
+
+    #[test]
+    fn pdf_header_may_come_late() {
+        assert!(is_pdf(b"%PDF-1.7\n"));
+        assert!(is_pdf(b"\r\n\xef\xbb\xbf%PDF-1.4\n"));
+        assert!(!is_pdf(b"Hallo %PD"));
+    }
+
     #[test]
     fn mail_text_has_headers_and_html_body() {
         let eml =
