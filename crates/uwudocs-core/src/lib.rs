@@ -6,4 +6,4 @@ mod client;
 pub mod wire;
 
 #[cfg(feature = "http")]
-pub use client::{Client, Document, Error};
+pub use client::{Area, Client, Document, Error};

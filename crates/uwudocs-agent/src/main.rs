@@ -199,7 +199,7 @@ fn send(
     let bytes = std::fs::read(path)?;
     let created_at =
         stamp.1.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    let head = IntakeHead { content_type: content_type(&filename).to_owned(), filename, created_at };
+    let head = IntakeHead { content_type: content_type(&filename).to_owned(), filename, created_at, source: None };
     match client.send_to_inbox(&cfg.token, &cfg.intake_key, &head, &bytes) {
         Ok(()) => {
             sent.insert(path.to_owned(), stamp);

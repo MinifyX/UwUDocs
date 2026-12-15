@@ -398,6 +398,27 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const groups = groupByMonth(shown);
   // The fresh copy from the list if it is there, else the one that was opened.
   const selected = docs?.find((d) => d.id === open?.id) ?? open;
+
+  // Deep link `#/d/<id>` (e.g. from UwUMail) opens that document once it is in the list.
+  const [linked, setLinked] = useState(linkedId);
+  useEffect(() => {
+    const onHash = () => setLinked(linkedId());
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, []);
+  useEffect(() => {
+    if (!linked || !docs) return;
+    const doc = docs.find((d) => d.id === linked);
+    // A search may hide it: wait until the list is unfiltered before saying it is gone.
+    if (!doc && query) return;
+    // Syncs from the URL hash, an outside source, once per link.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (doc) setOpen(doc);
+    else toasts.show("Dokument nicht gefunden.", { tone: "error" });
+    setLinked(null);
+    // Cleared, so the same link opens it again later.
+    history.replaceState(null, "", location.pathname + location.search);
+  }, [linked, docs, query]);
   const reading = shown.filter((d) => d.status === "pending").length;
 
   useEffect(() => {
@@ -830,6 +851,11 @@ const MONTH = new Intl.DateTimeFormat("de-DE", {
   month: "long",
   year: "numeric",
 });
+
+/** The document id of a `#/d/<id>` deep link, if the hash is one. */
+function linkedId(): string | null {
+  return /^#\/d\/([0-9a-f]{64})$/.exec(location.hash)?.[1] ?? null;
+}
 
 /** Newest first, as the server sends them; one group per month the document was filed. */
 function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {

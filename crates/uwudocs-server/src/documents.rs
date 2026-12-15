@@ -338,6 +338,9 @@ fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option
 pub(crate) struct Meta {
     pub filename: String,
     pub content_type: String,
+    /// Where the intake agent took it from, e.g. `uwumail:<emailId>`; see `IntakeHead::source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Filed mails (`message/rfc822`, `.eml`) are read as mails, not as their raw source text.
@@ -380,7 +383,7 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
             .filter(|t| (1..=crate::now()).contains(t))
             .ok_or(ApiError::BadRequest("X-Created-At must be Unix seconds in the past"))?,
     };
-    let id = store(&st, &s, Meta { filename, content_type }, created_at, body).await?;
+    let id = store(&st, &s, Meta { filename, content_type, source: None }, created_at, body).await?;
     Ok(Json(json!({ "id": id, "status": "pending" })))
 }
 
@@ -456,6 +459,7 @@ fn summary(
         "fields": ex.as_ref().map(|e| &e.fields),
         "areas": ex.as_ref().map_or(&[][..], |e| &e.areas[..]),
         "area_by_hand": ex.as_ref().is_some_and(|e| e.area_by_hand),
+        "source": m.source,
     });
     Ok((v, ex))
 }
@@ -583,7 +587,9 @@ pub async fn details(
     let s = st.session(&headers)?;
     let (status, ex) = owned_extracted(&st, &s, &id)?;
     let ex = ex.unwrap_or_default();
-    Ok(Json(json!({ "status": status, "fields": ex.fields, "text": ex.text, "edited": ex.edited })))
+    let meta = owned_meta(&st, s.user_id, &id)?;
+    let m: Meta = serde_json::from_slice(&s.data_key.open(id.as_bytes(), &meta).map_err(anyhow::Error::from)?)?;
+    Ok(Json(json!({ "status": status, "fields": ex.fields, "text": ex.text, "edited": ex.edited, "source": m.source })))
 }
 
 /// Most related documents shown for one document.
