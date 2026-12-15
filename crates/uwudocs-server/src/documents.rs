@@ -118,8 +118,14 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     };
     // No waiting inside the deadline (as many slots as extractor programs), so too slow stays too
     // slow: unreadable, instead of holding back the owner's newer documents in every later run.
-    let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&plain)).await.ok().flatten();
-    drop(plain);
+    let text = if is_mail(st, s, id) {
+        // Off the runtime: a large mail must not stall other requests, a hostile one not the worker.
+        tokio::task::spawn_blocking(move || crate::extract::mail_text(&plain)).await.ok().flatten()
+    } else {
+        let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&plain)).await.ok().flatten();
+        drop(plain);
+        text
+    };
     // Logged out or expired meanwhile: leave it pending, the next login picks it up again.
     if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, s)) {
         return;
@@ -329,6 +335,14 @@ fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option
 pub(crate) struct Meta {
     pub filename: String,
     pub content_type: String,
+}
+
+/// Filed mails (`message/rfc822`, `.eml`) are read as mails, not as their raw source text.
+fn is_mail(st: &AppState, s: &Session, id: &str) -> bool {
+    let meta = owned_meta(st, s.user_id, id).ok().and_then(|m| s.data_key.open(id.as_bytes(), &m).ok());
+    meta.and_then(|m| serde_json::from_slice::<Meta>(&m).ok()).is_some_and(|m| {
+        m.content_type.eq_ignore_ascii_case("message/rfc822") || m.filename.to_ascii_lowercase().ends_with(".eml")
+    })
 }
 
 fn blob_path(st: &AppState, id: &str) -> std::path::PathBuf {

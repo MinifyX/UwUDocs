@@ -1,6 +1,7 @@
 //! Getting the text out of a document: the text layer of a PDF (pdftotext), or OCR with
 //! Tesseract for pictures and scanned PDFs (pages drawn with pdftoppm). Every program gets the
-//! document on stdin and writes to stdout: no plaintext ever touches the disk.
+//! document on stdin and writes to stdout: no plaintext ever touches the disk. Mails (.eml) are
+//! read in process.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -146,6 +147,31 @@ impl Extractor {
     }
 }
 
+/// A mail's text for recognition and search: sender, recipients, date and subject as lines, then
+/// the text bodies (HTML turned into text). Attachments are left out.
+pub fn mail_text(bytes: &[u8]) -> Option<String> {
+    let m = mail_parser::MessageParser::default().parse(bytes)?;
+    let people = |a: Option<&mail_parser::Address>| {
+        let all = a.into_iter().flat_map(|a| a.iter());
+        all.map(|p| match (p.name(), p.address()) {
+            (Some(n), Some(a)) => format!("{n} <{a}>"),
+            (n, a) => n.or(a).unwrap_or_default().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+    };
+    let mut text = format!("Von: {}\nAn: {}\n", people(m.from()), people(m.to()));
+    if let Some(d) = m.date() {
+        text += &format!("Datum: {:02}.{:02}.{}\n", d.day, d.month, d.year);
+    }
+    text += &format!("Betreff: {}\n", m.subject().unwrap_or_default());
+    for body in (0..).map_while(|i| m.body_text(i)) {
+        text += "\n";
+        text += &body;
+    }
+    Some(text)
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn limit_memory(cmd: &mut tokio::process::Command) {
     unsafe extern "C" {
@@ -167,3 +193,21 @@ fn limit_memory(cmd: &mut tokio::process::Command) {
 // shortcut: no per-program memory limit elsewhere; compose's mem_limit bounds the container.
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn limit_memory(_: &mut tokio::process::Command) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mail_text_has_headers_and_html_body() {
+        let eml =
+            b"From: Shop <rechnung@shop.example>\r\nTo: mini@example.com\r\nDate: Mon, 1 Dec 2025 10:00:00 +0100\r\n\
+Subject: Ihre Rechnung 4711\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Gesamtbetrag <b>42,00 EUR</b></p>";
+        let text = super::mail_text(eml).unwrap();
+        assert!(
+            text.starts_with("Von: Shop <rechnung@shop.example>\nAn: mini@example.com\nDatum: 01.12.2025\n"),
+            "{text}"
+        );
+        assert!(text.contains("Betreff: Ihre Rechnung 4711\n"), "{text}");
+        assert!(text.contains("Gesamtbetrag 42,00 EUR"), "{text}");
+        assert!(!text.contains("<p>"), "{text}");
+    }
+}

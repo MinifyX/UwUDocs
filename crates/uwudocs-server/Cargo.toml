@@ -10,6 +10,8 @@ rust-version.workspace = true
 regex = "1.13"
 anyhow.workspace = true
 getrandom = "0.4"
+# Text of filed mails (.eml), e.g. from UwUMail.
+mail-parser = "0.11"
 uwudocs-core = { path = "../uwudocs-core", default-features = false }
 uwudocs-crypto = { path = "../uwudocs-crypto" }
 uwudocs-recognize = { path = "../uwudocs-recognize" }

@@ -191,6 +191,12 @@ export const setAreas = (id: string, areas: string[] | null) => json("PUT", `/ap
 export const related = (id: string) =>
   json<{ related: (Doc & { reason: string })[] }>("GET", `/api/documents/${id}/related`).then((r) => r.related);
 export const remove = (id: string) => json("DELETE", `/api/documents/${id}`);
+/** A new upload token for an agent (UwUMail, scanner) and the account's intake key. */
+export const pairIntake = () => json<{ token: string; public_key: string }>("POST", "/api/intake/pair");
+/** Every agent token stops working. */
+export const revokeIntake = () => json("POST", "/api/intake/revoke");
+/** The pinned server key, as UwUMail pins it too. */
+export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
 
 export async function upload(file: File) {
