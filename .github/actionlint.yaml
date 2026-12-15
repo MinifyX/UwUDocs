@@ -1,0 +1,5 @@
+# actionlint does not know the xcode-27 runner label (GitHub macOS 27 image with Xcode 27), which
+# mobile.yml uses. Drop this once it does.
+self-hosted-runner:
+  labels:
+    - xcode-27

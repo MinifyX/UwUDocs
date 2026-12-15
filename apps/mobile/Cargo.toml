@@ -1,0 +1,78 @@
+# A workspace of its own: Slint stays out of the server's builds (Docker, CI).
+[workspace]
+
+[package]
+name = "uwudocs-mobile"
+description = "UwUDocs for iOS and Android: Slint over uwudocs-core, with the system's document camera"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/MinifyX/UwUDocs"
+rust-version = "1.89"
+publish = false
+
+[lib]
+# cdylib: the library Android's NativeActivity loads (libuwudocs_mobile.so).
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19", default-features = false, features = ["std", "renderer-femtovg", "renderer-software", "accessibility", "compat-1-2"] }
+uwudocs-core = { path = "../../crates/uwudocs-core" }
+zeroize = "1"
+
+# winit everywhere but on Android, which has its own backend (android-activity).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-default", "unstable-winit-030"] }
+
+# VisionKit's document camera, Quick Look and the document picker (src/platform/ios.rs).
+[target.'cfg(target_os = "ios")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+objc2-ui-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
+
+# ML Kit's document scanner, the file picker and ACTION_VIEW through the activity (src/platform/android.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06"] }
+jni = "0.21"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 16
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Slint 1.19 with TalkBack on Android (accesskit_android), backported from the open upstream series;
+# shared with UwUMail. Drop once a Slint release has it.
+[patch.crates-io]
+slint = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+slint-build = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+slint-macros = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-backend-android-activity = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-backend-linuxkms = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-backend-selector = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-backend-testing = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-backend-winit = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-common = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-compiler = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-core = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-core-macros = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-renderer-femtovg = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-renderer-skia = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
+i-slint-renderer-software = { git = "https://github.com/MinifyX/UwUMail-Client", branch = "vendor/slint-1.19-a11y" }
