@@ -289,7 +289,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -474,7 +474,9 @@ fn title(f: &Fields, text: &str) -> String {
         let item = if more > 0 { format!("{item} + {more} weitere") } else { item };
         return match shop(f, text) {
             // "Secretlab TITAN Evo" names its shop already.
-            Some(s) if !item.to_lowercase().starts_with(&s.to_lowercase()) => format!("{s}: {item}"),
+            Some(s) if !item.to_lowercase().starts_with(&s.split('.').next().unwrap_or(&s).to_lowercase()) => {
+                format!("{s}: {item}")
+            }
             _ => item,
         };
     }
@@ -503,7 +505,7 @@ static ITEMS_END: LazyLock<Regex> = LazyLock::new(|| {
 /// Rows that are no item: shipping, labels, the address block.
 static NOT_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)(versand|porto|shipping|lieferung|lieferanschrift|warenpost|\bdhl\b|\bdpd\b|\bgls\b|hermes|verpackung|rabatt|gutschein|discount|^\(|inkl\.|exkl\.|^ohne\b|^netto|^brutto|\bust\b|mwst)",
+        r"(?i)(inhaber|versand|porto|shipping|lieferung|lieferanschrift|warenpost|\bdhl\b|\bdpd\b|\bgls\b|hermes|verpackung|rabatt|gutschein|discount|^\(|inkl\.|exkl\.|^ohne\b|^netto|^brutto|\bust\b|mwst)",
     )
 });
 /// Where a long product name can be cut: "Nux B-7 In-Ear Monitor-System mit Lade-Case …".
@@ -512,9 +514,10 @@ static ITEM_CUT: LazyLock<Regex> = LazyLock::new(|| re(r"\p{L},|,\s|\s[-–|]\s|
 /// The item cell of a row: the longest run of words with letters; item numbers and prices are not.
 fn item_cell(row: &str) -> Option<String> {
     row.split("  ")
-        .map(|c| c.trim().trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.').trim())
+        .map(|c| POSITION.replace(c.trim(), "").into_owned())
         .filter(|c| {
-            let letters = c.chars().filter(|ch| ch.is_alphabetic()).count();
+            // "39,26 Euro" is a price, not a name.
+            let letters = AMOUNT.replace_all(c, "").chars().filter(|ch| ch.is_alphabetic()).count();
             let digits = c.chars().filter(|ch| ch.is_ascii_digit()).count();
             // One word with a digit is an item number ("402033-001", "11-SB3_B").
             let code = !c.contains(' ') && digits > 0;
@@ -560,7 +563,8 @@ fn items(text: &str) -> Option<(String, usize)> {
         let Some(cell) = item_cell(row).filter(|_| priced) else { continue };
         match &first {
             None => first = Some((cell, indent)),
-            Some((_, at)) if indent <= *at => more += 1,
+            // Fees beside the item ("Vorverkaufsgebühr") are no further item.
+            Some((_, at)) if indent <= *at && !FEE.is_match(&cell) => more += 1,
             _ => {}
         }
     }
@@ -574,6 +578,13 @@ static NAME_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| re(r"\S@[\w-]+\.\w"));
+static POSITION: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,3}\.?\s+"));
+static FEE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(gebühr|\bfee\b|\bfees\b)"));
+static ROLE_MAIL: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:kontakt|info|service|support|rechnung|rechnungen|billing|invoice|buchhaltung|shop|hallo|hello)@([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})",
+    )
+});
 static WEB_SHOP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bwww\.([a-z0-9-]{2,})\.[a-z]{2,}"));
 
 /// The shop's short name. Marketplace orders name the platform, not the seller.
@@ -585,11 +596,17 @@ fn shop(f: &Fields, text: &str) -> Option<String> {
         Some(NAME_TAIL.replace(s, "").trim().to_owned())
             .filter(|s| s.chars().filter(|c| c.is_alphabetic()).count() >= 2)
     };
-    f.sender.as_deref().filter(|s| !s.contains('@')).and_then(short).or_else(|| {
-        let d = WEB_SHOP.captures(text)?[1].to_owned();
-        let mut c = d.chars();
-        Some(c.next()?.to_uppercase().chain(c).collect())
-    })
+    f.sender
+        .as_deref()
+        .filter(|s| !s.contains('@'))
+        .and_then(short)
+        .or_else(|| {
+            let d = WEB_SHOP.captures(text)?[1].to_owned();
+            let mut c = d.chars();
+            Some(c.next()?.to_uppercase().chain(c).collect())
+        })
+        // The shop's own service address ("kontakt@…"), never the customer's.
+        .or_else(|| ROLE_MAIL.captures(text).map(|c| c[1].to_lowercase()))
 }
 
 fn fallback(f: &Fields) -> String {
@@ -653,7 +670,15 @@ fn sender(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(SENDER_LINES).collect();
     let tidy = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
     // Letterheads put address parts after a separator: "Beispiel GmbH · Straße 1 · 12345 Ort".
-    let parts = |l: &str| l.split(['·', '•', '|', '\u{2022}']).map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+    // Layout text puts columns a run of spaces apart: recipient left, sender right.
+    let parts = |l: &str| {
+        l.split("   ")
+            .flat_map(|c| c.split(['·', '•', '|', '\u{2022}']))
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
     let find = |l: &str| {
         parts(l).iter().find_map(|part| {
             COMPANY
@@ -1041,5 +1066,13 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(recognize(amazon).title.as_deref(), Some("Amazon: Muster B-7 In-Ear Monitor-System"));
         let shop = "Beispiel Optik GmbH\nRechnung\nRechnungsnummer 2026-118\n\nArt.-Nr.   Bezeichnung                    Menge   Preis\n402033-001   Kamera Adapter,4K Typ D   1   36,89 €\n  Inkl. Garantie   1   9,60 €\nSD1-200321   Speicherkarte 32 GB    1    4,62 €\nDHL Warenpost    1    3,95 €\nGesamtbetrag    51,16 €";
         assert_eq!(recognize(shop).title.as_deref(), Some("Beispiel Optik: Kamera Adapter + 1 weitere"));
+        // Recipient and sender side by side: the sender is the right column; a fee is no item.
+        let ticket = "Max Muster      Beispiel Events GmbH\nRechnung\nPos Beschreibung      Anzahl   Preis Brutto\n1 Konzert Muster Live   1   35,00 Euro\n2 Vorverkaufsgebühr   3,98 Euro\nGesamtbetrag   38,98 Euro";
+        let f = recognize(ticket);
+        assert_eq!(f.sender.as_deref(), Some("Beispiel Events GmbH"));
+        assert_eq!(f.title.as_deref(), Some("Beispiel Events: Konzert Muster Live"));
+        // A label row is no item; without a company the shop's service address names it.
+        let post = "Rechnung\nkontakt@shop.example     max@example.org\nArtikel     Menge    Summe\n  Inhaber Muster   1   49,90 €\n  Postfach - Jahresmiete   1   49,90 €\n  Summe   49,90 €";
+        assert_eq!(recognize(post).title.as_deref(), Some("shop.example: Postfach - Jahresmiete"));
     }
 }
