@@ -7,6 +7,7 @@ import {
   Hint,
   ICONS,
   IconButton,
+  Menu,
   PasswordInput,
   SecretField,
   Select,
@@ -21,6 +22,7 @@ import {
 } from "@uwusuite/design";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import * as api from "./api";
+import * as search from "./search";
 import { euro, euroInput, isoToDe, parseEuro } from "./format";
 
 const toasts = createToasts();
@@ -267,6 +269,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const [uploadError, setUploadError] = useState("");
   const [dragging, setDragging] = useState(false);
   const loadId = useRef(0);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const queryChips = search.chips(query, areas);
 
   const fail = useCallback(
     (e: unknown) => {
@@ -362,14 +366,22 @@ function Documents({ onLogout }: { onLogout: () => void }) {
     <>
       <header className="flex flex-wrap items-center gap-3">
         <Wordmark product="Docs" className="text-xl" />
-        <div className="relative min-w-[200px] flex-1">
+        <div className="flex min-w-[200px] flex-1 items-center gap-2">
           <TextInput
+            ref={searchRef}
             type="search"
-            aria-label="Suchen in Name, Titel und Text"
-            placeholder="Suchen in Name, Titel und Text"
+            aria-label="Suchen"
+            aria-describedby={queryChips.length ? "search-chips" : undefined}
+            placeholder="Suchen, z. B. telekom art:rechnung jahr:2025"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="w-full"
+          />
+          <SearchMenus
+            onAdd={(term, block) => {
+              setQuery((q) => (block ? search.addBlock(q, term) : search.append(q, term)));
+              searchRef.current?.focus();
+            }}
           />
         </div>
         <UploadButton
@@ -392,6 +404,23 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           }
         />
       </header>
+      {queryChips.length > 0 && (
+        <ul id="search-chips" aria-label="Aktive Suchfilter" className="-mt-1 flex flex-wrap gap-2">
+          {queryChips.map((c) => (
+            <li key={c.term.from}>
+              <button
+                type="button"
+                onClick={() => setQuery((q) => search.without(q, c.term))}
+                aria-label={`${c.label} entfernen`}
+                className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-3 py-1 text-meta font-semibold text-accent-ink hover:bg-accent-tint/70 focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                {c.label}
+                <span aria-hidden="true">×</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       {dragging && (
         <div className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-card border-2 border-dashed border-accent bg-accent-tint/70 text-lg font-bold text-accent-ink">
           Loslassen zum Hochladen
@@ -404,7 +433,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           title={query ? "Nichts gefunden" : "Noch keine Dokumente"}
           body={
             query
-              ? "Kein Dokument enthält alle Suchwörter."
+              ? "Kein Dokument passt zu allen Suchwörtern und Filtern."
               : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."
           }
         />
@@ -466,6 +495,11 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                           <span className="flex min-w-0 flex-1 flex-col">
                             <span className="truncate font-semibold">{label(d)}</span>
                             <span className="truncate text-meta text-muted">{subtitle(d)}</span>
+                            {d.match && (
+                              <span className="truncate text-meta">
+                                Gefunden: <mark className="rounded bg-accent-tint px-1 text-ink">{d.match}</mark>
+                              </span>
+                            )}
                           </span>
                           <span className="flex shrink-0 flex-col items-end gap-1">
                             {d.fields?.total_cents != null && (
@@ -651,6 +685,58 @@ function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {
 
 // Without readable text the recognised title is only a placeholder; the file name says more.
 const label = (d: api.Doc) => (d.status === "done" && d.fields?.title) || d.filename;
+
+/** Adds filters and building blocks to the search text, so nobody has to know the syntax. */
+function SearchMenus({ onAdd }: { onAdd: (term: string, block?: boolean) => void }) {
+  const year = new Date().getFullYear();
+  return (
+    <>
+      <Menu
+        align="end"
+        trigger={(p) => (
+          <Button variant="secondary" {...p} onClick={p.toggle}>
+            Filter
+          </Button>
+        )}
+        items={[
+          { heading: "Zeitraum" },
+          { label: `Dieses Jahr (${year})`, onSelect: () => onAdd(`jahr:${year}`) },
+          { label: `Letztes Jahr (${year - 1})`, onSelect: () => onAdd(`jahr:${year - 1}`) },
+          { label: "Ab Datum …", onSelect: () => onAdd("ab:") },
+          { label: "Bis Datum …", onSelect: () => onAdd("bis:") },
+          { heading: "Betrag" },
+          { label: "Über 100 €", onSelect: () => onAdd("betrag:>100") },
+          { label: "Unter 50 €", onSelect: () => onAdd("betrag:<50") },
+          { label: "Genauer Betrag …", onSelect: () => onAdd("betrag:") },
+          { heading: "Sonst" },
+          { label: "Von Absender …", onSelect: () => onAdd("von:") },
+          { label: "Wort ausschließen …", onSelect: () => onAdd("-") },
+          { note: "Art und Bereich wählst du links über die Knöpfe, oder per art:rechnung und bereich:privat." },
+        ]}
+      />
+      <Menu
+        align="end"
+        trigger={(p) => (
+          <Button variant="secondary" {...p} onClick={p.toggle}>
+            Bausteine
+          </Button>
+        )}
+        items={[
+          ...search.BLOCKS.map((b) => ({
+            label: (
+              <span className="flex flex-col">
+                <span>{b.name}</span>
+                <span className="text-meta text-muted">{b.hint}</span>
+              </span>
+            ),
+            onSelect: () => onAdd(b.insert, true),
+          })),
+          { note: 'Erst Wörter tippen, dann den Baustein: "Kundennummer {Zahl}" findet jede Kundennummer.' },
+        ]}
+      />
+    </>
+  );
+}
 
 const subtitle = (d: api.Doc) =>
   [d.fields?.sender || d.fields?.doctor, d.fields?.date ? isoToDe(d.fields.date) : null].filter(Boolean).join(" · ") ||

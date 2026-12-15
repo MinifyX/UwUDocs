@@ -43,6 +43,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX inbox_owner ON inbox(owner, created_at);",
     // 4: the person's areas (Privat, Firma …), sealed with the data key.
     "ALTER TABLE users ADD COLUMN areas BLOB;",
+    // Kept logins: the data key wrapped with a key derived from the token, which only the
+    // browser holds. id is another hash of the token.
+    "CREATE TABLE sessions (
+        id BLOB PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        wrapped BLOB NOT NULL,
+        last_used INTEGER NOT NULL
+    );",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

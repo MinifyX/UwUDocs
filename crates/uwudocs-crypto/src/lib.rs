@@ -67,6 +67,20 @@ impl Key {
         Self(random())
     }
 
+    /// A key from 32 full-entropy bytes, such as a hash of a random session token.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        key_from(bytes)
+    }
+
+    /// Encrypts another key, bound to `aad`.
+    pub fn wrap(&self, aad: &[u8], key: &Key) -> Vec<u8> {
+        self.seal(aad, &key.0)
+    }
+
+    pub fn unwrap(&self, aad: &[u8], sealed: &[u8]) -> Result<Key, Error> {
+        key_from(&self.open(aad, sealed)?)
+    }
+
     /// Encrypts one value (metadata, a wrapped key). `aad` binds it to where it belongs, e.g. the
     /// document id, so a ciphertext copied elsewhere does not decrypt.
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {

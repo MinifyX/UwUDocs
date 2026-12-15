@@ -255,6 +255,10 @@ async fn scanned_pdf_is_read_recognised_searchable_and_correctable() {
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["id"], id.as_str());
     let (_, b) = call(&t, authed("GET", "/api/search?q=zahnarzt", &token).body(Body::empty()).unwrap()).await;
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().len(), 0);
+    // art:arztrechnung betrag:>80 "Gesamtbetrag: {Betrag}"
+    let q = "art%3Aarztrechnung%20betrag%3A%3E80%20%22Gesamtbetrag%3A%20%7BBetrag%7D%22";
+    let (_, b) = call(&t, authed("GET", &format!("/api/search?q={q}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["match"], "Gesamtbetrag: 87,12 €");
 
     let fix = json!({"kind": "medical_invoice", "title": "Blutbild", "total_cents": 9000});
     let req = authed("PUT", &format!("/api/documents/{id}/fields"), &token)
@@ -378,4 +382,29 @@ async fn the_same_scan_twice_is_shown_as_related() {
     assert_eq!(v["related"][0]["id"], second.as_str());
     assert_eq!(v["related"][0]["reason"], "vermutlich doppelt abgelegt");
     assert_eq!(v["related"].as_array().unwrap().len(), 1, "not itself");
+}
+
+#[tokio::test]
+async fn login_survives_a_restart_until_logout() {
+    let mut t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token).header("x-filename", "a.txt").body(Body::from("hallo")).unwrap();
+    call(&t, req).await;
+    let db = std::fs::read(t.data.join("uwudocs.sqlite3")).unwrap();
+    assert!(!db.windows(token.len()).any(|w| w == token.as_bytes()), "the token itself is not stored");
+
+    t.app = app(AppState::open(&t.data).unwrap());
+    let (s, b) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "still logged in after a restart");
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["filename"], "a.txt");
+    let (s, _) = call(&t, authed("GET", "/api/documents", &token[..63]).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, _) = call(&t, authed("POST", "/api/logout", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    t.app = app(AppState::open(&t.data).unwrap());
+    let (s, _) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "logout ends the kept login too");
 }

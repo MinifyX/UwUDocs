@@ -48,6 +48,8 @@ export interface Doc {
   area: string | null;
   /** Put there by hand; otherwise sorted automatically. */
   area_by_hand: boolean;
+  /** In search results: the text a building block found, e.g. "Kundennummer: 4711". */
+  match?: string | null;
 }
 
 export interface Area {
@@ -91,7 +93,7 @@ export function acceptKey(key: string) {
 }
 
 // The session lives per tab and ends when the tab closes.
-export const loggedIn = () => sessionStorage.getItem(TOKEN_KEY) !== null;
+export const loggedIn = () => localStorage.getItem(TOKEN_KEY) !== null;
 
 const MESSAGES: Record<number, string> = {
   401: "Name oder Passwort stimmt nicht, oder die Sitzung ist abgelaufen.",
@@ -102,7 +104,7 @@ const MESSAGES: Record<number, string> = {
 /** One sealed round trip. Returns the body of a 2xx reply. */
 async function call(method: string, path: string, body: Uint8Array = new Uint8Array(), headers: Record<string, string> = {}) {
   if (!serverKey) throw new ApiError("Nicht verbunden.");
-  const token = sessionStorage.getItem(TOKEN_KEY);
+  const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers = { ...headers, authorization: `Bearer ${token}` };
   const sealed = seal(serverKey, method, path, JSON.stringify(headers), Date.now() / 1000, body);
   try {
@@ -126,7 +128,7 @@ async function call(method: string, path: string, body: Uint8Array = new Uint8Ar
     const out = reply.takeBody();
     reply.free();
     if (status >= 200 && status < 300) return out;
-    if (status === 401) sessionStorage.removeItem(TOKEN_KEY);
+    if (status === 401) localStorage.removeItem(TOKEN_KEY);
     let message = MESSAGES[status];
     if (!message) {
       const text = new TextDecoder().decode(out);
@@ -150,7 +152,7 @@ async function json<T>(method: string, path: string, body?: unknown): Promise<T>
   return JSON.parse(new TextDecoder().decode(out)) as T;
 }
 
-const takeToken = ({ token }: { token: string }) => sessionStorage.setItem(TOKEN_KEY, token);
+const takeToken = ({ token }: { token: string }) => localStorage.setItem(TOKEN_KEY, token);
 
 /** Creates the first account; returns the recovery key, shown this once. */
 export const setup = (name: string, password: string, setup_code: string) =>
@@ -166,7 +168,7 @@ export async function logout() {
   try {
     await call("POST", "/api/logout");
   } finally {
-    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
   }
 }
 
