@@ -51,6 +51,8 @@ const MIGRATIONS: &[&str] = &[
         wrapped BLOB NOT NULL,
         last_used INTEGER NOT NULL
     );",
+    // 6: PDFs with bytes before their header and the like are read now: try unreadable ones again.
+    "UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

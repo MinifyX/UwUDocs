@@ -131,6 +131,9 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         return;
     }
     let status = if text.is_some() { "done" } else { "unreadable" };
+    if text.is_none() {
+        tracing::warn!("document {id}: no text found, marking it unreadable");
+    }
     let text = truncate(text.unwrap_or_default(), MAX_TEXT);
     let fields = tokio::task::spawn_blocking({
         let head = truncate(text.clone(), RECOGNIZE_CHARS);
