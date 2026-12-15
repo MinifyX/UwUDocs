@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Weboberfläche nutzt die volle Fensterbreite, Vorschau größer.
+- Eingangs-Agent erkennt Office- und weitere übliche Formate (Word, Excel, PowerPoint, OpenDocument, Pages/Numbers/Keynote, RTF, CSV, E-Mail, HEIC, WebP, GIF, BMP …); OCR liest jetzt auch GIF und BMP.
 - Weboberfläche übersichtlicher: Liste links nach Monaten gruppiert mit Filter nach Art (mit Anzahl), Dokument rechts mit Vorschau (PDF, Bilder, Text) statt im Dialog; auf dem Handy wechseln Liste und Dokument. Unlesbare Dokumente zeigen ihren Dateinamen statt „Dokument“. CSP erlaubt dafür `frame-src blob:`.
 - App-Icon: rosa Dokument mit UwU-Gesicht und Schloss auf dunklem Grund, als Favicon/Touch-Icon im Web, Adaptive Icon unter Android, App-Icon unter iOS.
 - Eingangs-Agent (`uwudocs-agent`, im Server-Image): beobachtet einen Ordner (NAS, Scanner) und schickt neue Dateien versiegelt an den Eingangsschlüssel des Kontos. Der Server kann sie erst lesen, wenn du angemeldet bist; dann werden sie zu normalen Dokumenten (sofort, wenn du gerade angemeldet bist). Der Agent kennt dein Passwort nicht, nur ein Upload-Token (`pair`), alle Tokens lassen sich sperren. Gesendetes landet in `fertig/`, Abgelehntes in `fehler/`.
