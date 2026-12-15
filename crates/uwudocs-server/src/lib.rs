@@ -129,9 +129,10 @@ pub fn app(state: AppState) -> Router {
     }
 }
 
-/// Only the page's own files; WebAssembly for the sealed transport; blob: for opened documents.
+/// Only the page's own files; WebAssembly for the sealed transport; blob: for opened documents and the
+/// PDF preview frame.
 const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+    img-src 'self' data: blob:; frame-src blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
     frame-ancestors 'none'";
 
 /// The single-page web interface: its files, and index.html for every other path.

@@ -5,7 +5,6 @@ import {
   Field,
   Fingerprint,
   Hint,
-  Icon,
   ICONS,
   IconButton,
   PasswordInput,
@@ -228,7 +227,8 @@ const INLINE_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/gif",
 function Documents({ onLogout }: { onLogout: () => void }) {
   const [query, setQuery] = useState("");
   const [docs, setDocs] = useState<api.Doc[] | null>(null);
-  const [open, setOpen] = useState<api.Doc | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [kind, setKind] = useState<api.Kind | "all">("all");
   const [uploading, setUploading] = useState<{ name: string; done: number; total: number } | null>(null);
   const [uploadError, setUploadError] = useState("");
   const [dragging, setDragging] = useState(false);
@@ -305,6 +305,15 @@ function Documents({ onLogout }: { onLogout: () => void }) {
     };
   });
 
+  const counts = new Map<api.Kind | "all", number>([["all", docs?.length ?? 0]]);
+  for (const d of docs ?? []) {
+    const k = d.fields?.kind ?? "other";
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const shown = (docs ?? []).filter((d) => kind === "all" || (d.fields?.kind ?? "other") === kind);
+  const groups = groupByMonth(shown);
+  const selected = docs?.find((d) => d.id === openId) ?? null;
+
   return (
     <>
       <header className="flex flex-wrap items-center gap-3">
@@ -347,48 +356,101 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           body={query ? "Kein Dokument enthält alle Suchwörter." : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."}
         />
       ) : (
-        <ul className="flex flex-col divide-y divide-hairline rounded-card border border-hairline bg-surface">
-          {docs.map((d) => (
-            <li key={d.id}>
-              <button
-                type="button"
-                onClick={() => setOpen(d)}
-                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent"
-              >
-                <Icon icon={ICONS.file} className="text-muted" />
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate font-semibold">{d.fields?.title || d.filename}</span>
-                  <span className="truncate text-meta text-muted">
-                    {[d.fields?.sender || d.fields?.doctor, d.fields?.date ? isoToDe(d.fields.date) : null]
-                      .filter(Boolean)
-                      .join(" · ") || new Date(d.created_at * 1000).toLocaleDateString("de-DE")}
-                  </span>
-                </span>
-                {d.status === "pending" && <Tag>wird gelesen</Tag>}
-                {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
-                {d.fields?.kind && d.fields.kind !== "other" && <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>}
-                {d.fields?.total_cents != null && (
-                  <span className="tabular-nums text-meta">{euro(d.fields.total_cents)}</span>
-                )}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {open && (
-        <DocumentDialog
-          doc={open}
-          onClose={() => setOpen(null)}
-          onChanged={() => {
-            setOpen(null);
-            load();
-          }}
-          onError={fail}
-        />
+        <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(300px,2fr)_3fr]">
+          {/* On small screens the list and the open document take turns. */}
+          <section aria-label="Dokumente" className={`flex min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}>
+            <div role="group" aria-label="Nach Art filtern" className="flex flex-wrap gap-2">
+              {(["all", ...Object.keys(KINDS)] as const)
+                .filter((k) => counts.get(k as api.Kind | "all"))
+                .map((k) => (
+                  <Button
+                    key={k}
+                    size="sm"
+                    variant={kind === k ? "primary" : "ghost"}
+                    aria-pressed={kind === k}
+                    onClick={() => setKind(k as api.Kind | "all")}
+                  >
+                    {k === "all" ? "Alle" : KINDS[k as api.Kind]}{" "}
+                    <span className="tabular-nums opacity-70">{counts.get(k as api.Kind | "all")}</span>
+                  </Button>
+                ))}
+            </div>
+            <div className="flex flex-col gap-4 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto">
+              {groups.map(([month, items]) => (
+                <section key={month} aria-label={month}>
+                  <h2 className="mb-1 px-1 text-meta font-semibold text-muted">{month}</h2>
+                  <ul className="flex flex-col divide-y divide-hairline rounded-card border border-hairline bg-surface">
+                    {items.map((d) => (
+                      <li key={d.id}>
+                        <button
+                          type="button"
+                          aria-current={d.id === openId || undefined}
+                          onClick={() => setOpenId(d.id)}
+                          className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-elevated focus-visible:outline-2 focus-visible:outline-accent aria-[current=true]:bg-accent-tint"
+                        >
+                          <span className="flex min-w-0 flex-1 flex-col">
+                            <span className="truncate font-semibold">{label(d)}</span>
+                            <span className="truncate text-meta text-muted">{subtitle(d)}</span>
+                          </span>
+                          <span className="flex shrink-0 flex-col items-end gap-1">
+                            {d.fields?.total_cents != null && (
+                              <span className="tabular-nums text-meta font-semibold">{euro(d.fields.total_cents)}</span>
+                            )}
+                            {d.status === "pending" && <Tag>wird gelesen</Tag>}
+                            {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
+                            {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
+                              <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>
+                            )}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+              {shown.length === 0 && <p className="text-muted">Keine Dokumente dieser Art.</p>}
+            </div>
+          </section>
+          {selected ? (
+            <DocumentPanel
+              key={selected.id}
+              doc={selected}
+              onClose={() => setOpenId(null)}
+              onChanged={(deleted) => {
+                if (deleted) setOpenId(null);
+                load();
+              }}
+              onError={fail}
+            />
+          ) : (
+            <div className="hidden place-items-center rounded-card border border-dashed border-hairline text-muted lg:grid">
+              Wähle links ein Dokument für die Vorschau.
+            </div>
+          )}
+        </div>
       )}
     </>
   );
 }
+
+const MONTH = new Intl.DateTimeFormat("de-DE", { month: "long", year: "numeric" });
+
+/** Newest first, as the server sends them; one group per month the document was filed. */
+function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {
+  const groups = new Map<string, api.Doc[]>();
+  for (const d of docs) {
+    const m = MONTH.format(new Date(d.created_at * 1000));
+    groups.set(m, [...(groups.get(m) ?? []), d]);
+  }
+  return [...groups];
+}
+
+// Without readable text the recognised title is only a placeholder; the file name says more.
+const label = (d: api.Doc) => (d.status === "done" && d.fields?.title) || d.filename;
+
+const subtitle = (d: api.Doc) =>
+  [d.fields?.sender || d.fields?.doctor, d.fields?.date ? isoToDe(d.fields.date) : null].filter(Boolean).join(" · ") ||
+  new Date(d.created_at * 1000).toLocaleDateString("de-DE");
 
 const TEXT_FIELDS = [
   ["title", "Titel"],
@@ -398,7 +460,7 @@ const TEXT_FIELDS = [
   ["iban", "IBAN"],
 ] as const;
 
-function DocumentDialog({
+function DocumentPanel({
   doc,
   onClose,
   onChanged,
@@ -406,14 +468,17 @@ function DocumentDialog({
 }: {
   doc: api.Doc;
   onClose: () => void;
-  onChanged: () => void;
+  onChanged: (deleted: boolean) => void;
   onError: (e: unknown) => void;
 }) {
   const [details, setDetails] = useState<api.Details | null>(null);
   const [fields, setFields] = useState<api.Fields | null>(null);
   const [total, setTotal] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "open" | "delete">("");
+  const [busy, setBusy] = useState<"" | "save" | "delete">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // The decrypted file, once, for the preview and for opening or saving it.
+  const [file, setFile] = useState<{ url: string; text?: string } | null>(null);
+  const inline = INLINE_TYPES.includes(doc.content_type);
 
   useEffect(() => {
     api
@@ -424,33 +489,39 @@ function DocumentDialog({
         setTotal(euroInput(d.fields.total_cents));
       })
       .catch(onError);
-  }, [doc.id, onError]);
+  }, [doc.id, doc.status, onError]);
+
+  useEffect(() => {
+    let url = "";
+    let cancelled = false;
+    api
+      .download(doc.id)
+      .then((bytes) => {
+        if (cancelled) return;
+        // A blob URL has this page's origin: only types the browser shows without running anything.
+        const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], {
+          type: inline ? doc.content_type : "application/octet-stream",
+        });
+        url = URL.createObjectURL(blob);
+        const text = doc.content_type === "text/plain" ? new TextDecoder().decode(bytes) : undefined;
+        setFile({ url, text });
+      })
+      .catch(onError);
+    // The decrypted copy goes away with the panel.
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [doc.id, doc.content_type, inline, onError]);
 
   const cents = parseEuro(total);
 
-  async function fetchFile(inline: boolean) {
-    setBusy("open");
-    try {
-      const bytes = await api.download(doc.id);
-      const safe = inline && INLINE_TYPES.includes(doc.content_type);
-      const url = URL.createObjectURL(
-        new Blob([bytes as Uint8Array<ArrayBuffer>], { type: safe ? doc.content_type : "application/octet-stream" }),
-      );
-      if (safe) {
-        window.open(url, "_blank", "noopener");
-      } else {
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = doc.filename;
-        a.click();
-      }
-      // The tab has loaded it by then; the decrypted copy should not stay around.
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    } catch (e) {
-      onError(e);
-    } finally {
-      setBusy("");
-    }
+  function saveFile() {
+    if (!file) return;
+    const a = document.createElement("a");
+    a.href = file.url;
+    a.download = doc.filename;
+    a.click();
   }
 
   async function save(e: FormEvent) {
@@ -460,7 +531,7 @@ function DocumentDialog({
     try {
       await api.saveFields(doc.id, { ...fields, total_cents: cents });
       toasts.show("Gespeichert.", { tone: "success" });
-      onChanged();
+      onChanged(false);
     } catch (e) {
       onError(e);
     } finally {
@@ -473,7 +544,7 @@ function DocumentDialog({
     try {
       await api.remove(doc.id);
       toasts.show(`„${doc.filename}“ gelöscht.`, { tone: "success" });
-      onChanged();
+      onChanged(true);
     } catch (e) {
       onError(e);
       setBusy("");
@@ -485,43 +556,31 @@ function DocumentDialog({
     fields && setFields({ ...fields, [k]: e.target.value.trim() ? e.target.value : null });
 
   return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={doc.filename}
-      width="lg"
-      padded
-      footer={
-        <div className="flex w-full flex-wrap gap-2">
-          <Button onClick={() => void fetchFile(true)} busy={busy === "open"}>
-            <Icon icon={ICONS.openExternal} /> Öffnen
-          </Button>
-          <Button onClick={() => void fetchFile(false)} disabled={busy === "open"}>
-            <Icon icon={ICONS.download} /> Herunterladen
-          </Button>
-          <Button variant="danger" onClick={() => setConfirmDelete(true)} busy={busy === "delete"}>
-            <Icon icon={ICONS.delete} /> Löschen
-          </Button>
-          <span className="flex-1" />
-          <Button
-            type="submit"
-            form="fields"
-            variant="primary"
-            busy={busy === "save"}
-            disabled={!fields || details?.status === "pending" || cents === undefined}
-          >
-            Speichern
-          </Button>
-        </div>
-      }
-    >
+    <section aria-label={doc.filename} className="flex min-w-0 flex-col gap-4 lg:max-h-[calc(100dvh-7rem)] lg:overflow-y-auto">
+      <div className="flex flex-wrap items-center gap-2">
+        <IconButton icon={ICONS.back} label="Zurück zur Liste" onClick={onClose} className="lg:hidden" />
+        <h1 className="min-w-0 flex-1 truncate text-lg font-bold" title={doc.filename}>
+          {label(doc)}
+        </h1>
+        {inline && (
+          <IconButton
+            icon={ICONS.openExternal}
+            label="In neuem Tab öffnen"
+            disabled={!file}
+            onClick={() => file && window.open(file.url, "_blank", "noopener")}
+          />
+        )}
+        <IconButton icon={ICONS.download} label="Herunterladen" disabled={!file} onClick={saveFile} />
+        <IconButton icon={ICONS.delete} label="Löschen" onClick={() => setConfirmDelete(true)} />
+      </div>
+      <Preview doc={doc} file={file} />
       {!fields ? (
         <Spinner />
       ) : (
-        <form id="fields" onSubmit={save} className="flex flex-col gap-4">
+        <form onSubmit={save} className="flex flex-col gap-4 rounded-card border border-hairline bg-surface p-4">
           {details?.status === "pending" && <Hint>Der Server liest das Dokument noch. Felder gibt es gleich.</Hint>}
           {details?.status === "unreadable" && <Hint tone="warning">Der Server konnte keinen Text darin lesen.</Hint>}
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Art">
               {(id) => (
                 <Select
@@ -553,7 +612,18 @@ function DocumentDialog({
               {(id) => <TextInput id={id} inputMode="decimal" value={total} onChange={(e) => setTotal(e.target.value)} />}
             </Field>
           </div>
-          {details?.edited && <p className="text-meta text-muted">Von Hand korrigiert.</p>}
+          <div className="flex flex-wrap items-center gap-3">
+            {details?.edited && <span className="text-meta text-muted">Von Hand korrigiert.</span>}
+            <span className="flex-1" />
+            <Button
+              type="submit"
+              variant="primary"
+              busy={busy === "save"}
+              disabled={details?.status === "pending" || cents === undefined}
+            >
+              Speichern
+            </Button>
+          </div>
           {details?.text && (
             <details className="uwu-disclosure">
               <summary className="cursor-pointer font-semibold">Erkannter Text</summary>
@@ -589,6 +659,27 @@ function DocumentDialog({
       >
         „{doc.filename}“ wird endgültig gelöscht. Das lässt sich nicht rückgängig machen.
       </Dialog>
-    </Dialog>
+    </section>
+  );
+}
+
+function Preview({ doc, file }: { doc: api.Doc; file: { url: string; text?: string } | null }) {
+  const box = "h-[60dvh] min-h-80 w-full shrink-0 rounded-card border border-hairline bg-elevated";
+  if (!file)
+    return (
+      <div className={`${box} grid place-items-center`}>
+        <Spinner />
+      </div>
+    );
+  if (doc.content_type === "application/pdf")
+    return <iframe src={file.url} title={`Vorschau: ${doc.filename}`} className={box} />;
+  if (doc.content_type.startsWith("image/") && INLINE_TYPES.includes(doc.content_type))
+    return <img src={file.url} alt={`Vorschau: ${doc.filename}`} className={`${box} object-contain`} />;
+  if (file.text !== undefined)
+    return <pre className={`${box} overflow-auto whitespace-pre-wrap p-3 text-meta`}>{file.text}</pre>;
+  return (
+    <div className={`${box} grid place-items-center p-4 text-center text-muted`}>
+      Für diesen Dateityp gibt es keine Vorschau. Lade ihn herunter, um ihn zu öffnen.
+    </div>
   );
 }
