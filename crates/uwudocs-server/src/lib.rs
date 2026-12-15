@@ -1,6 +1,7 @@
 //! UwUDocs server: HTTP API over an SQLite database and encrypted files in the data directory.
 
 pub mod accounts;
+pub mod areas;
 pub mod db;
 pub mod documents;
 pub mod extract;
@@ -183,6 +184,15 @@ fn api(state: AppState) -> Router {
             "/api/documents/{id}/fields",
             axum::routing::put(documents::set_fields)
                 .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route(
+            "/api/documents/{id}/area",
+            axum::routing::put(documents::set_area)
+                .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route(
+            "/api/areas",
+            get(areas::list).put(areas::set).layer(axum::extract::DefaultBodyLimit::max(areas::MAX_AREAS_BODY)),
         )
         .route("/api/search", get(documents::search))
         .route("/api/intake/pair", post(intake::pair))

@@ -41,6 +41,8 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
     ) STRICT;
     CREATE INDEX inbox_owner ON inbox(owner, created_at);",
+    // 4: the person's areas (Privat, Firma …), sealed with the data key.
+    "ALTER TABLE users ADD COLUMN areas BLOB;",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

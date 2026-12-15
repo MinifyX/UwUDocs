@@ -307,3 +307,58 @@ async fn guessing_from_one_address_does_not_lock_out_the_owner() {
     assert_eq!(login_from(&t, "198.51.100.7", PW).await, 429, "the guessing address is locked");
     assert_eq!(login_from(&t, "203.0.113.5", PW).await, 200, "the owner elsewhere is not");
 }
+
+async fn put_json(t: &T, path: &str, token: &str, body: Value) -> StatusCode {
+    let req = authed("PUT", path, token).header("content-type", "application/json").body(Body::from(body.to_string()));
+    call(t, req.unwrap()).await.0
+}
+
+async fn upload_scan(t: &T, token: &str) -> String {
+    let req = authed("POST", "/api/documents", token)
+        .header("x-filename", "scan.pdf")
+        .header("content-type", "application/pdf")
+        .body(Body::from("%PDF-1.4 scanned"))
+        .unwrap();
+    let id = serde_json::from_slice::<Value>(&call(t, req).await.1).unwrap()["id"].as_str().unwrap().to_owned();
+    processed(t, token, &id).await;
+    id
+}
+
+/// Waits until the list shows `id` in `area` (sorting runs in the background).
+async fn area_of(t: &T, token: &str, id: &str, area: &str) {
+    for _ in 0..500 {
+        let (_, b) = call(t, authed("GET", "/api/documents", token).body(Body::empty()).unwrap()).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        if v["documents"].as_array().unwrap().iter().any(|d| d["id"] == id && d["area"] == area) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("document {id} never landed in {area}");
+}
+
+#[tokio::test]
+async fn documents_learn_their_area_from_hand_sorted_ones() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let areas = json!({"areas": [{"id": "privat", "name": "Privat"}, {"id": "firma", "name": "Firma", "words": []}]});
+    assert_eq!(put_json(&t, "/api/areas", &token, areas).await, StatusCode::OK);
+    let (_, b) = call(&t, authed("GET", "/api/areas", &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["areas"][1]["name"], "Firma");
+    let bad = json!({"areas": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]});
+    assert_eq!(put_json(&t, "/api/areas", &token, bad).await, StatusCode::BAD_REQUEST);
+
+    let first = upload_scan(&t, &token).await;
+    let path = format!("/api/documents/{first}/area");
+    assert_eq!(put_json(&t, &path, &token, json!({"area": "nope"})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(put_json(&t, &path, &token, json!({"area": "firma"})).await, StatusCode::OK);
+    // Same sender and text as the hand-sorted one.
+    let second = upload_scan(&t, &token).await;
+    area_of(&t, &token, &second, "firma").await;
+    // A correction to the fields keeps the area.
+    let fix = json!({"kind": "invoice", "title": "Server"});
+    assert_eq!(put_json(&t, &format!("/api/documents/{first}/fields"), &token, fix).await, StatusCode::OK);
+    area_of(&t, &token, &first, "firma").await;
+}
