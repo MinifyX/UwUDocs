@@ -30,10 +30,13 @@ struct Extracted {
     /// `uwudocs_recognize::VERSION` that found the fields; older ones are sorted again at login.
     #[serde(default)]
     version: u32,
-    /// Id of the area (see `areas`), if any.
+    /// Ids of the areas (see `areas`) it sits in; none, one or several.
     #[serde(default)]
+    areas: Vec<String>,
+    /// Before several areas: the one area. Read once into `areas`.
+    #[serde(default, skip_serializing)]
     area: Option<String>,
-    /// The person put it into `area` (or out of every area) by hand.
+    /// The person chose `areas` (maybe none) by hand.
     #[serde(default)]
     area_by_hand: bool,
 }
@@ -227,8 +230,10 @@ fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Ex
 // shortcut: decrypts every document twice per run, like search; fine for thousands of documents.
 fn sort_blocking(st: &AppState, s: &Session) {
     let Ok(areas) = crate::areas::load(st, s) else { return };
-    // Put by hand into an area removed since: sorted automatically again.
-    let by_hand = |ex: &Extracted| ex.area_by_hand && ex.area.as_ref().is_none_or(|a| areas.iter().any(|x| &x.id == a));
+    // Put by hand only into areas removed since: sorted automatically again.
+    let by_hand = |ex: &Extracted| {
+        ex.area_by_hand && (ex.areas.is_empty() || ex.areas.iter().any(|a| areas.iter().any(|x| &x.id == a)))
+    };
     let ids: Vec<String> = {
         let db = st.db.lock().expect("db lock");
         let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
@@ -243,12 +248,12 @@ fn sort_blocking(st: &AppState, s: &Session) {
         let Some((_, ex)) = sealed_extracted(st, s, &id) else { continue };
         if !by_hand(&ex) {
             targets.push(id);
-        } else if let Some(area) = ex.area {
-            examples.push(crate::areas::Example {
-                area,
-                sender: ex.fields.sender.as_deref().map(crate::areas::fold),
-                words: crate::areas::words(&ex.text),
-            });
+        } else {
+            let sender = ex.fields.sender.as_deref().map(crate::areas::fold);
+            let words = crate::areas::words(&ex.text);
+            for area in ex.areas {
+                examples.push(crate::areas::Example { area, sender: sender.clone(), words: words.clone() });
+            }
         }
     }
     for id in targets {
@@ -256,11 +261,13 @@ fn sort_blocking(st: &AppState, s: &Session) {
         if by_hand(&ex) {
             continue;
         }
-        let area = crate::areas::guess(&areas, &examples, ex.fields.sender.as_deref(), &ex.text);
-        if area == ex.area && !ex.area_by_hand {
+        // shortcut: automatic sorting picks at most one area; several only by hand.
+        let guessed: Vec<String> =
+            crate::areas::guess(&areas, &examples, ex.fields.sender.as_deref(), &ex.text).into_iter().collect();
+        if guessed == ex.areas && !ex.area_by_hand {
             continue;
         }
-        let Ok(json) = serde_json::to_vec(&Extracted { area, area_by_hand: false, ..ex }) else { continue };
+        let Ok(json) = serde_json::to_vec(&Extracted { areas: guessed, area_by_hand: false, ..ex }) else { continue };
         let sealed = s.data_key.seal(&extracted_aad(&id), &json);
         // Only if nobody changed it meanwhile.
         let res = st.db.lock().expect("db lock").execute(
@@ -313,7 +320,9 @@ pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
 fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option<Extracted>, ApiError> {
     let Some(sealed) = sealed else { return Ok(None) };
     let plain = s.data_key.open(&extracted_aad(id), sealed).map_err(anyhow::Error::from)?;
-    Ok(Some(serde_json::from_slice(&plain)?))
+    let mut ex: Extracted = serde_json::from_slice(&plain)?;
+    ex.areas.extend(ex.area.take());
+    Ok(Some(ex))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,7 +437,7 @@ fn summary(
         "created_at": created_at,
         "status": status,
         "fields": ex.as_ref().map(|e| &e.fields),
-        "area": ex.as_ref().and_then(|e| e.area.as_ref()),
+        "areas": ex.as_ref().map_or(&[][..], |e| &e.areas[..]),
         "area_by_hand": ex.as_ref().is_some_and(|e| e.area_by_hand),
     });
     Ok((v, ex))
@@ -473,7 +482,7 @@ pub async fn search(
                 filename: v["filename"].as_str().unwrap_or(""),
                 text: &ex.text,
                 fields: &ex.fields,
-                area: ex.area.as_ref().and_then(|a| areas.get(a)).map(String::as_str),
+                areas: &ex.areas.iter().filter_map(|a| areas.get(a)).map(String::as_str).collect::<Vec<_>>(),
                 created_at: v["created_at"].as_i64().unwrap_or(0),
             });
             if let Some(shown) = found {
@@ -664,10 +673,11 @@ pub async fn set_fields(
 
 #[derive(Deserialize)]
 pub struct SetArea {
-    area: Option<String>,
+    areas: Option<Vec<String>>,
 }
 
-/// Puts the document into an area by hand; `null` hands it back to automatic sorting.
+/// Puts the document into these areas by hand (`[]`: into none); `null` hands it back to
+/// automatic sorting.
 pub async fn set_area(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -675,14 +685,18 @@ pub async fn set_area(
     Json(body): Json<SetArea>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    if let Some(a) = &body.area
-        && !crate::areas::load(&st, &s)?.iter().any(|x| &x.id == a)
-    {
-        return Err(ApiError::BadRequest("unknown area"));
+    if let Some(chosen) = &body.areas {
+        let known = crate::areas::load(&st, &s)?;
+        if chosen.len() > known.len() || chosen.iter().any(|a| !known.iter().any(|x| &x.id == a)) {
+            return Err(ApiError::BadRequest("unknown area"));
+        }
     }
     let (_, ex) = owned_extracted(&st, &s, &id)?;
     let Some(ex) = ex else { return Err(ApiError::Conflict("document is still being read")) };
-    let new = Extracted { area_by_hand: body.area.is_some(), area: body.area, ..ex };
+    let mut areas = body.areas.clone().unwrap_or_default();
+    areas.sort();
+    areas.dedup();
+    let new = Extracted { area_by_hand: body.areas.is_some(), areas, ..ex };
     let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&new)?);
     st.db
         .lock()

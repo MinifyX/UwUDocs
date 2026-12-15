@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bereiche: Ein Dokument kann jetzt in keinem, einem oder mehreren Bereichen liegen. Im Dokument schaltest du Bereiche per Knopf an und aus („von Hand“, auch „in keinem“), „wieder automatisch“ gibt es an die automatische Einsortierung zurück, die weiterhin höchstens einen Bereich wählt. API: `PUT /api/documents/{id}/area` nimmt `{"areas": [...]}` bzw. `null`; Dokumente liefern `areas` statt `area` (alte Zuordnungen werden übernommen).
 - Angemeldet bleiben: Eine Anmeldung hält 30 Tage ab der letzten Nutzung, auch über Updates und Neustarts. Der Datenschlüssel liegt dafür mit einem aus dem Token abgeleiteten Schlüssel verpackt in der Datenbank (Migration 5); ohne das Token im Browser ist er nutzlos. Abmelden und Wiederherstellen per Recovery-Key beenden sie.
 - Suche wie in UwUMail/UwUNotes: Filter `art:rechnung`, `bereich:privat`, `von:telekom`, `ab:03.2025`, `bis:2025`, `jahr:2025`, `betrag:>100` / `<50` / `40-60`, `-wort` zum Ausschließen, "Phrasen", und Bausteine wie `"Kundennummer {Zahl}"`, `{Betrag}`, `{Datum}`, `{IBAN}`, `{E-Mail}`, `{Wort}`, `{Irgendwas}`, `{Eins von:Strom|Gas}`. Menüs „Filter“ und „Bausteine“ fügen sie ein, aktive Filter stehen als Chips unter dem Feld, und die Liste zeigt, was ein Baustein gefunden hat.
 - Audit und Review des ganzen Projekts, alle 41 bestätigten Befunde behoben:

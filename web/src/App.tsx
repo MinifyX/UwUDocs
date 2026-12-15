@@ -7,6 +7,7 @@ import {
   Hint,
   ICONS,
   IconButton,
+  Pill,
   Menu,
   PasswordInput,
   SecretField,
@@ -376,13 +377,16 @@ function Documents({ onLogout }: { onLogout: () => void }) {
     };
   });
 
-  // An area that was removed counts as none.
-  const areaOf = (d: api.Doc) => (d.area && areas.some((a) => a.id === d.area) ? d.area : "none");
+  // Areas removed since do not count; without any the document is in "none".
+  const areasOf = (d: api.Doc) => {
+    const mine = (d.areas ?? []).filter((id) => areas.some((a) => a.id === id));
+    return mine.length ? mine : ["none"];
+  };
   const areaCounts = new Map<string, number>([["all", docs?.length ?? 0]]);
-  for (const d of docs ?? []) areaCounts.set(areaOf(d), (areaCounts.get(areaOf(d)) ?? 0) + 1);
+  for (const d of docs ?? []) for (const a of areasOf(d)) areaCounts.set(a, (areaCounts.get(a) ?? 0) + 1);
   // A filter whose button is gone (area removed, nothing left after a search) falls back to all.
   const activeArea = areas.length && areaCounts.get(area) ? area : "all";
-  const inArea = (docs ?? []).filter((d) => activeArea === "all" || areaOf(d) === activeArea);
+  const inArea = (docs ?? []).filter((d) => activeArea === "all" || areasOf(d).includes(activeArea));
   const counts = new Map<api.Kind | "all", number>([["all", inArea.length]]);
   for (const d of inArea) {
     const k = d.fields?.kind ?? "other";
@@ -555,9 +559,10 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                               <span className="tabular-nums text-meta font-semibold">{euro(d.fields.total_cents)}</span>
                             )}
                             <span className="flex flex-wrap justify-end gap-1">
-                              {activeArea === "all" && areaOf(d) !== "none" && (
-                                <Tag>{areas.find((a) => a.id === d.area)?.name}</Tag>
-                              )}
+                              {activeArea === "all" &&
+                                areas
+                                  .filter((a) => d.areas?.includes(a.id))
+                                  .map((a) => <Tag key={a.id}>{a.name}</Tag>)}
                               {d.status === "pending" && <Tag>wird gelesen</Tag>}
                               {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
                               {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
@@ -675,7 +680,7 @@ function AreasDialog({
     >
       <form id="areas-form" onSubmit={save} className="flex flex-col gap-4">
         <p className="text-muted">
-          Jedes Dokument liegt in genau einem Bereich oder in keinem. Einsortiert wird automatisch: erst nach den
+          Ein Dokument kann in keinem, einem oder mehreren Bereichen liegen. Von Hand wählst du sie im Dokument, automatisch kommt es in einen: erst nach den
           Wörtern des Bereichs, dann wie deine von Hand einsortierten Dokumente vom selben Absender oder mit ähnlichem
           Text.
         </p>
@@ -828,7 +833,7 @@ function DocumentPanel({
   const [busy, setBusy] = useState<"" | "save" | "delete">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   // Shown at once; the list brings the server's answer later.
-  const [areaPick, setAreaPick] = useState<string | null>(null);
+  const [areaPick, setAreaPick] = useState<string[] | null>(null);
   // Fields the person changed; a reload (reading finished) keeps them.
   const touched = useRef(new Set<keyof api.Fields>());
   const heading = useRef<HTMLHeadingElement>(null);
@@ -926,17 +931,17 @@ function DocumentPanel({
     }
   }
 
-  async function moveTo(area: string) {
-    setAreaPick(area);
+  const shownAreas = areaPick ?? doc.areas ?? [];
+  async function moveTo(next: string[] | null) {
+    setAreaPick(next);
     try {
-      await api.setArea(doc.id, area || null);
+      await api.setAreas(doc.id, next);
       onChanged(false);
     } catch (e) {
       setAreaPick(null);
       onError(e);
     }
   }
-  const autoArea = areas.find((a) => a.id === doc.area)?.name ?? "keiner";
 
   const text = (k: (typeof TEXT_FIELDS)[number][0]) => fields?.[k] ?? "";
   const setText = (k: keyof api.Fields) => (e: { target: { value: string } }) => {
@@ -967,23 +972,39 @@ function DocumentPanel({
         <IconButton icon={ICONS.delete} label="Löschen" disabled={busy !== ""} onClick={() => setConfirmDelete(true)} />
       </div>
       {areas.length > 0 && doc.status !== "pending" && (
-        <div className="w-full max-w-xs">
-          <Field label="Bereich">
-            {(id) => (
-              <Select
-                id={id}
-                value={areaPick ?? (doc.area_by_hand ? (doc.area ?? "") : "")}
-                onChange={(e) => void moveTo(e.target.value)}
+        <div role="group" aria-labelledby={`areas-${doc.id}`} className="flex flex-wrap items-center gap-2">
+          <span id={`areas-${doc.id}`} className="text-meta font-semibold text-muted">
+            Bereiche
+          </span>
+          {areas.map((a) => {
+            const on = shownAreas.includes(a.id);
+            return (
+              <Pill
+                key={a.id}
+                active={on}
+                aria-pressed={on}
+                onClick={() => void moveTo(on ? shownAreas.filter((x) => x !== a.id) : [...shownAreas, a.id])}
               >
-                <option value="">Automatisch{doc.area_by_hand ? "" : ` (${autoArea})`}</option>
-                {areas.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </Select>
+                {a.name}
+              </Pill>
+            );
+          })}
+          <span className="text-meta text-muted">
+            {areaPick !== null || doc.area_by_hand ? (
+              <>
+                {shownAreas.length ? "von Hand" : "von Hand in keinem"} ·{" "}
+                <button
+                  type="button"
+                  onClick={() => void moveTo(null)}
+                  className="underline hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+                >
+                  wieder automatisch
+                </button>
+              </>
+            ) : (
+              "automatisch"
             )}
-          </Field>
+          </span>
         </div>
       )}
       {related.length > 0 && (

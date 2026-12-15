@@ -44,8 +44,8 @@ export interface Doc {
   created_at: number;
   status: "pending" | "done" | "unreadable";
   fields: Fields | null;
-  /** Id of the area the document sits in, if any. */
-  area: string | null;
+  /** Ids of the areas the document sits in: none, one or several. */
+  areas: string[];
   /** Put there by hand; otherwise sorted automatically. */
   area_by_hand: boolean;
   /** In search results: the text a building block found, e.g. "Kundennummer: 4711". */
@@ -185,7 +185,8 @@ export const saveFields = (id: string, fields: Fields) => json("PUT", `/api/docu
 export const areas = () => json<{ areas: Area[] }>("GET", "/api/areas").then((r) => r.areas);
 export const saveAreas = (areas: Area[]) => json("PUT", "/api/areas", { areas });
 /** `null` hands the document back to automatic sorting. */
-export const setArea = (id: string, area: string | null) => json("PUT", `/api/documents/${id}/area`, { area });
+/** By hand into these areas (`[]`: none); `null` hands the document back to automatic sorting. */
+export const setAreas = (id: string, areas: string[] | null) => json("PUT", `/api/documents/${id}/area`, { areas });
 /** Documents that belong with this one, each with the reason in words. */
 export const related = (id: string) =>
   json<{ related: (Doc & { reason: string })[] }>("GET", `/api/documents/${id}/related`).then((r) => r.related);
