@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- App-Icon: rosa Dokument mit UwU-Gesicht und Schloss auf dunklem Grund, als Favicon/Touch-Icon im Web, Adaptive Icon unter Android, App-Icon unter iOS.
 - Eingangs-Agent (`uwudocs-agent`, im Server-Image): beobachtet einen Ordner (NAS, Scanner) und schickt neue Dateien versiegelt an den Eingangsschlüssel des Kontos. Der Server kann sie erst lesen, wenn du angemeldet bist; dann werden sie zu normalen Dokumenten (sofort, wenn du gerade angemeldet bist). Der Agent kennt dein Passwort nicht, nur ein Upload-Token (`pair`), alle Tokens lassen sich sperren. Gesendetes landet in `fertig/`, Abgelehntes in `fehler/`.
 - Papra-Import (`uwudocs-papra-import`): liest Papras Datenbank und Dokumentordner direkt (nur lesend, Papra muss nicht laufen) und lädt jedes Dokument mit Papra-Namen und -Datum über die versiegelte API hoch; ein zweiter Lauf überspringt Vorhandenes. Uploads können dafür ihr Datum mitbringen (`X-Created-At`).
 - Mobil-App für iOS und Android (Rust/Slint, `apps/mobile`): Verbinden mit gepinntem Server-Schlüssel, Konto einrichten, Anmelden, Wiederherstellen, Dokumente auflisten, suchen, öffnen, löschen und hochladen; Scannen über die VisionKit-Dokumentkamera (iOS, Seiten als PDF) bzw. den ML Kit Document Scanner (Android).

@@ -29,6 +29,8 @@ app="$out/UwUDocs.app"
 rm -rf "$app"
 mkdir -p "$app"
 cp "$target_dir/$triple/release/uwudocs-mobile" "$app/UwUDocs"
+# The icon without an asset catalog: Info.plist names the files (CFBundleIconFiles).
+cp ios/AppIcon60x60@2x.png ios/AppIcon60x60@3x.png "$app/"
 
 # The Info.plist: what the app declares, its version, and what Xcode would add about the SDK.
 info="$app/Info.plist"
