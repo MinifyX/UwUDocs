@@ -30,6 +30,12 @@ struct Extracted {
     /// `uwudocs_recognize::VERSION` that found the fields; older ones are sorted again at login.
     #[serde(default)]
     version: u32,
+    /// Id of the area (see `areas`), if any.
+    #[serde(default)]
+    area: Option<String>,
+    /// The person put it into `area` (or out of every area) by hand.
+    #[serde(default)]
+    area_by_hand: bool,
 }
 
 fn extracted_aad(id: &str) -> Vec<u8> {
@@ -70,7 +76,8 @@ async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: 
     })
     .await
     .unwrap_or_default();
-    let Ok(json) = serde_json::to_vec(&Extracted { text, fields, edited: false, version: uwudocs_recognize::VERSION })
+    let Ok(json) =
+        serde_json::to_vec(&Extracted { text, fields, version: uwudocs_recognize::VERSION, ..Default::default() })
     else {
         return;
     };
@@ -80,8 +87,9 @@ async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: 
         "UPDATE documents SET status = ?1, extracted = ?2 WHERE id = ?3 AND status = 'pending'",
         rusqlite::params![status, sealed, id],
     );
-    if let Err(e) = res {
-        tracing::error!("saving recognised fields: {e}");
+    match res {
+        Err(e) => tracing::error!("saving recognised fields: {e}"),
+        Ok(_) => sort_into_areas(&st, &s, Some(id)),
     }
 }
 
@@ -133,7 +141,76 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
                 return;
             }
         }
+        sort_blocking(&st, &s, None);
     });
+}
+
+/// Sorts documents not sorted by hand into areas; `only` limits it to one document.
+pub fn sort_into_areas(st: &AppState, s: &Arc<Session>, only: Option<String>) {
+    let (st, s) = (st.clone(), s.clone());
+    tokio::task::spawn_blocking(move || sort_blocking(&st, &s, only.as_deref()));
+}
+
+fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Extracted)> {
+    let old: Vec<u8> = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            rusqlite::params![id, s.user_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()?;
+    let ex = open_extracted(s, id, Some(&old)).ok().flatten()?;
+    Some((old, ex))
+}
+
+// shortcut: decrypts every document twice per run, like search; fine for thousands of documents.
+fn sort_blocking(st: &AppState, s: &Session, only: Option<&str>) {
+    let Ok(areas) = crate::areas::load(st, s) else { return };
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
+            return;
+        };
+        q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+    };
+    // First the hand-sorted documents, one at a time, as examples; then the others.
+    let mut examples = Vec::new();
+    let mut targets = Vec::new();
+    for id in ids {
+        let Some((_, ex)) = sealed_extracted(st, s, &id) else { continue };
+        match (ex.area_by_hand, ex.area) {
+            (true, Some(area)) => examples.push(crate::areas::Example {
+                area,
+                sender: ex.fields.sender.as_deref().map(crate::areas::fold),
+                words: crate::areas::words(&ex.text),
+            }),
+            (true, None) => {}
+            (false, _) if only.is_none_or(|o| o == id) => targets.push(id),
+            _ => {}
+        }
+    }
+    for id in targets {
+        let Some((old, ex)) = sealed_extracted(st, s, &id) else { continue };
+        let area = crate::areas::guess(&areas, &examples, ex.fields.sender.as_deref(), &ex.text);
+        if ex.area_by_hand || area == ex.area {
+            continue;
+        }
+        let Ok(json) = serde_json::to_vec(&Extracted { area, ..ex }) else { continue };
+        let sealed = s.data_key.seal(&extracted_aad(&id), &json);
+        // Only if nobody changed it meanwhile.
+        let res = st.db.lock().expect("db lock").execute(
+            "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND extracted = ?3",
+            rusqlite::params![sealed, id, old],
+        );
+        if let Err(e) = res {
+            tracing::error!("sorting into areas: {e}");
+            return;
+        }
+    }
 }
 
 /// After login: reads the user's documents left pending (server restart, logout, busy server).
@@ -264,6 +341,8 @@ fn summary(
         "created_at": created_at,
         "status": status,
         "fields": ex.as_ref().map(|e| &e.fields),
+        "area": ex.as_ref().and_then(|e| e.area.as_ref()),
+        "area_by_hand": ex.as_ref().is_some_and(|e| e.area_by_hand),
     });
     Ok((v, ex))
 }
@@ -428,15 +507,45 @@ pub async fn set_fields(
     if status == "pending" {
         return Err(ApiError::Conflict("document is still being read"));
     }
-    let text = ex.map(|e| e.text).unwrap_or_default();
+    let ex = ex.unwrap_or_default();
     let sealed = s.data_key.seal(
         &extracted_aad(&id),
-        &serde_json::to_vec(&Extracted { text, fields, edited: true, version: uwudocs_recognize::VERSION })?,
+        &serde_json::to_vec(&Extracted { fields, edited: true, version: uwudocs_recognize::VERSION, ..ex })?,
     );
     st.db
         .lock()
         .expect("db lock")
         .execute("UPDATE documents SET extracted = ?1, status = 'done' WHERE id = ?2", rusqlite::params![sealed, id])?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct SetArea {
+    area: Option<String>,
+}
+
+/// Puts the document into an area by hand; `null` hands it back to automatic sorting.
+pub async fn set_area(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SetArea>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    if let Some(a) = &body.area
+        && !crate::areas::load(&st, &s)?.iter().any(|x| &x.id == a)
+    {
+        return Err(ApiError::BadRequest("unknown area"));
+    }
+    let (_, ex) = owned_extracted(&st, &s, &id)?;
+    let Some(ex) = ex else { return Err(ApiError::Conflict("document is still being read")) };
+    let new = Extracted { area_by_hand: body.area.is_some(), area: body.area, ..ex };
+    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&new)?);
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    sort_into_areas(&st, &s, None);
     Ok(Json(json!({})))
 }
 

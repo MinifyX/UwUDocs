@@ -44,6 +44,17 @@ export interface Doc {
   created_at: number;
   status: "pending" | "done" | "unreadable";
   fields: Fields | null;
+  /** Id of the area the document sits in, if any. */
+  area: string | null;
+  /** Put there by hand; otherwise sorted automatically. */
+  area_by_hand: boolean;
+}
+
+export interface Area {
+  id: string;
+  name: string;
+  /** Words that put a document into this area. */
+  words: string[];
 }
 
 export interface Details {
@@ -166,6 +177,10 @@ export const documents = (q: string) =>
 
 export const details = (id: string) => json<Details>("GET", `/api/documents/${id}/details`);
 export const saveFields = (id: string, fields: Fields) => json("PUT", `/api/documents/${id}/fields`, fields);
+export const areas = () => json<{ areas: Area[] }>("GET", "/api/areas").then((r) => r.areas);
+export const saveAreas = (areas: Area[]) => json("PUT", "/api/areas", { areas });
+/** `null` hands the document back to automatic sorting. */
+export const setArea = (id: string, area: string | null) => json("PUT", `/api/documents/${id}/area`, { area });
 export const remove = (id: string) => json("DELETE", `/api/documents/${id}`);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
 

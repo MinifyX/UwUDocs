@@ -92,7 +92,13 @@ function Auth({ onDone }: { onDone: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [recoveryKey, setRecoveryKey] = useState("");
-  const [f, setF] = useState({ name: "", password: "", repeat: "", code: "", key: "" });
+  const [f, setF] = useState({
+    name: "",
+    password: "",
+    repeat: "",
+    code: "",
+    key: "",
+  });
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
 
   async function submit(e: FormEvent) {
@@ -169,7 +175,9 @@ function Auth({ onDone }: { onDone: () => void }) {
       </Field>
       {mode === "recover" && (
         <Field label="Wiederherstellungsschlüssel">
-          {(id) => <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.key} onChange={set("key")} />}
+          {(id) => (
+            <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.key} onChange={set("key")} />
+          )}
         </Field>
       )}
       <Field label={newPassword}>
@@ -185,12 +193,16 @@ function Auth({ onDone }: { onDone: () => void }) {
       </Field>
       {mode !== "login" && (
         <Field label={`${newPassword} wiederholen`}>
-          {(id) => <PasswordInput id={id} required autoComplete="new-password" value={f.repeat} onChange={set("repeat")} />}
+          {(id) => (
+            <PasswordInput id={id} required autoComplete="new-password" value={f.repeat} onChange={set("repeat")} />
+          )}
         </Field>
       )}
       {mode === "setup" && (
         <Field label="Einrichtungscode">
-          {(id) => <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.code} onChange={set("code")} />}
+          {(id) => (
+            <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.code} onChange={set("code")} />
+          )}
         </Field>
       )}
       {error && <Hint tone="danger">{error}</Hint>}
@@ -210,7 +222,11 @@ function Auth({ onDone }: { onDone: () => void }) {
                 setMode(m);
               }}
             >
-              {m === "login" ? "Zurück zur Anmeldung" : m === "recover" ? "Passwort vergessen?" : "Erstes Konto einrichten"}
+              {m === "login"
+                ? "Zurück zur Anmeldung"
+                : m === "recover"
+                  ? "Passwort vergessen?"
+                  : "Erstes Konto einrichten"}
             </Button>
           ))}
       </div>
@@ -239,7 +255,15 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const [docs, setDocs] = useState<api.Doc[] | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [kind, setKind] = useState<api.Kind | "all">("all");
-  const [uploading, setUploading] = useState<{ name: string; done: number; total: number } | null>(null);
+  const [areas, setAreas] = useState<api.Area[]>([]);
+  // "all", "none" (in no area) or an area id.
+  const [area, setArea] = useState("all");
+  const [editAreas, setEditAreas] = useState(false);
+  const [uploading, setUploading] = useState<{
+    name: string;
+    done: number;
+    total: number;
+  } | null>(null);
   const [uploadError, setUploadError] = useState("");
   const [dragging, setDragging] = useState(false);
   const loadId = useRef(0);
@@ -259,6 +283,11 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       .then((d) => id === loadId.current && setDocs(d))
       .catch(fail);
   }, [query, fail]);
+
+  const loadAreas = useCallback(() => {
+    api.areas().then(setAreas).catch(fail);
+  }, [fail]);
+  useEffect(loadAreas, [loadAreas]);
 
   // Search as the person types, a moment after the last key.
   useEffect(() => {
@@ -315,12 +344,17 @@ function Documents({ onLogout }: { onLogout: () => void }) {
     };
   });
 
-  const counts = new Map<api.Kind | "all", number>([["all", docs?.length ?? 0]]);
-  for (const d of docs ?? []) {
+  // An area that was removed counts as none.
+  const areaOf = (d: api.Doc) => (d.area && areas.some((a) => a.id === d.area) ? d.area : "none");
+  const areaCounts = new Map<string, number>([["all", docs?.length ?? 0]]);
+  for (const d of docs ?? []) areaCounts.set(areaOf(d), (areaCounts.get(areaOf(d)) ?? 0) + 1);
+  const inArea = (docs ?? []).filter((d) => area === "all" || areaOf(d) === area);
+  const counts = new Map<api.Kind | "all", number>([["all", inArea.length]]);
+  for (const d of inArea) {
     const k = d.fields?.kind ?? "other";
     counts.set(k, (counts.get(k) ?? 0) + 1);
   }
-  const shown = (docs ?? []).filter((d) => kind === "all" || (d.fields?.kind ?? "other") === kind);
+  const shown = inArea.filter((d) => kind === "all" || (d.fields?.kind ?? "other") === kind);
   const groups = groupByMonth(shown);
   const selected = docs?.find((d) => d.id === openId) ?? null;
 
@@ -350,7 +384,12 @@ function Documents({ onLogout }: { onLogout: () => void }) {
         <IconButton
           icon={ICONS.signOut}
           label="Abmelden"
-          onClick={() => void api.logout().catch(() => undefined).finally(onLogout)}
+          onClick={() =>
+            void api
+              .logout()
+              .catch(() => undefined)
+              .finally(onLogout)
+          }
         />
       </header>
       {dragging && (
@@ -363,12 +402,38 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       ) : docs.length === 0 ? (
         <EmptyState
           title={query ? "Nichts gefunden" : "Noch keine Dokumente"}
-          body={query ? "Kein Dokument enthält alle Suchwörter." : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."}
+          body={
+            query
+              ? "Kein Dokument enthält alle Suchwörter."
+              : "Zieh eine PDF oder ein Foto hierher, oder lege es oben ab."
+          }
         />
       ) : (
         <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(340px,1fr)_2fr] 2xl:grid-cols-[minmax(420px,1fr)_3fr]">
           {/* On small screens the list and the open document take turns. */}
-          <section aria-label="Dokumente" className={`flex min-h-0 min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}>
+          <section
+            aria-label="Dokumente"
+            className={`flex min-h-0 min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}
+          >
+            <div role="group" aria-label="Nach Bereich filtern" className="flex flex-wrap items-center gap-2">
+              {areas.length > 0 &&
+                [{ id: "all", name: "Alle Bereiche" }, ...areas, { id: "none", name: "Ohne Bereich" }]
+                  .filter((a) => a.id === "all" || areaCounts.get(a.id))
+                  .map((a) => (
+                    <Button
+                      key={a.id}
+                      size="sm"
+                      variant={area === a.id ? "secondary" : "ghost"}
+                      aria-pressed={area === a.id}
+                      onClick={() => setArea(a.id)}
+                    >
+                      {a.name} <span className="tabular-nums opacity-70">{areaCounts.get(a.id) ?? 0}</span>
+                    </Button>
+                  ))}
+              <Button size="sm" variant="ghost" icon={ICONS.folder} onClick={() => setEditAreas(true)}>
+                {areas.length ? "Bereiche bearbeiten" : "Bereiche anlegen"}
+              </Button>
+            </div>
             <div role="group" aria-label="Nach Art filtern" className="flex flex-wrap gap-2">
               {(["all", ...Object.keys(KINDS)] as const)
                 .filter((k) => counts.get(k as api.Kind | "all"))
@@ -406,11 +471,16 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                             {d.fields?.total_cents != null && (
                               <span className="tabular-nums text-meta font-semibold">{euro(d.fields.total_cents)}</span>
                             )}
-                            {d.status === "pending" && <Tag>wird gelesen</Tag>}
-                            {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
-                            {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
-                              <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>
-                            )}
+                            <span className="flex flex-wrap justify-end gap-1">
+                              {area === "all" && areaOf(d) !== "none" && (
+                                <Tag>{areas.find((a) => a.id === d.area)?.name}</Tag>
+                              )}
+                              {d.status === "pending" && <Tag>wird gelesen</Tag>}
+                              {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
+                              {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
+                                <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>
+                              )}
+                            </span>
                           </span>
                         </button>
                       </li>
@@ -425,6 +495,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
             <DocumentPanel
               key={selected.id}
               doc={selected}
+              areas={areas}
               onClose={() => setOpenId(null)}
               onChanged={(deleted) => {
                 if (deleted) setOpenId(null);
@@ -439,11 +510,133 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           )}
         </div>
       )}
+      {editAreas && (
+        <AreasDialog
+          areas={areas}
+          onClose={() => setEditAreas(false)}
+          onSaved={() => {
+            setEditAreas(false);
+            loadAreas();
+            // The server sorts again in the background.
+            setTimeout(load, 1500);
+          }}
+          onError={fail}
+        />
+      )}
     </>
   );
 }
 
-const MONTH = new Intl.DateTimeFormat("de-DE", { month: "long", year: "numeric" });
+/** Add, rename and remove areas and their words. */
+function AreasDialog({
+  areas,
+  onClose,
+  onSaved,
+  onError,
+}: {
+  areas: api.Area[];
+  onClose: () => void;
+  onSaved: () => void;
+  onError: (e: unknown) => void;
+}) {
+  // Words edited as one comma-separated line.
+  const [rows, setRows] = useState(areas.map((a) => ({ ...a, line: a.words.join(", ") })));
+  const [busy, setBusy] = useState(false);
+  const set = (i: number, k: "name" | "line", v: string) =>
+    setRows(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
+  const filled = rows.filter((r) => r.name.trim());
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.saveAreas(
+        filled.map((r) => ({
+          id: r.id,
+          name: r.name.trim(),
+          words: r.line
+            .split(",")
+            .map((w) => w.trim())
+            .filter(Boolean),
+        })),
+      );
+      toasts.show("Bereiche gespeichert. Dokumente werden neu einsortiert.", {
+        tone: "success",
+      });
+      onSaved();
+    } catch (e) {
+      onError(e);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Bereiche"
+      width="md"
+      padded
+      footer={
+        <div className="flex w-full justify-end gap-2">
+          <Button onClick={onClose}>Abbrechen</Button>
+          <Button type="submit" form="areas-form" variant="primary" busy={busy}>
+            Speichern
+          </Button>
+        </div>
+      }
+    >
+      <form id="areas-form" onSubmit={save} className="flex flex-col gap-4">
+        <p className="text-muted">
+          Jedes Dokument liegt in genau einem Bereich oder in keinem. Einsortiert wird automatisch: erst nach den
+          Wörtern des Bereichs, dann wie deine von Hand einsortierten Dokumente vom selben Absender oder mit ähnlichem
+          Text.
+        </p>
+        {rows.map((r, i) => (
+          <fieldset
+            key={r.id}
+            className="grid gap-3 rounded-card border border-hairline p-3 sm:grid-cols-[1fr_2fr_auto]"
+          >
+            <Field label="Name">
+              {(id) => (
+                <TextInput id={id} maxLength={40} value={r.name} onChange={(e) => set(i, "name", e.target.value)} />
+              )}
+            </Field>
+            <Field label="Wörter, mit Komma getrennt">
+              {(id) => (
+                <TextInput
+                  id={id}
+                  placeholder="z. B. Twitch, Steuernummer 12/345"
+                  value={r.line}
+                  onChange={(e) => set(i, "line", e.target.value)}
+                />
+              )}
+            </Field>
+            <IconButton
+              icon={ICONS.delete}
+              label={`Bereich „${r.name}“ entfernen`}
+              className="self-end"
+              onClick={() => setRows(rows.filter((_, j) => j !== i))}
+            />
+          </fieldset>
+        ))}
+        <Button
+          icon={ICONS.add}
+          disabled={rows.length >= 50}
+          onClick={() => setRows([...rows, { id: crypto.randomUUID(), name: "", words: [], line: "" }])}
+        >
+          Bereich hinzufügen
+        </Button>
+        {rows.length > filled.length && <Hint>Bereiche ohne Namen werden nicht gespeichert.</Hint>}
+      </form>
+    </Dialog>
+  );
+}
+
+const MONTH = new Intl.DateTimeFormat("de-DE", {
+  month: "long",
+  year: "numeric",
+});
 
 /** Newest first, as the server sends them; one group per month the document was filed. */
 function groupByMonth(docs: api.Doc[]): [string, api.Doc[]][] {
@@ -472,11 +665,13 @@ const TEXT_FIELDS = [
 
 function DocumentPanel({
   doc,
+  areas,
   onClose,
   onChanged,
   onError,
 }: {
   doc: api.Doc;
+  areas: api.Area[];
   onClose: () => void;
   onChanged: (deleted: boolean) => void;
   onError: (e: unknown) => void;
@@ -561,9 +756,23 @@ function DocumentPanel({
     }
   }
 
+  async function moveTo(area: string) {
+    try {
+      await api.setArea(doc.id, area || null);
+      onChanged(false);
+    } catch (e) {
+      onError(e);
+    }
+  }
+  const autoArea = areas.find((a) => a.id === doc.area)?.name ?? "keiner";
+
   const text = (k: (typeof TEXT_FIELDS)[number][0]) => fields?.[k] ?? "";
   const setText = (k: keyof api.Fields) => (e: { target: { value: string } }) =>
-    fields && setFields({ ...fields, [k]: e.target.value.trim() ? e.target.value : null });
+    fields &&
+    setFields({
+      ...fields,
+      [k]: e.target.value.trim() ? e.target.value : null,
+    });
 
   return (
     <section aria-label={doc.filename} className="flex min-h-0 min-w-0 flex-col gap-4 pb-2 lg:overflow-y-auto">
@@ -583,6 +792,26 @@ function DocumentPanel({
         <IconButton icon={ICONS.download} label="Herunterladen" disabled={!file} onClick={saveFile} />
         <IconButton icon={ICONS.delete} label="Löschen" onClick={() => setConfirmDelete(true)} />
       </div>
+      {areas.length > 0 && doc.status !== "pending" && (
+        <div className="w-full max-w-xs">
+          <Field label="Bereich">
+            {(id) => (
+              <Select
+                id={id}
+                value={doc.area_by_hand ? (doc.area ?? "") : ""}
+                onChange={(e) => void moveTo(e.target.value)}
+              >
+                <option value="">Automatisch{doc.area_by_hand ? "" : ` (${autoArea})`}</option>
+                {areas.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Field>
+        </div>
+      )}
       <Preview doc={doc} file={file} />
       {!fields ? (
         <Spinner />
@@ -596,7 +825,12 @@ function DocumentPanel({
                 <Select
                   id={id}
                   value={fields.kind ?? ""}
-                  onChange={(e) => setFields({ ...fields, kind: (e.target.value || null) as api.Kind | null })}
+                  onChange={(e) =>
+                    setFields({
+                      ...fields,
+                      kind: (e.target.value || null) as api.Kind | null,
+                    })
+                  }
                 >
                   <option value="">Unbekannt</option>
                   {Object.entries(KINDS).map(([k, v]) => (
@@ -619,7 +853,9 @@ function DocumentPanel({
               {(id) => <TextInput id={id} type="date" value={fields.due ?? ""} onChange={setText("due")} />}
             </Field>
             <Field label="Betrag" error={cents === undefined ? "Zum Beispiel 123,45" : undefined}>
-              {(id) => <TextInput id={id} inputMode="decimal" value={total} onChange={(e) => setTotal(e.target.value)} />}
+              {(id) => (
+                <TextInput id={id} inputMode="decimal" value={total} onChange={(e) => setTotal(e.target.value)} />
+              )}
             </Field>
           </div>
           <div className="flex flex-wrap items-center gap-3">
