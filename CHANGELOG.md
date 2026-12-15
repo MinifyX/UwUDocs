@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Papra-Import (`uwudocs-papra-import`): liest Papras Datenbank und Dokumentordner direkt (nur lesend, Papra muss nicht laufen) und lädt jedes Dokument mit Papra-Namen und -Datum über die versiegelte API hoch; ein zweiter Lauf überspringt Vorhandenes. Uploads können dafür ihr Datum mitbringen (`X-Created-At`).
 - Mobil-App für iOS und Android (Rust/Slint, `apps/mobile`): Verbinden mit gepinntem Server-Schlüssel, Konto einrichten, Anmelden, Wiederherstellen, Dokumente auflisten, suchen, öffnen, löschen und hochladen; Scannen über die VisionKit-Dokumentkamera (iOS, Seiten als PDF) bzw. den ML Kit Document Scanner (Android).
 - Server-Grundgerüst: SQLite mit Migrationen, `/healthz`, Docker-Image, CI.
 - Verschlüsselung at rest: Datenschlüssel je Nutzer, mit Passwort (Argon2id) und Wiederherstellungsschlüssel verpackt.

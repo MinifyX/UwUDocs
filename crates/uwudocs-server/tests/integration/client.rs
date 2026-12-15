@@ -47,6 +47,16 @@ fn client_round_trip_with_pinned_key() {
     c.delete(&id).unwrap();
     assert!(c.documents().unwrap().is_empty());
 
+    // Imports keep their date; a date in the future is refused.
+    let id = c.upload_dated("alt.pdf", "application/pdf", b"%PDF-1.7 old", Some(1_700_000_000)).unwrap();
+    assert_eq!(c.documents().unwrap()[0].created_at, 1_700_000_000);
+    assert!(matches!(c.status(&id).unwrap().as_str(), "pending" | "done" | "unreadable"));
+    assert!(matches!(
+        c.upload_dated("x.pdf", "application/pdf", b"x", Some(i64::MAX)),
+        Err(Error::Server { status: 400, .. })
+    ));
+    c.delete(&id).unwrap();
+
     c.logout().unwrap();
     assert_eq!(c.documents().err(), Some(Error::Unauthorized));
     c.recover("mini", &recovery, "a new long password").unwrap();

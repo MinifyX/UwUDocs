@@ -103,7 +103,9 @@ mit Erkennung, später.
 1. **M1 Kern + Server:** Crypto-Crate mit Tests, Server mit eigenen Konten, Ordnern,
    Upload/Download von Chiffretext, Docker-Image, CI.
 2. **M2 Erkennung:** OCR und Erkennung ohne KI auf dem Server.
-3. **M3 Papra-Import:** Export aus Papra (API) → verschlüsselt in UwUDocs.
+3. **M3 Papra-Import:** `crates/uwudocs-papra-import` liest Papras SQLite und Dokumentordner direkt
+   (nur lesend) und lädt über die versiegelte API hoch, mit Name und Datum. Papra-Tags, eigene Felder
+   und Notizen werden nicht übernommen (UwUDocs hat dafür noch keine Felder).
 4. **M4 Teilen + Familie:** Einladungen, geteilte Ordner, Schlüsselrotation; UwUAuth-Login.
 5. **M5 Mobil:** Slint-App mit Kamera-Scan, lokale Erinnerungen. Stand: App für iOS und Android
    (`apps/mobile`) mit Verbinden, Konto, Liste, Suche, Öffnen, Löschen, Upload und Scan; offen sind
