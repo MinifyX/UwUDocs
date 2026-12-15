@@ -480,6 +480,79 @@ pub async fn details(
     Ok(Json(json!({ "status": status, "fields": ex.fields, "text": ex.text, "edited": ex.edited })))
 }
 
+/// Most related documents shown for one document.
+const MAX_RELATED: usize = 8;
+
+/// Documents that belong with this one, strongest link first, each with the reason.
+// shortcut: decrypts all of the user's documents per call, like search; fine for thousands.
+pub async fn related(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (_, target) = owned_extracted(&st, &s, &id)?;
+    let Some(target) = target else { return Ok(Json(json!({ "related": [] }))) };
+    let found = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
+        use crate::related::{compact, features, link};
+        let mine = features(&target.text, &target.fields);
+        let my_text = compact(&target.text);
+        drop(target);
+        let ids: Vec<(String, i64)> = {
+            let db = st.db.lock().expect("db lock");
+            let mut q =
+                db.prepare("SELECT id, created_at FROM documents WHERE owner = ?1 AND extracted IS NOT NULL")?;
+            q.query_map([s.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let my_time = ids.iter().find(|(x, _)| *x == id).map_or(0, |(_, t)| *t);
+        // One document's text in memory at a time; only its small features are kept.
+        let mut others = Vec::new();
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for (other, time) in ids {
+            let Some((_, ex)) = sealed_extracted(&st, &s, &other) else { continue };
+            let f = features(&ex.text, &ex.fields);
+            for (_, n) in &f.refs {
+                *counts.entry(n.clone()).or_default() += 1;
+            }
+            if other == id {
+                continue;
+            }
+            let names_me = mine.invoice_number.as_ref().is_some_and(|n| compact(&ex.text).contains(n.as_str()));
+            let named = f.invoice_number.as_ref().is_some_and(|n| my_text.contains(n.as_str()));
+            others.push((other, time, f, named, names_me));
+        }
+        let mut links: Vec<(u8, i64, String, String)> = others
+            .iter()
+            .filter_map(|(other, time, f, named, names_me)| {
+                let (strength, why) = link(&mine, f, *named, *names_me, &counts)?;
+                Some((strength, (time - my_time).abs(), other.clone(), why))
+            })
+            .collect();
+        links.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out = Vec::new();
+        for (_, _, other, why) in links.into_iter().take(MAX_RELATED) {
+            let row: Option<Row> = st
+                .db
+                .lock()
+                .expect("db lock")
+                .query_row(
+                    "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
+                    rusqlite::params![other, s.user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            if let Some(r) = row {
+                let (mut v, _) = summary(&s, &r)?;
+                v["reason"] = json!(why);
+                out.push(v);
+            }
+        }
+        Ok(out)
+    })
+    .await??;
+    Ok(Json(json!({ "related": found })))
+}
+
 pub const MAX_FIELDS_BODY: usize = 16 * 1024;
 
 fn check_fields(f: &Fields) -> Result<(), ApiError> {

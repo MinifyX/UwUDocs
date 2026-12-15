@@ -6,6 +6,7 @@ pub mod db;
 pub mod documents;
 pub mod extract;
 pub mod intake;
+pub mod related;
 pub mod sealed;
 
 use std::collections::HashMap;
@@ -180,6 +181,7 @@ fn api(state: AppState) -> Router {
         .route("/api/documents", get(documents::list).post(documents::upload))
         .route("/api/documents/{id}", get(documents::download).delete(documents::delete))
         .route("/api/documents/{id}/details", get(documents::details))
+        .route("/api/documents/{id}/related", get(documents::related))
         .route(
             "/api/documents/{id}/fields",
             axum::routing::put(documents::set_fields)
