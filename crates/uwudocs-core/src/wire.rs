@@ -21,6 +21,16 @@ pub struct ResponseHead {
     pub headers: HashMap<String, String>,
 }
 
+/// Head of a file from the intake agent. The agent frames head and file and seals both to the
+/// owner's intake key, so the server reads name and content only once the owner is logged in.
+#[derive(Serialize, Deserialize)]
+pub struct IntakeHead {
+    pub filename: String,
+    pub content_type: String,
+    /// Unix seconds; when the file arrived at the agent.
+    pub created_at: i64,
+}
+
 pub fn frame(head: &[u8], body: &[u8]) -> Vec<u8> {
     let len = u32::try_from(head.len()).expect("head under 4 GiB");
     [&len.to_be_bytes()[..], head, body].concat()

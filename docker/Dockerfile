@@ -10,8 +10,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     touch crates/*/src/lib.rs crates/*/src/main.rs; \
     rustup target add wasm32-unknown-unknown \
- && cargo build --release --locked -p uwudocs-server \
- && cp target/release/uwudocs-server /usr/local/bin/uwudocs-server \
+ && cargo build --release --locked -p uwudocs-server -p uwudocs-agent \
+ && cp target/release/uwudocs-server target/release/uwudocs-agent /usr/local/bin/ \
  && CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --locked --target wasm32-unknown-unknown -p uwudocs-wasm \
  && wasm-bindgen --target web --out-dir /wasm target/wasm32-unknown-unknown/release/uwudocs_wasm.wasm
 
@@ -44,12 +44,12 @@ RUN apt-get update \
  && /tools/usr/bin/tesseract --list-langs
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS prep
-COPY --from=build /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-server
-RUN chmod 755 /usr/local/bin/uwudocs-server && install -d -o 10001 -g 10001 /data
+COPY --from=build /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-agent /usr/local/bin/
+RUN chmod 755 /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-agent && install -d -o 10001 -g 10001 /data
 
 # Distroless: no shell, no package manager. Same base as UwUMail Server.
 FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
-COPY --from=prep /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-server
+COPY --from=prep /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-agent /usr/local/bin/
 COPY --from=prep --chown=10001:10001 /data /data
 COPY --from=tools /tools/ /
 COPY --from=web /web/dist /web

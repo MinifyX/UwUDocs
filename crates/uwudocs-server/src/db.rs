@@ -26,6 +26,21 @@ const MIGRATIONS: &[&str] = &[
     // 2: text and recognised fields, sealed together; status says how far processing got.
     "ALTER TABLE documents ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
     ALTER TABLE documents ADD COLUMN extracted BLOB;",
+    // 3: intake agent. Key pair per user (secret sealed with the data key), upload tokens as
+    // hashes, files waiting sealed until the owner logs in.
+    "ALTER TABLE users ADD COLUMN intake_public BLOB;
+    ALTER TABLE users ADD COLUMN intake_secret BLOB;
+    CREATE TABLE intake_tokens (
+        hash BLOB PRIMARY KEY,
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) STRICT;
+    CREATE TABLE inbox (
+        id TEXT PRIMARY KEY,
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) STRICT;
+    CREATE INDEX inbox_owner ON inbox(owner, created_at);",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

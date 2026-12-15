@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod db;
 pub mod documents;
 pub mod extract;
+pub mod intake;
 pub mod sealed;
 
 use std::collections::HashMap;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub setup_code: String,
     /// The built web interface (`web/dist`), served at `/` (UWUDOCS_WEB_DIR). None: API only.
     pub web_dir: Option<PathBuf>,
+    /// Owners whose waiting agent files are being taken in right now.
+    pub taking_in: Arc<Mutex<std::collections::HashSet<i64>>>,
 }
 
 impl AppState {
@@ -67,6 +70,7 @@ impl AppState {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
         dirs.create(data_dir.join("blobs"))?;
+        dirs.create(data_dir.join("inbox"))?;
         #[cfg(unix)]
         std::fs::set_permissions(data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
@@ -87,6 +91,7 @@ impl AppState {
             sessions: Arc::default(),
             kdf: KdfParams::DEFAULT,
             web_dir: std::env::var_os("UWUDOCS_WEB_DIR").map(PathBuf::from),
+            taking_in: Arc::default(),
         })
     }
 
@@ -179,6 +184,12 @@ fn api(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
         .route("/api/search", get(documents::search))
+        .route("/api/intake/pair", post(intake::pair))
+        .route("/api/intake/revoke", post(intake::revoke))
+        .route(
+            "/api/intake",
+            post(intake::receive).layer(axum::extract::DefaultBodyLimit::max(intake::MAX_INTAKE_BODY)),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_UPLOAD))
         .with_state(state)
 }
