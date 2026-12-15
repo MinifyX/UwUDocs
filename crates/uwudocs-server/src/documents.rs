@@ -27,6 +27,9 @@ struct Extracted {
     /// The person changed the fields by hand.
     #[serde(default)]
     edited: bool,
+    /// `uwudocs_recognize::VERSION` that found the fields; older ones are sorted again at login.
+    #[serde(default)]
+    version: u32,
 }
 
 fn extracted_aad(id: &str) -> Vec<u8> {
@@ -67,7 +70,10 @@ async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: 
     })
     .await
     .unwrap_or_default();
-    let Ok(json) = serde_json::to_vec(&Extracted { text, fields, edited: false }) else { return };
+    let Ok(json) = serde_json::to_vec(&Extracted { text, fields, edited: false, version: uwudocs_recognize::VERSION })
+    else {
+        return;
+    };
     let sealed = s.data_key.seal(&extracted_aad(&id), &json);
     // Only while still pending: a correction made meanwhile wins.
     let res = st.db.lock().expect("db lock").execute(
@@ -82,6 +88,52 @@ async fn process(st: AppState, s: Arc<Session>, id: String, body: Bytes, _turn: 
 /// Takes one slot for a document waiting to be read; refused when the server is busy.
 fn processing_turn(st: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
     st.processing.clone().try_acquire_owned().ok()
+}
+
+/// After login: recognises again, from the stored text, every document read by older rules and
+/// not corrected by hand. Text only, no OCR, one document at a time.
+pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
+    let (st, s) = (st.clone(), s.clone());
+    tokio::task::spawn_blocking(move || {
+        let ids: Vec<String> = {
+            let db = st.db.lock().expect("db lock");
+            let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
+                return;
+            };
+            q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+        };
+        for id in ids {
+            let old: Option<Vec<u8>> = st
+                .db
+                .lock()
+                .expect("db lock")
+                .query_row(
+                    "SELECT extracted FROM documents WHERE id = ?1 AND owner = ?2",
+                    rusqlite::params![id, s.user_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let Some(old) = old else { continue };
+            let Ok(Some(ex)) = open_extracted(&s, &id, Some(&old)) else { continue };
+            if ex.edited || ex.version >= uwudocs_recognize::VERSION {
+                continue;
+            }
+            let fields = uwudocs_recognize::recognize(&truncate(ex.text.clone(), RECOGNIZE_CHARS));
+            let new = Extracted { fields, version: uwudocs_recognize::VERSION, ..ex };
+            let Ok(json) = serde_json::to_vec(&new) else { continue };
+            let sealed = s.data_key.seal(&extracted_aad(&id), &json);
+            // Only if nobody changed it meanwhile: a correction made now wins.
+            let res = st.db.lock().expect("db lock").execute(
+                "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND extracted = ?3",
+                rusqlite::params![sealed, id, old],
+            );
+            if let Err(e) = res {
+                tracing::error!("sorting documents again: {e}");
+                return;
+            }
+        }
+    });
 }
 
 /// After login: reads the user's documents left pending (server restart, logout, busy server).
@@ -377,7 +429,10 @@ pub async fn set_fields(
         return Err(ApiError::Conflict("document is still being read"));
     }
     let text = ex.map(|e| e.text).unwrap_or_default();
-    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&Extracted { text, fields, edited: true })?);
+    let sealed = s.data_key.seal(
+        &extracted_aad(&id),
+        &serde_json::to_vec(&Extracted { text, fields, edited: true, version: uwudocs_recognize::VERSION })?,
+    );
     st.db
         .lock()
         .expect("db lock")

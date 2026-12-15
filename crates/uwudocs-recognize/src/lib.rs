@@ -12,9 +12,19 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     /// Invoice from a doctor, dentist or hospital.
     MedicalInvoice,
-    /// Doctor's letter, findings, lab results.
+    /// Doctor's letter, findings, lab results, and the practice's other papers (consent, information).
     MedicalReport,
     Invoice,
+    /// Payslip (Brutto/Netto, Lohn- und Gehaltsabrechnung).
+    Payslip,
+    /// Tax office letters, tax certificates.
+    Tax,
+    /// Contracts, powers of attorney, consent forms, notices of termination.
+    Contract,
+    /// Insurance policies and their information sheets.
+    Insurance,
+    /// Certificates and confirmations: Meldebescheinigung, Zeugnis, Urkunde.
+    Certificate,
     Other,
 }
 
@@ -59,43 +69,204 @@ static DOCTOR: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-const MEDICAL_INVOICE_WORDS: &[&str] =
-    &["goä", "goz", "gebührenziffer", "gebührenordnung", "liquidation", "privatrechnung", "steigerungssatz", "faktor"];
-const MEDICAL_WORDS: &[&str] =
-    &["praxis", "dr. med", "arzt", "ärztin", "klinik", "krankenhaus", "zahnarzt", "patient", "behandlung", "labor"];
-const REPORT_WORDS: &[&str] = &[
-    "befund",
-    "diagnose",
-    "arztbrief",
-    "anamnese",
-    "therapie",
-    "epikrise",
-    "beurteilung",
-    "untersuchung",
-    "kollege",
-    "kollegin",
-    "laborwerte",
+/// Keywords and their weight per kind, written lower case without umlauts (see `fold`), so OCR
+/// that loses the dots still matches. A keyword near the top (the heading) counts double.
+const RULES: &[(Kind, &[(&str, u32)])] = &[
+    (
+        Kind::Payslip,
+        &[
+            ("brutto/netto", 4),
+            ("brutto-netto", 4),
+            ("lohnabrechnung", 4),
+            ("gehaltsabrechnung", 4),
+            ("entgeltabrechnung", 4),
+            ("verdienstabrechnung", 4),
+            ("auszahlungsbetrag", 2),
+            ("gesamt-brutto", 2),
+            ("steuerbrutto", 2),
+            ("sv-brutto", 2),
+            ("lohnart", 1),
+        ],
+    ),
+    (
+        Kind::Tax,
+        &[
+            ("lohnsteuerbescheinigung", 5),
+            ("steuerbescheid", 4),
+            ("einkommensteuer", 2),
+            ("finanzamt", 2),
+            ("bundeszentralamt fur steuern", 3),
+            ("identifikationsnummer", 2),
+            ("steuernummer", 1),
+            ("steuerliche erfassung", 3),
+        ],
+    ),
+    (
+        Kind::MedicalInvoice,
+        &[
+            ("gebuhrenordnung fur arzte", 4),
+            ("gebuhrenordnung fur zahnarzte", 4),
+            ("gebuhrenziffer", 3),
+            ("steigerungssatz", 3),
+            ("privatliquidation", 4),
+            ("arztrechnung", 4),
+            ("zahnarztrechnung", 4),
+            ("heil- und kostenplan", 3),
+        ],
+    ),
+    (
+        Kind::MedicalReport,
+        &[
+            ("arztbrief", 4),
+            ("patientenaufklarung", 4),
+            ("aufklarungsbogen", 4),
+            ("befundbericht", 4),
+            ("epikrise", 4),
+            ("arztliche mitteilung", 4),
+            ("entlassungsbericht", 4),
+            ("anamnese", 2),
+            ("diagnose", 2),
+            ("befund", 2),
+            ("laborwerte", 2),
+            ("therapie", 1),
+            ("kollegin", 1),
+            ("kollege", 1),
+        ],
+    ),
+    (
+        Kind::Invoice,
+        &[
+            ("rechnungsnummer", 3),
+            ("rechnungsnr", 3),
+            ("rechnungsdatum", 3),
+            ("invoice", 3),
+            ("rechnung", 2),
+            ("quittung", 3),
+            ("receipt", 3),
+            ("zahlungsbeleg", 3),
+            ("kassenbon", 3),
+            ("eigenbeleg", 4),
+            ("payment details", 3),
+            ("beleg", 1),
+            ("gesamtbetrag", 1),
+            ("zahlbar", 1),
+            ("mwst", 1),
+            ("umsatzsteuer", 1),
+            ("ust-id", 1),
+            ("nettobetrag", 1),
+            ("bestellnummer", 1),
+        ],
+    ),
+    (
+        Kind::Contract,
+        &[
+            ("arbeitsvertrag", 5),
+            ("ausbildungsvertrag", 5),
+            ("mietvertrag", 5),
+            ("kontovertrag", 5),
+            ("kaufvertrag", 5),
+            ("vertrag", 2),
+            ("vollmacht", 4),
+            ("vereinbarung", 3),
+            ("einwilligungserklarung", 5),
+            ("einverstandniserklarung", 5),
+            ("einwilligung", 2),
+            ("kundigung", 3),
+            ("vertragsparteien", 2),
+            ("unterschrift", 1),
+        ],
+    ),
+    (
+        Kind::Insurance,
+        &[
+            ("versicherungsschein", 4),
+            ("versicherungspolice", 4),
+            ("versicherungsschutz", 3),
+            ("versicherungsnehmer", 3),
+            ("basisinformationsblatt", 3),
+            ("produktinformationsblatt", 3),
+            ("versicherungsbeitrag", 2),
+            ("versicherung", 1),
+        ],
+    ),
+    (
+        Kind::Certificate,
+        &[
+            ("meldebescheinigung", 5),
+            ("zeugnis", 4),
+            ("urkunde", 4),
+            ("zertifikat", 3),
+            ("bescheinigung", 3),
+            ("sozialversicherungsausweis", 4),
+            ("bestatigung", 1),
+        ],
+    ),
 ];
-const INVOICE_WORDS: &[&str] = &["rechnung", "rechnungsnummer", "gesamtbetrag", "zahlbar", "iban", "mwst", "ust"];
 
-fn count(text: &str, words: &[&str]) -> usize {
-    words.iter().filter(|w| text.contains(*w)).count()
+/// Words that only count as a whole word (`goa` would match inside many words).
+static MEDICAL_FEE_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"(goa|goz|go-a)"));
+/// Something medical somewhere in the text; doctor's invoices and reports need it.
+const MEDICAL_CONTEXT: &[&str] =
+    &["praxis", "dr. med", "arztin", "facharzt", "zahnarzt", "klinik", "krankenhaus", "patient", "arztlich"];
+/// The heading: keywords here count double.
+const HEAD_CHARS: usize = 400;
+/// Below this score nothing is sure enough: "Sonstiges".
+const MIN_SCORE: u32 = 3;
+
+/// Lower case, umlauts without dots (OCR often drops them), ß as ss.
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
 
+fn score(text: &str, head: &str, words: &[(&str, u32)]) -> u32 {
+    words
+        .iter()
+        .filter(|(w, _)| text.contains(w))
+        .map(|(w, weight)| if head.contains(w) { weight * 2 } else { *weight })
+        .sum()
+}
+
+/// The kind with the most weight. Medical kinds only with something medical in the text, a
+/// doctor's invoice only if it also reads like an invoice.
+fn classify(text: &str) -> Kind {
+    let folded = fold(text);
+    let mut cut = HEAD_CHARS.min(folded.len());
+    while !folded.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = &folded[..cut];
+    let medical = MEDICAL_CONTEXT.iter().any(|w| folded.contains(w));
+    let invoice = score(&folded, head, RULES.iter().find(|(k, _)| *k == Kind::Invoice).map_or(&[][..], |r| r.1));
+    let mut best = (Kind::Other, 0);
+    for (kind, words) in RULES {
+        let mut s = score(&folded, head, words);
+        if *kind == Kind::MedicalInvoice {
+            s += 4 * u32::from(MEDICAL_FEE_CODE.is_match(&folded));
+            if !medical || invoice == 0 {
+                continue;
+            }
+            s += invoice;
+        }
+        if *kind == Kind::MedicalReport && !medical {
+            continue;
+        }
+        if s > best.1 {
+            best = (*kind, s);
+        }
+    }
+    // A consent or agreement for the patient of a practice belongs with the medical papers.
+    if best.0 == Kind::Contract && medical && folded.contains("patient") {
+        return Kind::MedicalReport;
+    }
+    if best.1 >= MIN_SCORE { best.0 } else { Kind::Other }
+}
+
+/// Raised whenever the rules change: stored documents read with an older version are sorted again.
+pub const VERSION: u32 = 2;
+
 pub fn recognize(text: &str) -> Fields {
-    let lower = text.to_lowercase();
-    let medical = count(&lower, MEDICAL_WORDS);
-    let invoice = count(&lower, INVOICE_WORDS);
-    let report = count(&lower, REPORT_WORDS);
-    let kind = if count(&lower, MEDICAL_INVOICE_WORDS) > 0 || (medical > 0 && invoice >= 2) {
-        Kind::MedicalInvoice
-    } else if medical > 0 && report >= 2 {
-        Kind::MedicalReport
-    } else if invoice >= 2 {
-        Kind::Invoice
-    } else {
-        Kind::Other
-    };
+    let kind = classify(text);
+    let medical = matches!(kind, Kind::MedicalInvoice | Kind::MedicalReport);
 
     let date = labelled_date(text, &DATE_LABEL).or_else(|| DATE.captures_iter(text).find_map(|c| iso(&c)));
     let due = labelled_date(text, &DUE_LABEL).or_else(|| {
@@ -103,14 +274,16 @@ pub fn recognize(text: &str) -> Fields {
         add_days(date.as_deref()?, days)
     });
     let sender = sender(text);
-    let doctor = DOCTOR.captures(text).map(|c| c[1].split_whitespace().collect::<Vec<_>>().join(" "));
+    // "Dr." elsewhere is a managing director or a lawyer, not the doctor.
+    let doctor =
+        DOCTOR.captures(text).filter(|_| medical).map(|c| c[1].split_whitespace().collect::<Vec<_>>().join(" "));
     let mut f = Fields {
         kind: Some(kind),
         sender,
         doctor,
         date,
         due: if matches!(kind, Kind::Invoice | Kind::MedicalInvoice) { due } else { None },
-        total_cents: total(text),
+        total_cents: if matches!(kind, Kind::Invoice | Kind::MedicalInvoice) { total(text) } else { None },
         iban: IBAN.captures_iter(text).map(|c| c[1].replace(' ', "")).find(|i| iban_valid(i)),
         invoice_number: INVOICE_NO
             .captures(text)
@@ -125,8 +298,13 @@ pub fn recognize(text: &str) -> Fields {
 fn title(f: &Fields) -> String {
     let kind = match f.kind {
         Some(Kind::MedicalInvoice) => "Arztrechnung",
-        Some(Kind::MedicalReport) => "Arztbericht",
+        Some(Kind::MedicalReport) => "Arzt-Unterlage",
         Some(Kind::Invoice) => "Rechnung",
+        Some(Kind::Payslip) => "Lohnabrechnung",
+        Some(Kind::Tax) => "Steuer",
+        Some(Kind::Contract) => "Vertrag",
+        Some(Kind::Insurance) => "Versicherung",
+        Some(Kind::Certificate) => "Bescheinigung",
         _ => "Dokument",
     };
     let who = f.doctor.as_deref().or(f.sender.as_deref());
@@ -322,6 +500,28 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(f.date, None);
         assert_eq!(f.iban, None);
         assert_eq!(recognize("").kind, Some(Kind::Other));
+    }
+
+    #[test]
+    fn other_kinds_are_not_doctors_invoices() {
+        let kind = |t: &str| recognize(t).kind.unwrap();
+        // Payslips mention "Faktor", tax certificates "Krankenkasse": neither is medical.
+        assert_eq!(
+            kind("Abrechnung der Brutto/Netto-Bezüge\nLohnart Faktor 3\nGesamt-Brutto 2.000,00 €\nKrankenkasse AOK"),
+            Kind::Payslip
+        );
+        assert_eq!(kind("Ausdruck der elektronischen Lohnsteuerbescheinigung für 2025\nBruttoarbeitslohn"), Kind::Tax);
+        assert_eq!(kind("AV-Postvollmacht\nHiermit bevollmächtige ich\nUnterschrift"), Kind::Contract);
+        assert_eq!(
+            kind("Basisinformationsblatt\nWo bin ich versichert? Versicherungsschutz weltweit"),
+            Kind::Insurance
+        );
+        assert_eq!(kind("Meldebescheinigung zur Sozialversicherung gemäß § 25 DEÜV"), Kind::Certificate);
+        assert_eq!(kind("Einwilligungserklärung\nZahnarzt Beispiel\nSehr geehrte/r Patient/in"), Kind::MedicalReport);
+        // OCR without umlaut dots still counts.
+        assert_eq!(kind("Einverstandniserklarung\nzur Datenweitergabe"), Kind::Contract);
+        assert_eq!(kind("Ihr Zugang zu Arbeitnehmer online\nErstpasswort: abc"), Kind::Other);
+        assert_eq!(recognize("Abrechnung der Brutto/Netto-Bezüge\nDr. Chef GmbH").doctor, None);
     }
 
     #[test]
