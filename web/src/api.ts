@@ -14,7 +14,16 @@ export class ApiError extends Error {
   }
 }
 
-export type Kind = "medical_invoice" | "medical_report" | "invoice" | "other";
+export type Kind =
+  | "medical_invoice"
+  | "medical_report"
+  | "invoice"
+  | "payslip"
+  | "tax"
+  | "contract"
+  | "insurance"
+  | "certificate"
+  | "other";
 
 export interface Fields {
   kind: Kind | null;

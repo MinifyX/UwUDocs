@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Erkennung neu: neue Arten Lohnabrechnung, Steuer, Vertrag & Vollmacht, Versicherung, Bescheinigung; Punkte je Stichwort (Kopfbereich zählt doppelt, GOÄ/GOZ stark) statt Zählen; Arztrechnung/Arzt-Unterlagen nur mit echtem Arztbezug, sonst „Sonstiges“. Arzt nur bei Arzt-Arten, Betrag nur bei Rechnungen. Bestehende, nicht korrigierte Dokumente werden beim nächsten Login neu eingeordnet (`Extracted.version`).
+- Dokumentliste scrollt im eigenen Bereich und wird nicht mehr abgeschnitten.
 - Weboberfläche nutzt die volle Fensterbreite, Vorschau größer.
 - Eingangs-Agent erkennt Office- und weitere übliche Formate (Word, Excel, PowerPoint, OpenDocument, Pages/Numbers/Keynote, RTF, CSV, E-Mail, HEIC, WebP, GIF, BMP …); OCR liest jetzt auch GIF und BMP.
 - Weboberfläche übersichtlicher: Liste links nach Monaten gruppiert mit Filter nach Art (mit Anzahl), Dokument rechts mit Vorschau (PDF, Bilder, Text) statt im Dialog; auf dem Handy wechseln Liste und Dokument. Unlesbare Dokumente zeigen ihren Dateinamen statt „Dokument“. CSP erlaubt dafür `frame-src blob:`.

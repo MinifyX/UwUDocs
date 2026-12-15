@@ -58,7 +58,12 @@ export function App() {
     );
   return (
     <>
-      <main className="flex min-h-dvh w-full flex-col gap-6 px-4 py-5 sm:px-6">{body}</main>
+      {/* With documents open, the page fits the window on large screens and the columns scroll. */}
+      <main
+        className={`flex min-h-dvh w-full flex-col gap-6 px-4 py-5 sm:px-6 ${phase === "docs" ? "lg:h-dvh lg:min-h-0" : ""}`}
+      >
+        {body}
+      </main>
       <Toaster store={toasts} />
     </>
   );
@@ -215,8 +220,13 @@ function Auth({ onDone }: { onDone: () => void }) {
 
 const KINDS: Record<api.Kind, string> = {
   medical_invoice: "Arztrechnung",
-  medical_report: "Arztbericht",
+  medical_report: "Arzt-Unterlagen",
   invoice: "Rechnung",
+  payslip: "Lohnabrechnung",
+  tax: "Steuer",
+  contract: "Vertrag & Vollmacht",
+  insurance: "Versicherung",
+  certificate: "Bescheinigung",
   other: "Sonstiges",
 };
 
@@ -358,7 +368,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       ) : (
         <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(340px,1fr)_2fr] 2xl:grid-cols-[minmax(420px,1fr)_3fr]">
           {/* On small screens the list and the open document take turns. */}
-          <section aria-label="Dokumente" className={`flex min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}>
+          <section aria-label="Dokumente" className={`flex min-h-0 min-w-0 flex-col gap-3 ${selected ? "max-lg:hidden" : ""}`}>
             <div role="group" aria-label="Nach Art filtern" className="flex flex-wrap gap-2">
               {(["all", ...Object.keys(KINDS)] as const)
                 .filter((k) => counts.get(k as api.Kind | "all"))
@@ -375,7 +385,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                   </Button>
                 ))}
             </div>
-            <div className="flex flex-col gap-4 lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto">
+            <div className="flex min-h-0 flex-col gap-4 pb-2 lg:flex-1 lg:overflow-y-auto">
               {groups.map(([month, items]) => (
                 <section key={month} aria-label={month}>
                   <h2 className="mb-1 px-1 text-meta font-semibold text-muted">{month}</h2>
@@ -556,7 +566,7 @@ function DocumentPanel({
     fields && setFields({ ...fields, [k]: e.target.value.trim() ? e.target.value : null });
 
   return (
-    <section aria-label={doc.filename} className="flex min-w-0 flex-col gap-4 lg:max-h-[calc(100dvh-7rem)] lg:overflow-y-auto">
+    <section aria-label={doc.filename} className="flex min-h-0 min-w-0 flex-col gap-4 pb-2 lg:overflow-y-auto">
       <div className="flex flex-wrap items-center gap-2">
         <IconButton icon={ICONS.back} label="Zurück zur Liste" onClick={onClose} className="lg:hidden" />
         <h1 className="min-w-0 flex-1 truncate text-lg font-bold" title={doc.filename}>
