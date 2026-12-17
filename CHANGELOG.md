@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Neue Oberfläche:
+  - Seitenleiste (Eingang, Fristen, Alle, Wichtige Papiere, Fahrzeuge, Arten, Bereiche, Verbindungen), Liste und Dokument nebeneinander; am Handy eine Spalte mit Leiste unten.
+  - Eingang zum Abhaken: Aufteilen, Doppelte, Zusammenführen, schwer Lesbares, unsicher Erkanntes, neue Dokumente und nahe Fristen an einem Ort, jeweils mit passender Aktion. In Liste und Dokument bleibt nur eine dezente Markierung.
+  - Mehrfachauswahl (Kästchen, Shift-Klick, Strg/Cmd-A) mit Leiste für Bereich, Art, Wichtig, PDF-Export und Löschen; Dokumente lassen sich auf einen Bereich in der Seitenleiste ziehen.
+  - Dokument aufgeräumt: Kopf mit Art, Absender, Datum und Betrag, sichtbare Aktionen, Hinweise als ein Block, Felder gruppiert. Lange PDFs bekommen Seiten-Miniaturen, ein Suchtreffer springt zu seiner Seite.
+  - Verträge zeigen „kündbar bis“, wichtige Papiere lassen sich markieren und als Notfallmappe (eine PDF) exportieren, Fahrzeugakte mit Fristen und Kosten nach Art.
+  - UwUSuite Design 2.6.0. `pnpm dev:mock` zeigt die Oberfläche ohne Server mit erfundenen Daten.
 - Aufteilen, genauer und von Hand:
   - Ein Datum, das Monate vor oder nach dem ersten Brief liegt, zählt jetzt deutlich als neues Dokument; „Seite 1 von N“ beginnt eines auch ohne erkannten Briefkopf. So wird ein Brief mit dahinter gescannten fremden Unterlagen (z. B. Rechnung plus Bußgeldbescheid) getrennt, und jeder Teil bekommt seine eigene Art und seinen eigenen Absender.
   - Sichere Schnitte teilt UwUDocs bei neuen Scans selbst, unsichere werden zur Frage „Enthält wohl N Dokumente“ mit „Ansehen und aufteilen“ und „Ist ein Dokument“. Ältere Dokumente bekommen beim nächsten Anmelden nur die Frage.

@@ -11,13 +11,14 @@
   "scripts": {
     "wasm": "node scripts/wasm.mjs",
     "dev": "vite",
+    "dev:mock": "vite --mode mock",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run"
   },
   "dependencies": {
-    "@uwusuite/design": "https://github.com/MinifyX/UwUSuite-Design/releases/download/v2.4.1/uwusuite-design-2.4.1.tgz",
+    "@uwusuite/design": "https://github.com/MinifyX/UwUSuite-Design/releases/download/v2.6.0/uwusuite-design-2.6.0.tgz",
     "clsx": "^2.1.1",
     "lucide-react": "^1.47.0",
     "react": "^19.3.0",

@@ -40,6 +40,8 @@ export interface Fields {
   plate?: string | null;
   /** Vehicle identification number (FIN). */
   vin?: string | null;
+  /** Contracts: the last day a notice must arrive (YYYY-MM-DD). */
+  cancel_by?: string | null;
 }
 
 export interface Doc {
@@ -75,6 +77,10 @@ export interface Doc {
   enhanced?: number[];
   /** Pages (from 1) where another document may begin: a question to the person. */
   split_at?: number[];
+  /** An important paper (certificate, ID, will …): found by the server or set by hand. */
+  important?: boolean;
+  /** In search results: the first page (from 1) with a hit. */
+  page?: number | null;
 }
 
 export interface Photos {
@@ -219,7 +225,6 @@ export const details = (id: string) => json<Details>("GET", `/api/documents/${id
 export const saveFields = (id: string, fields: Fields) => json("PUT", `/api/documents/${id}/fields`, fields);
 export const areas = () => json<{ areas: Area[] }>("GET", "/api/areas").then((r) => r.areas);
 export const saveAreas = (areas: Area[]) => json("PUT", "/api/areas", { areas });
-/** `null` hands the document back to automatic sorting. */
 /** By hand into these areas (`[]`: none); `null` hands the document back to automatic sorting. */
 export const setAreas = (id: string, areas: string[] | null) => json("PUT", `/api/documents/${id}/area`, { areas });
 /** Documents that belong with this one, each with the reason in words. */
@@ -272,6 +277,19 @@ export const revokeIntake = () => json("POST", "/api/intake/revoke");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
+
+const jsonBody = (body: unknown) => new TextEncoder().encode(JSON.stringify(body));
+
+/** By hand, for good: the automatic guess no longer changes it. */
+export async function setImportant(id: string, important: boolean) {
+  await call("PUT", `/api/documents/${id}/important`, jsonBody({ important }), { "content-type": "application/json" });
+}
+
+/** PDFs and pictures of these documents (at most 200) as one PDF, in this order; other types are left out. */
+export async function exportPdf(ids: string[]) {
+  const out = await call("POST", "/api/export", jsonBody({ ids }), { "content-type": "application/json" });
+  return new Blob([out as Uint8Array<ArrayBuffer>], { type: "application/pdf" });
+}
 
 export async function upload(file: File) {
   const body = new Uint8Array(await file.arrayBuffer());
