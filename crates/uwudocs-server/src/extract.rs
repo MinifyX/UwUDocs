@@ -188,11 +188,12 @@ fn looks(pgm: &[u8]) -> Option<Looks> {
     px.iter().for_each(|&p| hist[usize::from(p)] += 1);
     let percentile = |q: f64| {
         let mut seen = 0u64;
-        hist.iter().position(|&c| {
-            seen += c;
-            seen as f64 >= q * n
-        })
-        .unwrap_or(255) as f64
+        hist.iter()
+            .position(|&c| {
+                seen += c;
+                seen as f64 >= q * n
+            })
+            .unwrap_or(255) as f64
     };
     let spread = percentile(0.5) - percentile(0.005);
     // Sharpness: mean absolute Laplacian over pixels that are part of an edge (ink), so blank

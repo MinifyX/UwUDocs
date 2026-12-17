@@ -858,7 +858,7 @@ pub async fn related(
 pub const MAX_FIELDS_BODY: usize = 16 * 1024;
 
 fn check_fields(f: &Fields) -> Result<(), ApiError> {
-    let texts = [&f.title, &f.sender, &f.doctor, &f.iban, &f.invoice_number];
+    let texts = [&f.title, &f.sender, &f.doctor, &f.iban, &f.invoice_number, &f.plate, &f.vin];
     if texts.iter().any(|t| t.as_ref().is_some_and(|t| t.chars().count() > 200)) {
         return Err(ApiError::BadRequest("fields are limited to 200 characters"));
     }

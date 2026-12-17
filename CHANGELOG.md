@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Scans aufräumen:
+  - Mehrere Dokumente in einer PDF werden automatisch aufgeteilt (an „Seite 1 von n“, neuem Absender, Datum und Anrede). Die ursprüngliche PDF kommt in den Papierkorb, „Aufteilen rückgängig“ im Dokument holt sie zurück.
+  - Falsch herum gescannte Seiten werden erkannt (Tesseract-OSD) und in der PDF fest gedreht. Bei Fotos wird nur die Vorschau gedreht.
+  - Schlecht lesbare Scans (OCR-Sicherheit, sehr dunkel, blass, unscharf) bekommen den Hinweis „schlechte Qualität“ mit Grund je Seite. „Nicht mehr melden“ schaltet ihn je Dokument dauerhaft ab.
+  - Kaputte Textebenen in PDFs werden per OCR neu gelesen.
+  - Doppelte Scans werden als „doppelt“ markiert (gleiche Datei oder fast gleicher Text mit gleichem Datum und Betrag). Behalten wird die besser lesbare Fassung. Im Dokument gibt es „Diese Kopie löschen“ und „Ist kein Duplikat“.
+  - Seiten, die einzeln abgelegt wurden, aber zusammengehören (Seitenzahlen gehen weiter, direkt nacheinander gescannt), werden zum Zusammenführen vorgeschlagen. Erst nach Bestätigung entsteht eine PDF, und auch das lässt sich rückgängig machen.
+  - Alle Dokumente werden beim nächsten Anmelden einmal so nachbereitet.
+- Papierkorb: Löschen legt Dokumente 30 Tage in den Papierkorb (Menü „Übersichten“), mit „Zurückholen“ und „endgültig löschen“. Danach werden sie beim Anmelden gelöscht (Migration 7).
+- Fahrzeuge:
+  - Neue Art „Fahrzeug“ (`art:fahrzeug`). Kennzeichen, FIN und die nächste HU werden erkannt, das Vertragsende von Versicherung oder Leasing wird zur Frist.
+  - Die Übersicht „Fahrzeuge“ fasst die Unterlagen je Auto zusammen, mit Kosten je Jahr und nächster Frist. Das Auto ist die FIN: Ein altes und ein neues Kennzeichen gehören zusammen, sobald ein Dokument beide zeigt. Sonst legt „Ist dasselbe Auto wie …“ die Einträge zusammen. Name und Zusammenlegungen werden verschlüsselt gespeichert (`/api/vehicles`).
+- Übersicht „Fristen“: alles, was ab heute fällig wird.
+- API:
+  - `DELETE /api/documents/{id}` legt in den Papierkorb.
+  - `GET /api/trash`, `DELETE /api/trash/{id}`.
+  - `POST /api/documents/{id}/restore`, `/undo`, `/merge` und `/dismiss` (`{"what": "quality" | "duplicate" | "merge"}`).
+  - Dokumente liefern zusätzlich `pages`, `quality`, `turned`, `duplicate_of`, `merge_with`, `split_from`, `merged` und `trashed_at`.
+- Das Image enthält jetzt die Tesseract-OSD-Daten.
+
 - UwUMail liest selbst: Der UwUMail-Client meldet sich mit eigener Anmeldung an und zeigt die Dokumente; der UwUMail-Server bleibt beim reinen Ablegen. `uwudocs-core`: `Document` liefert jetzt auch `status`, `fields`, `areas`, `area_by_hand` und `source` (alle optional, ältere Server gehen weiter), neu `areas()`, `set_area()`, `token()` und `set_token()` (gespeicherte Sitzung wieder aufnehmen). Abgelegte Dateien können sagen, woher sie kommen (`IntakeHead.source`, z. B. `uwumail:<emailId>/<blobId>`), verschlüsselt gespeichert und in Liste und Details als `source` geliefert. Link `#/d/<id>` öffnet ein Dokument in der Weboberfläche. Siehe `docs/uwumail.md`.
 - „Nicht lesbar“: PDFs mit Bytes vor dem `%PDF`-Kopf (manche Bank-PDFs, z. B. Kontoauszüge) werden jetzt als PDF erkannt. Alle bisher nicht lesbaren Dokumente werden einmal neu gelesen (Migration 6), und das Server-Log nennt den Grund, wenn ein Dokument nicht lesbar bleibt (nie den Inhalt).
 - Titel-Nachbesserung: Absender aus zweispaltigen Briefköpfen nimmt nur noch die Absender-Spalte (nicht mehr den eigenen Namen davor), Zeilen wie „Inhaber …“, Gebühren und Beträge zählen nicht als Artikel, und ohne erkannte Firma nennt die Service-Adresse des Shops (`kontakt@…`) den Shop. Beispiel-`compose.yaml`: Der Agent schaltet den Healthcheck des Images ab (der prüft den Server, der Agent war deshalb immer „unhealthy“).
