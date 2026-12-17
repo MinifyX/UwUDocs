@@ -77,6 +77,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const [dragging, setDragging] = useState(false);
   const [done, setDone] = useState(loadDone);
   const loadId = useRef(0);
+  const allId = useRef(0);
   const uploadBusy = useRef(false);
   const scanInput = useRef<HTMLInputElement>(null);
   // List entry to focus again after Back.
@@ -91,7 +92,12 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   );
 
   const loadAll = useCallback(() => {
-    api.documents("").then(setAll).catch(fail);
+    // A slower answer from before (a poll) must not bring back what was just deleted.
+    const id = ++allId.current;
+    api
+      .documents("")
+      .then((d) => id === allId.current && setAll(d))
+      .catch(fail);
   }, [fail]);
   const loadHits = useCallback(() => {
     const id = ++loadId.current;
@@ -305,7 +311,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
             : view.startsWith("area:")
               ? (areas.find((a) => a.id === view.slice(5))?.name ?? "Bereich")
               : "Alle Dokumente";
-  const picked = (all ?? []).filter((d) => selection.ids.has(d.id));
+  // Only what is visible: a search or filter that hides a picked one leaves it out of the actions.
+  const picked = shown.filter((d) => selection.ids.has(d.id));
 
   async function exportDocs(docs: api.Doc[], name: string) {
     const ids = docs.slice(0, 200).map((d) => d.id);

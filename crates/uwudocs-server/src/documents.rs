@@ -1110,14 +1110,33 @@ pub async fn set_important(
     Json(body): Json<SetImportant>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    let (_, ex) = owned_extracted(&st, &s, &id)?;
-    let Some(ex) = ex else { return Err(ApiError::Conflict("document is still being read")) };
-    let new = Extracted { important_by_hand: Some(body.important), ..ex };
-    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&new)?);
-    st.db
+    if !valid_id(&id) {
+        return Err(ApiError::NotFound);
+    }
+    let old: Option<Vec<u8>> = st
+        .db
         .lock()
         .expect("db lock")
-        .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+        .query_row(
+            "SELECT extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            rusqlite::params![id, s.user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    let Some(ex) = open_extracted(&s, &id, old.as_deref())? else {
+        return Err(ApiError::Conflict("document is still being read"));
+    };
+    let new = Extracted { important_by_hand: Some(body.important), ..ex };
+    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&new)?);
+    // Only over what was read: a field correction or a new reading in between is not lost.
+    let changed = st.db.lock().expect("db lock").execute(
+        "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND owner = ?3 AND extracted = ?4",
+        rusqlite::params![sealed, id, s.user_id, old],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::Conflict("document changed meanwhile, try again"));
+    }
     Ok(Json(json!({})))
 }
 
@@ -1150,7 +1169,7 @@ pub async fn export(
                 .lock()
                 .expect("db lock")
                 .query_row(
-                    "SELECT size FROM documents WHERE id = ?1 AND owner = ?2",
+                    "SELECT size FROM documents WHERE id = ?1 AND owner = ?2 AND trashed_at IS NULL",
                     rusqlite::params![id, s.user_id],
                     |r| r.get(0),
                 )
@@ -1166,21 +1185,23 @@ pub async fn export(
     if total > MAX_EXPORT_BYTES {
         return Err(ApiError::BadRequest("export too large, choose fewer documents"));
     }
-    let mut parts = Vec::new();
+    // One of the processing slots before any plaintext is read: exports at once cannot pile up memory.
+    let _turn = st.processing.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
+    let (mut all, mut lens) = (Vec::new(), Vec::new());
     for id in owned {
         let plain = plaintext(&st, &s, id).await?;
         if crate::extract::is_pdf(&plain) || crate::pdf::jpeg_size(&plain).is_some() {
-            parts.push(plain);
+            all.extend_from_slice(&plain);
+            lens.push(plain.len().to_string());
         }
     }
-    let skipped = body.ids.len() - parts.len();
-    if parts.is_empty() {
+    let skipped = body.ids.len() - lens.len();
+    if lens.pop().is_none() {
         return Err(ApiError::NotFound);
     }
-    let lens: Vec<String> = parts[..parts.len() - 1].iter().map(|p| p.len().to_string()).collect();
     let out = st
         .extractor
-        .pdf(&["append", &lens.join(",")], &parts.concat())
+        .pdf(&["append", &lens.join(",")], &all)
         .await
         .ok_or(ApiError::Conflict("the documents could not be put together"))?;
     Ok((

@@ -1,5 +1,5 @@
 import { Button, EmptyState } from "@uwusuite/design";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type * as api from "../api";
 import { useWorkspace } from "../context";
 import { usePagePictures } from "../document/pages";
@@ -11,12 +11,25 @@ export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) 
   const w = useWorkspace();
   const fresh = items.filter((i) => i.kind === "new");
   const newCount = new Set(items.filter((i) => i.kind === "new" || i.kind === "check").map((i) => i.doc.id)).size;
+  // A ticked-off card takes its focused button with it: on to the card now in its place, or the heading.
+  const heading = useRef<HTMLHeadingElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const focusedAt = useRef<number | null>(null);
+  useEffect(() => {
+    const at = focusedAt.current;
+    if (at === null || (document.activeElement && document.activeElement !== document.body)) return;
+    focusedAt.current = null;
+    const card = list.current?.children[Math.min(at, items.length - 1)];
+    (card?.querySelector<HTMLElement>("h2 button, button") ?? heading.current)?.focus();
+  }, [items]);
   return (
     <div className="flex flex-wrap items-start gap-6 px-4 pt-5 pb-28 md:px-8 md:pt-6 md:pb-10">
       <div className="flex min-w-0 max-w-[860px] flex-[999_1_560px] flex-col gap-4">
         <div className="flex flex-wrap items-end gap-3">
           <div className="min-w-60 flex-1">
-            <h1 className="text-title font-bold">Eingang</h1>
+            <h1 ref={heading} tabIndex={-1} className="text-title font-bold focus:outline-none">
+              Eingang
+            </h1>
             <p className="text-muted">
               {items.length === 0
                 ? "Nichts offen."
@@ -34,7 +47,15 @@ export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) 
         {items.length === 0 ? (
           <EmptyState title="Alles abgehakt" body="Neue Dokumente und Fragen landen hier." />
         ) : (
-          <ul className="flex flex-col gap-3" aria-label="Offen">
+          <ul
+            ref={list}
+            className="flex flex-col gap-3"
+            aria-label="Offen"
+            onFocus={(e) => {
+              const li = (e.target as HTMLElement).closest("ul > li");
+              focusedAt.current = li ? [...e.currentTarget.children].indexOf(li) : null;
+            }}
+          >
             {items.map((i) => (
               <li key={i.key}>{i.kind === "split" ? <SplitCard item={i} /> : <ItemCard item={i} />}</li>
             ))}

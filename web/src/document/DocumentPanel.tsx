@@ -49,6 +49,12 @@ export function DocumentPanel({
     if (lost || !window.matchMedia("(min-width: 64rem)").matches) heading.current?.focus();
   }, []);
 
+  // A note ticked off takes its focused button with it: back to the heading.
+  const noteCount = items.length;
+  useEffect(() => {
+    if (!document.activeElement || document.activeElement === document.body) heading.current?.focus();
+  }, [noteCount]);
+
   useEffect(() => {
     let live = true;
     api
@@ -60,6 +66,8 @@ export function DocumentPanel({
     };
   }, [doc.id, doc.status, fail]);
 
+  // Undoing an enhancement keeps the id but changes the file.
+  const version = doc.enhanced?.join() ?? "";
   useEffect(() => {
     let url = "";
     let live = true;
@@ -77,7 +85,7 @@ export function DocumentPanel({
       live = false;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [doc.id, doc.content_type, inline, fail]);
+  }, [doc.id, doc.content_type, inline, fail, version]);
 
   useEffect(() => {
     if (doc.status === "pending") return;
@@ -136,17 +144,21 @@ export function DocumentPanel({
     doc.pages > 1 ? `${doc.pages} Seiten` : null,
     f?.total_cents != null ? euro(f.total_cents) : null,
   ].filter(Boolean);
-  const history = doc.split_from
-    ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", gone: true }
-    : doc.merged
-      ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", gone: true }
-      : doc.enhanced?.length
-        ? {
-            text: `${doc.enhanced.length === 1 ? `Seite ${doc.enhanced[0]}` : `Seiten ${doc.enhanced.join(", ")}`} aufgebessert, das Original liegt im Papierkorb.`,
-            undo: "Rückgängig",
-            gone: false,
-          }
-        : null;
+  // Cut out or merged, and on top of that pages enhanced: each can be undone on its own.
+  const history = [
+    doc.split_from
+      ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", gone: true }
+      : doc.merged
+        ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", gone: true }
+        : null,
+    doc.enhanced?.length
+      ? {
+          text: `${doc.enhanced.length === 1 ? `Seite ${doc.enhanced[0]}` : `Seiten ${doc.enhanced.join(", ")}`} aufgebessert, das Original liegt im Papierkorb.`,
+          undo: "Aufbessern rückgängig",
+          gone: false,
+        }
+      : null,
+  ].filter((h) => h !== null);
 
   return (
     <article aria-labelledby={`doc-title-${doc.id}`} className="flex min-w-0 flex-col gap-4 px-4 pt-4 pb-28 md:px-7 md:pt-5 md:pb-8">
@@ -187,7 +199,7 @@ export function DocumentPanel({
             items={[
               { label: "Bearbeiten", icon: ICONS.edit, onSelect: () => setEditing(true) },
               ...(inline ? [{ label: "In neuem Tab öffnen", icon: ICONS.openExternal, onSelect: () => file && window.open(file.url, "_blank", "noopener") }] : []),
-              ...(history ? [{ label: history.undo, icon: ICONS.undo, onSelect: () => void act(() => api.undo(doc.id), "Rückgängig gemacht.", history.gone) }] : []),
+              ...history.map((h) => ({ label: h.undo, icon: ICONS.undo, onSelect: () => void act(() => api.undo(doc.id), "Rückgängig gemacht.", h.gone) })),
               "separator" as const,
               { label: "Löschen", icon: ICONS.delete, danger: true, onSelect: () => setConfirmDelete(true) },
             ]}
@@ -198,7 +210,7 @@ export function DocumentPanel({
       {items.length > 0 && (
         <section aria-label="Zu tun" className="flex flex-col gap-3 rounded-card bg-warning-tint px-5 py-4">
           {items.map((i) => (
-            <Note key={i.key} item={i} />
+            <Note key={i.key} item={i} onEdit={() => setEditing(true)} />
           ))}
         </section>
       )}
@@ -208,7 +220,14 @@ export function DocumentPanel({
           <Preview key={doc.id} doc={doc} file={file} />
         </div>
         <div className="flex min-w-0 flex-[1_1_280px] flex-col gap-4">
-          <Facts key={doc.id} doc={doc} details={details} editing={editing} onEditing={setEditing} />
+          <Facts
+            key={doc.id}
+            doc={doc}
+            details={details}
+            editing={editing}
+            onEditing={setEditing}
+            onSaved={(fields) => setDetails((d) => d && { ...d, fields, edited: true })}
+          />
           {doc.status !== "pending" && (
             <section aria-labelledby={`areas-${doc.id}`} className="flex flex-col gap-2 rounded-card border border-hairline bg-surface px-5 py-4">
               <h3 id={`areas-${doc.id}`} className="text-caption font-bold tracking-wide text-muted uppercase">
@@ -267,20 +286,20 @@ export function DocumentPanel({
               </ul>
             </section>
           )}
-          {history && (
-            <p className="flex flex-wrap items-center gap-2 text-meta text-muted">
+          {history.map((h) => (
+            <p key={h.undo} className="flex flex-wrap items-center gap-2 text-meta text-muted">
               <span aria-hidden="true" className="size-2 rounded-full bg-success" />
-              {history.text}
+              {h.text}
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void act(() => api.undo(doc.id), "Rückgängig gemacht.", history.gone)}
+                onClick={() => void act(() => api.undo(doc.id), "Rückgängig gemacht.", h.gone)}
                 className="font-semibold text-pink-ink underline hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
               >
-                {history.undo}
+                {h.undo}
               </button>
             </p>
-          )}
+          ))}
           {details?.text && (
             <details className="uwu-disclosure rounded-card border border-hairline bg-surface px-5 py-3">
               <summary className="cursor-pointer font-semibold">Erkannter Text</summary>
@@ -312,14 +331,14 @@ export function DocumentPanel({
   );
 }
 
-function Note({ item }: { item: InboxItem }) {
+function Note({ item, onEdit }: { item: InboxItem; onEdit: () => void }) {
   const text = useItemText(item);
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
       <p className="min-w-56 flex-1">
         <b className="text-warning-ink">{ITEM_BADGE[item.kind]}</b> <span>{text}</span>
       </p>
-      <ItemActions item={item} inDoc />
+      <ItemActions item={item} onEdit={onEdit} />
     </div>
   );
 }

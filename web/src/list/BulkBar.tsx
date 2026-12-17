@@ -45,7 +45,7 @@ export function BulkBar({ docs, run, onClear }: { docs: api.Doc[]; run: BulkActi
   );
   return (
     <div
-      role="toolbar"
+      role="region"
       aria-label={`${n} ausgewählt`}
       className="flex flex-col gap-2.5 rounded-card bg-toast px-3.5 py-3 text-toast-ink shadow-[0_12px_32px_rgb(28_20_32/0.18)]"
     >

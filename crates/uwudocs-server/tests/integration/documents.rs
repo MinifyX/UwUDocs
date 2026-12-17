@@ -674,6 +674,8 @@ async fn export_puts_pdfs_and_pictures_into_one_pdf() {
     assert_eq!(lopdf::Document::load_mem(body).unwrap().get_pages().len(), 4, "2 + 1 pages and the picture");
 
     assert_eq!(call(&t, export(json!([stranger]))).await.0, StatusCode::NOT_FOUND);
+    call(&t, authed("DELETE", &format!("/api/documents/{b}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(call(&t, export(json!([b]))).await.0, StatusCode::NOT_FOUND, "nothing from the bin");
     assert_eq!(call(&t, export(json!([]))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(call(&t, export(json!(vec![a.clone(); 201]))).await.0, StatusCode::BAD_REQUEST);
 }

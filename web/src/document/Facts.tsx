@@ -63,11 +63,13 @@ export function Facts({
   details,
   editing,
   onEditing,
+  onSaved,
 }: {
   doc: api.Doc;
   details: api.Details | null;
   editing: boolean;
   onEditing: (on: boolean) => void;
+  onSaved: (fields: api.Fields) => void;
 }) {
   const w = useWorkspace();
   const [fields, setFields] = useState<api.Fields | null>(null);
@@ -91,8 +93,10 @@ export function Facts({
     if (!fields || cents === undefined) return;
     setBusy(true);
     try {
-      await api.saveFields(doc.id, { ...fields, total_cents: cents });
+      const saved = { ...fields, total_cents: cents };
+      await api.saveFields(doc.id, saved);
       touched.current.clear();
+      onSaved(saved);
       toasts.show("Gespeichert.", { tone: "success" });
       onEditing(false);
       w.changed();

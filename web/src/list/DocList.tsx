@@ -95,8 +95,9 @@ export function DocList({
     <section aria-label="Dokumente" className="flex min-h-0 flex-col gap-3" onKeyDown={keys}>
       <div className="flex items-baseline gap-3 px-1">
         <h1 className="min-w-0 flex-1 truncate text-[34px] leading-tight font-bold tracking-tight md:text-title">{title}</h1>
-        <span className="text-meta tabular-nums text-muted" aria-label={`${count} Dokumente`}>
+        <span className="text-meta tabular-nums text-muted">
           {count}
+          <span className="sr-only"> Dokumente</span>
         </span>
         {actions}
         <IconButton

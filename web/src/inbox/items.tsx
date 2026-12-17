@@ -91,8 +91,9 @@ export function FactChips({ doc }: { doc: api.Doc }) {
   );
 }
 
-/** The buttons for one entry. `inDoc`: shown in the open document, so "Öffnen" is left out. */
-export function ItemActions({ item, inDoc = false }: { item: InboxItem; inDoc?: boolean }) {
+/** The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so "Öffnen" is left out. */
+export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => void }) {
+  const inDoc = !!onEdit;
   const w = useWorkspace();
   const [busy, setBusy] = useState(false);
   const d = item.doc;
@@ -237,7 +238,7 @@ export function ItemActions({ item, inDoc = false }: { item: InboxItem; inDoc?: 
     case "check":
       buttons = (
         <>
-          <Button size="sm" variant="primary" onClick={() => w.open(d, true)}>
+          <Button size="sm" variant="primary" onClick={() => (onEdit ? onEdit() : w.open(d, true))}>
             Ergänzen
           </Button>
           {tick("Passt so")}
