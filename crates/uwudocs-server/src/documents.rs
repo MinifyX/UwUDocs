@@ -176,7 +176,12 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             crate::extract::Read { pages: vec![crate::extract::Page { text, ..Default::default() }], upright: None }
         })
     } else {
-        tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.read(&plain)).await.ok().flatten()
+        let read = || tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.read(&plain));
+        // A second try: under load a program can fail once on a page that reads fine.
+        match read().await.ok().flatten() {
+            Some(r) => Some(r),
+            None => read().await.ok().flatten(),
+        }
     };
     // Logged out or expired meanwhile: leave it, the next login picks it up again.
     if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, s)) {

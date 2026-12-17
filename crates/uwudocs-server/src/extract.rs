@@ -67,7 +67,7 @@ impl Extractor {
 }
 
 /// How a scanned page looks: brightness and contrast (0–255) and sharpness (mean edge strength).
-/// Contrast is paper (median) minus ink (darkest 0.5 %), so a sparse white page is not "faint".
+/// Contrast is paper (median) minus ink (darkest 0.1 %), so a sparse white page is not "faint".
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Looks {
     pub brightness: f32,
@@ -195,7 +195,7 @@ fn looks(pgm: &[u8]) -> Option<Looks> {
             })
             .unwrap_or(255) as f64
     };
-    let spread = percentile(0.5) - percentile(0.005);
+    let spread = percentile(0.5) - percentile(0.001);
     // Sharpness: mean absolute Laplacian over pixels that are part of an edge (ink), so blank
     // paper does not count as blurred.
     let (mut edges, mut count) = (0.0f64, 0u64);
@@ -343,9 +343,11 @@ impl Extractor {
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
     async fn run(&self, program: &str, args: &[&str], input: &[u8], limit: u64) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
+        // Why a program failed, without its output: the server must not leak what it reads.
+        let name = format!("{} {}", program.rsplit('/').next().unwrap_or(program), args.first().unwrap_or(&""));
         let mut cmd = tokio::process::Command::new(program);
         limit_memory(&mut cmd);
-        let mut child = cmd
+        let mut child = match cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -354,7 +356,13 @@ impl Extractor {
             // One thread per Tesseract run: the slots, not OpenMP, decide how much runs at once.
             .env("OMP_THREAD_LIMIT", "1")
             .spawn()
-            .ok()?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("{name}: cannot start: {e}");
+                return None;
+            }
+        };
         let mut stdin = child.stdin.take()?;
         let mut stdout = child.stdout.take()?;
         let work = async move {
@@ -364,15 +372,26 @@ impl Extractor {
             let mut out = Vec::new();
             let mut limited = (&mut stdout).take(limit);
             let (_, read) = tokio::join!(feed, limited.read_to_end(&mut out));
-            read.ok()?;
+            read.map_err(|e| format!("reading its output: {e}"))?;
             if out.len() as u64 >= limit {
                 // Cut off: the program would block writing the rest until the timeout.
                 let _ = child.start_kill();
-                return None;
+                return Err(format!("output over {limit} bytes"));
             }
-            child.wait().await.ok()?.success().then_some(out)
+            let status = child.wait().await.map_err(|e| e.to_string())?;
+            if status.success() { Ok(out) } else { Err(status.to_string()) }
         };
-        tokio::time::timeout(self.timeout, work).await.ok()?
+        match tokio::time::timeout(self.timeout, work).await {
+            Ok(Ok(out)) => Some(out),
+            Ok(Err(why)) => {
+                tracing::debug!("{name}: {why}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("{name}: took longer than {} s", self.timeout.as_secs());
+                None
+            }
+        }
     }
 }
 
