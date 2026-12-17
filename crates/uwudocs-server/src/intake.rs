@@ -177,7 +177,7 @@ async fn take_in_all(st: &AppState, s: &Arc<Session>) -> Result<(), ApiError> {
                     let content_type = if valid { head.content_type } else { "application/octet-stream".to_owned() };
                     // Shown, never trusted: anything outside the documented form is dropped, the file kept.
                     let source = head.source.filter(|x| uwudocs_core::wire::valid_source(x));
-                    let meta = Meta { filename: head.filename, content_type, source };
+                    let meta = Meta { filename: head.filename, content_type, source, ..Meta::default() };
                     if let Err(e) = store(st, s, meta, created_at, file).await {
                         tracing::error!("taking in agent file {id}: {e:?}");
                         skipped.insert(id);

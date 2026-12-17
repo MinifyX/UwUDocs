@@ -14,9 +14,38 @@ fn main() -> anyhow::Result<()> {
             anyhow::ensure!(out.starts_with("HTTP/1.0 200") || out.starts_with("HTTP/1.1 200"), "unhealthy");
             Ok(())
         }
+        // PDF changes in a process of their own; see `pdf`.
+        Some("pdf") => uwudocs_server::pdf::main(&std::env::args().skip(2).collect::<Vec<_>>()),
+        // Reads a file from stdin like the server does and prints what it found per page, without
+        // the text: for checking rotation and quality thresholds on real scans.
+        Some("inspect") => inspect(),
         None | Some("serve") => serve(&listen),
-        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health, pdf)"),
     }
+}
+
+#[tokio::main]
+async fn inspect() -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let ex = uwudocs_server::extract::Extractor::default();
+    let Some(read) = ex.read(&input).await else { anyhow::bail!("nothing readable") };
+    for (i, p) in read.pages.iter().enumerate() {
+        println!(
+            "Seite {}: {} Zeichen, OCR {}, Sicherheit {:?}, gedreht {}, {:?}",
+            i + 1,
+            p.text.chars().count(),
+            p.ocr,
+            p.confidence.map(|c| c.round()),
+            p.turned,
+            p.looks
+        );
+    }
+    let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
+    println!("Schnitte {:?}", uwudocs_recognize::pages::split_points(&texts));
+    println!("Qualität {:?}", uwudocs_server::extract::quality(&read.pages));
+    Ok(())
 }
 
 #[tokio::main]

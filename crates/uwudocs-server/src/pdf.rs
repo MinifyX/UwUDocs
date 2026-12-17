@@ -1,0 +1,193 @@
+//! Changing PDFs: turning pages, taking some pages out, putting two PDFs together. Runs as its
+//! own process (`uwudocs-server pdf …`, stdin to stdout, memory-limited like the OCR programs):
+//! a hostile PDF that makes the parser panic or eat memory takes down that run, not the server.
+
+use std::io::{Read, Write};
+
+use lopdf::{Document, Object, ObjectId};
+
+/// Attributes a page inherits from its page tree (PDF 32000 §7.7.3.4).
+const INHERITED: &[&[u8]] = &[b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+fn load(bytes: &[u8]) -> anyhow::Result<Document> {
+    let doc = Document::load_mem(bytes)?;
+    anyhow::ensure!(!doc.is_encrypted(), "encrypted PDF");
+    Ok(doc)
+}
+
+fn save(mut doc: Document) -> anyhow::Result<Vec<u8>> {
+    doc.prune_objects();
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(out)
+}
+
+/// The value of an inheritable attribute: on the page or the nearest ancestor.
+fn inherited(doc: &Document, page: ObjectId, key: &[u8]) -> Option<Object> {
+    let mut id = page;
+    for _ in 0..32 {
+        let dict = doc.get_dictionary(id).ok()?;
+        if let Ok(v) = dict.get(key) {
+            return Some(v.clone());
+        }
+        id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
+    }
+    None
+}
+
+/// Turns pages clockwise: `turns` holds (page number from 1, degrees).
+pub fn rotate(bytes: &[u8], turns: &[(u32, i64)]) -> anyhow::Result<Vec<u8>> {
+    let mut doc = load(bytes)?;
+    let pages = doc.get_pages();
+    for (n, deg) in turns {
+        let Some(&id) = pages.get(n) else { continue };
+        let now = inherited(&doc, id, b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0);
+        doc.get_dictionary_mut(id)?.set("Rotate", (now + deg).rem_euclid(360));
+    }
+    save(doc)
+}
+
+/// Only these pages (numbers from 1), in their order.
+pub fn keep(bytes: &[u8], wanted: &[u32]) -> anyhow::Result<Vec<u8>> {
+    let mut doc = load(bytes)?;
+    let all: Vec<u32> = doc.get_pages().keys().copied().collect();
+    anyhow::ensure!(wanted.iter().all(|w| all.contains(w)), "no such page");
+    let gone: Vec<u32> = all.into_iter().filter(|p| !wanted.contains(p)).collect();
+    doc.delete_pages(&gone);
+    save(doc)
+}
+
+/// The pages of `b` after those of `a`.
+pub fn append(a: &[u8], b: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut doc = load(a)?;
+    let mut other = load(b)?;
+    other.renumber_objects_with(doc.max_id + 1);
+    let root_pages = doc.catalog()?.get(b"Pages")?.as_reference()?;
+    let moved: Vec<ObjectId> = other.get_pages().values().copied().collect();
+    // Pages leave their tree: what they inherited from it goes onto them.
+    let mut fixed = Vec::new();
+    for &id in &moved {
+        let mut page = other.get_dictionary(id)?.clone();
+        for key in INHERITED {
+            if !page.has(key)
+                && let Some(v) = inherited(&other, id, key)
+            {
+                page.set(*key, v);
+            }
+        }
+        page.set("Parent", root_pages);
+        fixed.push((id, page));
+    }
+    doc.max_id = other.max_id;
+    for (id, obj) in std::mem::take(&mut other.objects) {
+        doc.objects.insert(id, obj);
+    }
+    for (id, page) in fixed {
+        doc.objects.insert(id, Object::Dictionary(page));
+    }
+    let tree = doc.get_dictionary_mut(root_pages)?;
+    let mut kids = tree.get(b"Kids")?.as_array()?.clone();
+    kids.extend(moved.iter().map(|id| Object::Reference(*id)));
+    let count = i64::try_from(doc.get_pages().len() + moved.len())?;
+    let tree = doc.get_dictionary_mut(root_pages)?;
+    tree.set("Kids", kids);
+    tree.set("Count", count);
+    save(doc)
+}
+
+pub fn page_count(bytes: &[u8]) -> anyhow::Result<usize> {
+    Ok(load(bytes)?.get_pages().len())
+}
+
+/// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of the first> | count`.
+pub fn main(args: &[String]) -> anyhow::Result<()> {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let nums = |s: &str| -> anyhow::Result<Vec<u32>> { s.split(',').map(|n| Ok(n.parse()?)).collect() };
+    let out = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("rotate"), Some(spec)) => {
+            let turns = spec
+                .split(',')
+                .map(|t| {
+                    let (p, d) = t.split_once(':').ok_or_else(|| anyhow::anyhow!("page:degrees"))?;
+                    Ok((p.parse()?, d.parse()?))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            rotate(&input, &turns)?
+        }
+        (Some("keep"), Some(spec)) => keep(&input, &nums(spec)?)?,
+        (Some("append"), Some(len)) => {
+            let len: usize = len.parse()?;
+            anyhow::ensure!(len <= input.len(), "length past the input");
+            append(&input[..len], &input[len..])?
+        }
+        (Some("count"), None) => page_count(&input)?.to_string().into_bytes(),
+        _ => anyhow::bail!("pdf rotate <page:deg,…> | keep <pages> | append <len> | count"),
+    };
+    std::io::stdout().write_all(&out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use lopdf::{Stream, dictionary};
+
+    /// A PDF with one page per text, each page's content naming it.
+    pub fn sample(texts: &[&str]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+        let kids: Vec<Object> = texts
+            .iter()
+            .map(|t| {
+                let content = format!("BT /F1 12 Tf 72 720 Td ({t}) Tj ET");
+                let c = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+                doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => c}).into()
+            })
+            .collect();
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => kids, "Count" => i64::try_from(texts.len()).unwrap(),
+                "Resources" => resources, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn texts(pdf: &[u8]) -> Vec<String> {
+        let doc = Document::load_mem(pdf).unwrap();
+        doc.get_pages()
+            .values()
+            .map(|&id| {
+                let c = doc.get_page_content(id);
+                String::from_utf8_lossy(&c).split('(').nth(1).unwrap().split(')').next().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keep_append_and_rotate() {
+        let pdf = sample(&["eins", "zwei", "drei"]);
+        assert_eq!(texts(&keep(&pdf, &[1, 3]).unwrap()), ["eins", "drei"]);
+        assert!(keep(&pdf, &[4]).is_err());
+        let both = append(&keep(&pdf, &[2]).unwrap(), &sample(&["vier"])).unwrap();
+        assert_eq!(texts(&both), ["zwei", "vier"]);
+        let doc = Document::load_mem(&both).unwrap();
+        // The appended page keeps what it inherited from its old tree.
+        let id = doc.get_pages()[&2];
+        assert!(inherited(&doc, id, b"MediaBox").is_some() && inherited(&doc, id, b"Resources").is_some());
+        let turned = rotate(&pdf, &[(2, 90), (3, -90)]).unwrap();
+        let doc = Document::load_mem(&turned).unwrap();
+        let rot = |n: u32| inherited(&doc, doc.get_pages()[&n], b"Rotate").and_then(|o| o.as_i64().ok());
+        assert_eq!((rot(1), rot(2), rot(3)), (None, Some(90), Some(270)));
+        assert_eq!(page_count(&pdf).unwrap(), 3);
+        assert!(load(b"no pdf").is_err());
+    }
+}

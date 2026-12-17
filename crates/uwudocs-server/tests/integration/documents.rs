@@ -27,16 +27,24 @@ fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
 const SCANNED: &str = "Praxis Dr. med. Erika Musterfrau\nRechnungsdatum: 03.11.2026\nPrivatrechnung nach GOÄ\nGesamtbetrag: 87,12 €\nZahlbar bis: 03.12.2026";
 
 fn setup() -> T {
+    setup_with("")
+}
+
+/// `layer`: what the stand-in pdftotext prints (pages ended by form feeds, like the real one).
+fn setup_with(layer: &str) -> T {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::open(&dir.path().join("data")).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    st.extractor = std::sync::Arc::new(uwudocs_server::extract::Extractor::with_programs(
+    let mut ex = uwudocs_server::extract::Extractor::with_programs(
         &fake_program(&bin, "tesseract", SCANNED),
-        &fake_program(&bin, "pdftotext", ""),
+        &fake_program(&bin, "pdftotext", layer),
         &fake_program(&bin, "pdftoppm", "PNG"),
-    ));
+    );
+    // PDF changes run in the real server binary, as in production.
+    ex.pdftool = env!("CARGO_BIN_EXE_uwudocs-server").into();
+    st.extractor = std::sync::Arc::new(ex);
     T { code: st.setup_code.clone(), app: app(st), data: dir.path().join("data"), _dir: dir }
 }
 
@@ -129,9 +137,97 @@ async fn upload_is_encrypted_on_disk_and_comes_back() {
     let (s, _) = call(&t, authed("GET", "/api/documents/..%2Fx", &token).body(Body::empty()).unwrap()).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
+    // Deleting puts it into the bin, from where it comes back or goes for good.
+    let get = |path: String| authed("GET", &path, &token).body(Body::empty()).unwrap();
     let (s, _) = call(&t, authed("DELETE", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap()).await;
     assert_eq!(s, StatusCode::OK);
+    let (_, b) = call(&t, get("/api/documents".into())).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().len(), 0);
+    let (_, b) = call(&t, get("/api/trash".into())).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["id"], id.as_str());
+    let restore = authed("POST", &format!("/api/documents/{id}/restore"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, restore).await.0, StatusCode::OK);
+    let (_, b) = call(&t, get("/api/documents".into())).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().len(), 1);
+    let purge = authed("DELETE", &format!("/api/trash/{id}"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, purge).await.0, StatusCode::CONFLICT, "only from the bin");
+    call(&t, authed("DELETE", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap()).await;
+    let purge = authed("DELETE", &format!("/api/trash/{id}"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, purge).await.0, StatusCode::OK);
     assert!(!t.data.join("blobs").join(&id).exists());
+}
+
+/// A real PDF with one page per text.
+fn pdf(texts: &[&str]) -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let kids: Vec<Object> = texts
+        .iter()
+        .map(|t| {
+            let c = doc.add_object(Stream::new(dictionary! {}, format!("BT ({t}) Tj ET").into_bytes()));
+            doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => c}).into()
+        })
+        .collect();
+    let count = i64::try_from(kids.len()).unwrap();
+    let mediabox = vec![0.into(), 0.into(), 595.into(), 842.into()];
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => count, "MediaBox" => mediabox}),
+    );
+    let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+async fn list(t: &T, token: &str, path: &str) -> Vec<Value> {
+    let (_, b) = call(t, authed("GET", path, token).body(Body::empty()).unwrap()).await;
+    serde_json::from_slice::<Value>(&b).unwrap()["documents"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_pile_is_split_into_its_letters_and_back() {
+    let a = "Beispiel GmbH · Musterweg 1 · 12345 Musterstadt\nRechnung\nDatum: 03.11.2026\nSehr geehrte Damen und Herren,\nanbei die Rechnung.\nMit freundlichen Grüßen";
+    let b = "Muster Versicherung AG · Postfach 1 · 54321 Beispielstadt\nBeitragsmitteilung\nDatum: 12.12.2026\nSehr geehrter Herr Muster,\nIhr Beitrag ändert sich ab Januar.";
+    let t = setup_with(&format!("{a}\x0c{b}\x0c").replace("\\n", "\n"));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token)
+        .header("x-filename", "Stapel.pdf")
+        .header("content-type", "application/pdf")
+        .body(Body::from(pdf(&["A", "B"])))
+        .unwrap();
+    let (_, body) = call(&t, req).await;
+    let pile = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    processed(&t, &token, &pile).await;
+    let mut docs = Vec::new();
+    for _ in 0..500 {
+        docs = list(&t, &token, "/api/documents").await;
+        if docs.len() == 2 && docs.iter().all(|d| d["status"] != "pending") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut names: Vec<&str> = docs.iter().map(|d| d["filename"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Stapel (Teil 1 von 2).pdf", "Stapel (Teil 2 von 2).pdf"]);
+    assert!(docs.iter().all(|d| d["split_from"] == pile.as_str()));
+    // (Blank pages are left out: see `pages::split_points`; the stand-in OCR reads text on any.)
+    let part = docs[0]["id"].as_str().unwrap();
+    let (_, file) =
+        call(&t, authed("GET", &format!("/api/documents/{part}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(lopdf::Document::load_mem(&file).unwrap().get_pages().len(), 1);
+    assert_eq!(list(&t, &token, "/api/trash").await[0]["id"], pile.as_str());
+    // Undo from a part: the pile comes back, the parts go to the bin.
+    let undo = authed("POST", &format!("/api/documents/{part}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+    let docs = list(&t, &token, "/api/documents").await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["id"], pile.as_str());
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 2);
 }
 
 #[tokio::test]

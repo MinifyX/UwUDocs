@@ -53,6 +53,11 @@ const MIGRATIONS: &[&str] = &[
     );",
     // 6: PDFs with bytes before their header and the like are read now: try unreadable ones again.
     "UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
+    // 7: the bin (kept 30 days), how far scan preparation got (see `documents::PREPARED`), and
+    // the person's cars, sealed with the data key.
+    "ALTER TABLE documents ADD COLUMN trashed_at INTEGER;
+    ALTER TABLE documents ADD COLUMN prepared INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN vehicles BLOB;",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

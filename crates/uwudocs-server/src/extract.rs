@@ -1,28 +1,37 @@
 //! Getting the text out of a document: the text layer of a PDF (pdftotext), or OCR with
-//! Tesseract for pictures and scanned PDFs (pages drawn with pdftoppm). Every program gets the
-//! document on stdin and writes to stdout: no plaintext ever touches the disk. Mails (.eml) are
-//! read in process.
+//! Tesseract for pictures and scanned pages (drawn with pdftoppm). Every page is also checked for
+//! its orientation (Tesseract OSD); pages lying wrong are turned in the PDF itself (`pdf`). Scanned
+//! pages get a quality check: how sure the OCR was, how dark, faint or blurred the page is. Every
+//! program gets its input on stdin and writes to stdout: no plaintext ever touches the disk. Mails
+//! (.eml) are read in process.
 
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 /// Programs running at the same time on the whole server.
 const AT_ONCE: usize = 2;
-/// Scanned PDFs: only the first pages are read.
-const MAX_PAGES: u32 = 20;
+/// Only the first pages are read.
+pub const MAX_PAGES: u32 = 20;
+/// Output of a text program, and of a picture or PDF program.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+const MAX_PICTURE: u64 = 64 * 1024 * 1024;
 /// Address space per program: a picture that unpacks to gigabytes makes it fail, not the server.
 const MAX_MEMORY: u64 = 1024 * 1024 * 1024;
-/// A PDF whose text layer has fewer letters and digits than this counts as scanned.
+/// A page whose text layer has fewer letters and digits than this counts as scanned.
 const MIN_TEXT_CHARS: usize = 40;
+/// Tesseract's orientation confidence below which a page is left as it lies.
+const MIN_TURN_CONFIDENCE: f32 = 2.0;
 
 pub struct Extractor {
     pub tesseract: String,
     pub pdftotext: String,
     pub pdftoppm: String,
+    /// The program that changes PDFs: this server's own binary, `pdf` subcommand.
+    pub pdftool: String,
     pub languages: String,
     pub timeout: Duration,
     running: Semaphore,
@@ -31,10 +40,12 @@ pub struct Extractor {
 impl Default for Extractor {
     fn default() -> Self {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
+        let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Self {
             tesseract: env("UWUDOCS_TESSERACT", "tesseract"),
             pdftotext: env("UWUDOCS_PDFTOTEXT", "pdftotext"),
             pdftoppm: env("UWUDOCS_PDFTOPPM", "pdftoppm"),
+            pdftool: env("UWUDOCS_PDFTOOL", &me),
             languages: env("UWUDOCS_OCR_LANGUAGES", "deu+eng"),
             timeout: Duration::from_secs(60),
             running: Semaphore::new(AT_ONCE),
@@ -55,8 +66,42 @@ impl Extractor {
     }
 }
 
+/// How a scanned page looks: brightness and contrast (0–255) and sharpness (mean edge strength).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Looks {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub sharpness: f32,
+}
+
+/// One page as read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Page {
+    pub text: String,
+    /// Read by OCR: a scan or a photo.
+    pub ocr: bool,
+    /// Tesseract's mean word confidence, 0–100.
+    pub confidence: Option<f32>,
+    pub looks: Option<Looks>,
+    /// Degrees it lay turned clockwise; the PDF has it upright now, a picture only in the viewer.
+    pub turned: i64,
+}
+
+pub struct Read {
+    pub pages: Vec<Page>,
+    /// The PDF with every page upright, when some were not.
+    pub upright: Option<Vec<u8>>,
+}
+
+impl Read {
+    /// All pages, separated by form feeds like pdftotext does.
+    pub fn text(&self) -> String {
+        self.pages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\x0c")
+    }
+}
+
 /// Readers accept the header anywhere in the first KiB, and some banks' PDFs put bytes before it.
-fn is_pdf(bytes: &[u8]) -> bool {
+pub fn is_pdf(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
@@ -74,28 +119,125 @@ fn letters(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
+/// Tesseract's TSV: words with their line and confidence, put back into lines and paragraphs.
+/// None when it is no TSV.
+fn from_tsv(tsv: &str) -> Option<(String, Option<f32>)> {
+    let mut rows = tsv.lines();
+    if !rows.next()?.starts_with("level\t") {
+        return None;
+    }
+    let (mut text, mut line, mut weight, mut sum) = (String::new(), None, 0.0f32, 0.0f32);
+    for row in rows {
+        let c: Vec<&str> = row.split('\t').collect();
+        if c.len() < 12 || c[0] != "5" || c[11].trim().is_empty() {
+            continue;
+        }
+        let here = (c[2], c[3], c[4]);
+        match line {
+            Some((b, _, _)) if b != here.0 => text.push_str("\n\n"),
+            Some(l) if l != here => text.push('\n'),
+            Some(_) => text.push(' '),
+            None => {}
+        }
+        line = Some(here);
+        text.push_str(c[11]);
+        if let Ok(conf) = c[10].parse::<f32>()
+            && conf >= 0.0
+        {
+            let w = c[11].chars().count() as f32;
+            weight += w;
+            sum += conf * w;
+        }
+    }
+    Some((text, (weight > 0.0).then(|| sum / weight)))
+}
+
+/// Brightness, contrast and sharpness of a binary PGM (what `pdftoppm -gray` writes).
+fn looks(pgm: &[u8]) -> Option<Looks> {
+    // Header: "P5", width, height, maxval, each after whitespace (and maybe comments), then one byte.
+    let mut fields = Vec::new();
+    let mut i = 2;
+    if !pgm.starts_with(b"P5") {
+        return None;
+    }
+    while fields.len() < 3 {
+        while pgm.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        if pgm[i] == b'#' {
+            while *pgm.get(i)? != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while pgm.get(i)?.is_ascii_digit() {
+            i += 1;
+        }
+        fields.push(std::str::from_utf8(&pgm[start..i]).ok()?.parse::<usize>().ok()?);
+    }
+    let (w, h, max) = (fields[0], fields[1], fields[2]);
+    let px = pgm.get(i + 1..i + 1 + w.checked_mul(h)?)?;
+    if max == 0 || max > 255 || w < 3 || h < 3 {
+        return None;
+    }
+    let n = px.len() as f64;
+    let mean = px.iter().map(|&p| f64::from(p)).sum::<f64>() / n;
+    let var = px.iter().map(|&p| (f64::from(p) - mean).powi(2)).sum::<f64>() / n;
+    // Sharpness: mean absolute Laplacian over pixels that are part of an edge (ink), so blank
+    // paper does not count as blurred.
+    let (mut edges, mut count) = (0.0f64, 0u64);
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let at = |dx: usize, dy: usize| f64::from(px[(y + dy - 1) * w + x + dx - 1]);
+            let lap = (4.0 * at(1, 1) - at(0, 1) - at(2, 1) - at(1, 0) - at(1, 2)).abs();
+            if lap > 8.0 {
+                edges += lap;
+                count += 1;
+            }
+        }
+    }
+    let scale = 255.0 / max as f64;
+    Some(Looks {
+        brightness: (mean * scale) as f32,
+        contrast: (var.sqrt() * scale) as f32,
+        sharpness: if count == 0 { 0.0 } else { (edges / count as f64 * scale) as f32 },
+    })
+}
+
+/// Tesseract's OSD: how far to turn the picture clockwise to stand it upright.
+fn turn_from_osd(osd: &str) -> Option<i64> {
+    let value = |key: &str| osd.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
+    let rotate: i64 = value("Rotate:")?.parse().ok()?;
+    let confidence: f32 = value("Orientation confidence:")?.parse().ok()?;
+    (confidence >= MIN_TURN_CONFIDENCE && matches!(rotate, 90 | 180 | 270)).then_some(rotate)
+}
+
 impl Extractor {
     /// The document's text, or `None` when it is no kind this can read or every program failed.
     pub async fn text(&self, bytes: &[u8]) -> Option<String> {
+        self.read(bytes).await.map(|r| r.text())
+    }
+
+    /// The document page by page, or `None` when it is no kind this can read or nothing came out.
+    pub async fn read(&self, bytes: &[u8]) -> Option<Read> {
         if is_pdf(bytes) {
-            let layer = self.run(&self.pdftotext, &["-layout", "-enc", "UTF-8", "-", "-"], bytes).await;
-            let layer = layer.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-            if letters(&layer) >= MIN_TEXT_CHARS {
-                return Some(layer);
-            }
-            let text = self.ocr_pdf(bytes).await.or(Some(layer).filter(|l| !l.trim().is_empty()));
-            if text.is_none() {
+            let read = self.read_pdf(bytes).await;
+            if read.is_none() {
                 // Only the reason, never content: the server must not leak what it reads.
                 tracing::warn!("PDF without text: no text layer and OCR failed (encrypted, damaged or too slow?)");
             }
-            return text;
+            return read;
         }
         if is_picture(bytes) {
-            let text = self.ocr(bytes).await;
-            if text.is_none() {
+            let mut page = Page { ocr: true, turned: self.orientation(bytes).await.unwrap_or(0), ..Page::default() };
+            // shortcut: pictures are not decoded here, so no brightness/sharpness check; OCR's own
+            // orientation detection (psm 1) reads them even when they lie turned.
+            if !self.ocr_into(bytes, &mut page).await {
                 tracing::warn!("picture without text: OCR failed or took too long");
+                return None;
             }
-            return text;
+            return Some(Read { pages: vec![page], upright: None });
         }
         // Plain text and the like: taken as it is when it is valid UTF-8.
         let text = std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(str::to_owned);
@@ -103,31 +245,91 @@ impl Extractor {
             let head: String = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
             tracing::warn!("unknown file type, starts with {head}");
         }
-        text
+        Some(Read { pages: vec![Page { text: text?, ..Page::default() }], upright: None })
     }
 
-    async fn ocr(&self, picture: &[u8]) -> Option<String> {
-        let out = self.run(&self.tesseract, &["stdin", "stdout", "-l", &self.languages], picture).await?;
-        Some(String::from_utf8_lossy(&out).into_owned())
-    }
-
-    async fn ocr_pdf(&self, pdf: &[u8]) -> Option<String> {
+    async fn read_pdf(&self, pdf: &[u8]) -> Option<Read> {
+        let layer = self.run(&self.pdftotext, &["-layout", "-enc", "UTF-8", "-", "-"], pdf, MAX_OUTPUT).await;
+        let layer = layer.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        // pdftotext ends every page with a form feed.
+        let mut layers: Vec<&str> = layer.split('\x0c').collect();
+        if layers.last().is_some_and(|l| l.trim().is_empty()) && layers.len() > 1 {
+            layers.pop();
+        }
+        let known = !layer.is_empty();
         let mut pages = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let p = page.to_string();
-            // -scale-to bounds the picture however large the page claims to be.
-            let args = ["-r", "200", "-scale-to", "3500", "-gray", "-png", "-f", &p, "-l", &p, "-singlefile", "-"];
+        let mut turns = Vec::new();
+        for n in 1..=MAX_PAGES {
+            let layer_n = layers.get(n as usize - 1).copied();
+            if known && layer_n.is_none() {
+                break;
+            }
+            let scanned = layer_n.is_none_or(|l| letters(l) < MIN_TEXT_CHARS || uwudocs_recognize::pages::garbled(l));
+            let mut page = Page { text: layer_n.unwrap_or_default().to_owned(), ocr: scanned, ..Page::default() };
             // pdftoppm fails for a page past the end: that is where the document stops.
-            let Some(png) = self.run(&self.pdftoppm, &args, pdf).await.filter(|b| !b.is_empty()) else { break };
-            if let Some(text) = self.ocr(&png).await {
-                pages.push(text);
+            let Some(pgm) = self.render(pdf, n).await else {
+                if layer_n.is_none() {
+                    break;
+                }
+                pages.push(page);
+                continue;
+            };
+            page.turned = self.orientation(&pgm).await.unwrap_or(0);
+            if page.turned != 0 {
+                turns.push(format!("{n}:{}", page.turned));
+            } else if scanned {
+                self.ocr_into(&pgm, &mut page).await;
+            }
+            pages.push(page);
+        }
+        let upright = if turns.is_empty() { None } else { self.pdf(&["rotate", &turns.join(",")], pdf).await };
+        // Turned scans are read from the upright PDF (or turned by OCR itself when that failed).
+        for (i, page) in pages.iter_mut().enumerate() {
+            if page.turned != 0 && page.ocr {
+                let n = u32::try_from(i + 1).ok()?;
+                if let Some(pgm) = self.render(upright.as_deref().unwrap_or(pdf), n).await {
+                    self.ocr_into(&pgm, page).await;
+                }
             }
         }
-        (!pages.is_empty()).then(|| pages.join("\n\x0c"))
+        pages.iter().any(|p| !p.text.trim().is_empty()).then_some(Read { pages, upright })
+    }
+
+    /// One page as a gray picture (PGM).
+    async fn render(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
+        let p = n.to_string();
+        // -scale-to bounds the picture however large the page claims to be.
+        let args = ["-r", "200", "-scale-to", "3500", "-gray", "-f", &p, "-l", &p, "-singlefile", "-"];
+        self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
+    }
+
+    async fn orientation(&self, picture: &[u8]) -> Option<i64> {
+        let out =
+            self.run(&self.tesseract, &["stdin", "stdout", "--psm", "0", "-l", "osd"], picture, MAX_OUTPUT).await?;
+        turn_from_osd(&String::from_utf8_lossy(&out))
+    }
+
+    /// Reads the page by OCR; false when that failed.
+    async fn ocr_into(&self, picture: &[u8], page: &mut Page) -> bool {
+        let args = ["stdin", "stdout", "--psm", "1", "-l", &self.languages, "tsv"];
+        let Some(out) = self.run(&self.tesseract, &args, picture, MAX_OUTPUT).await else { return false };
+        let out = String::from_utf8_lossy(&out);
+        let (text, confidence) = from_tsv(&out).unwrap_or_else(|| (out.into_owned(), None));
+        page.text = text;
+        page.confidence = confidence;
+        page.looks = looks(picture);
+        page.ocr = true;
+        true
+    }
+
+    /// Runs `pdf <args>` (see `crate::pdf`) on `input`.
+    pub async fn pdf(&self, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+        let args: Vec<&str> = std::iter::once("pdf").chain(args.iter().copied()).collect();
+        self.run(&self.pdftool, &args, input, MAX_PICTURE).await.filter(|b| !b.is_empty())
     }
 
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
-    async fn run(&self, program: &str, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+    async fn run(&self, program: &str, args: &[&str], input: &[u8], limit: u64) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
         let mut cmd = tokio::process::Command::new(program);
         limit_memory(&mut cmd);
@@ -148,10 +350,10 @@ impl Extractor {
                 let _ = stdin.write_all(input).await;
             };
             let mut out = Vec::new();
-            let mut limited = (&mut stdout).take(MAX_OUTPUT);
+            let mut limited = (&mut stdout).take(limit);
             let (_, read) = tokio::join!(feed, limited.read_to_end(&mut out));
             read.ok()?;
-            if out.len() as u64 >= MAX_OUTPUT {
+            if out.len() as u64 >= limit {
                 // Cut off: the program would block writing the rest until the timeout.
                 let _ = child.start_kill();
                 return None;
@@ -160,6 +362,35 @@ impl Extractor {
         };
         tokio::time::timeout(self.timeout, work).await.ok()?
     }
+}
+
+/// What makes a scan hard to read, per page, in words for the person. Empty when all is well.
+pub fn quality(pages: &[Page]) -> Vec<String> {
+    let mut out = Vec::new();
+    let several = pages.len() > 1;
+    for (i, p) in pages.iter().enumerate().filter(|(_, p)| p.ocr && !uwudocs_recognize::pages::blank(&p.text)) {
+        let mut why = Vec::new();
+        if let Some(c) = p.confidence
+            && c < 70.0
+        {
+            why.push(format!("Text schwer lesbar (OCR-Sicherheit {c:.0} %)"));
+        }
+        if let Some(l) = p.looks {
+            if l.brightness < 90.0 {
+                why.push("sehr dunkel".to_owned());
+            }
+            if l.contrast < 30.0 {
+                why.push("blass, wenig Kontrast".to_owned());
+            }
+            if l.sharpness > 0.0 && l.sharpness < 25.0 {
+                why.push("unscharf".to_owned());
+            }
+        }
+        if !why.is_empty() {
+            out.push(if several { format!("Seite {}: {}", i + 1, why.join(", ")) } else { why.join(", ") });
+        }
+    }
+    out
 }
 
 /// A mail's text for recognition and search: sender, recipients, date and subject as lines, then
@@ -211,7 +442,30 @@ fn limit_memory(_: &mut tokio::process::Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::is_pdf;
+    use super::*;
+
+    #[test]
+    fn tsv_osd_and_looks() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t0\t0\t9\t9\t90\tSehr\n5\t1\t1\t1\t1\t2\t0\t0\t9\t9\t50\tgeehrte\n\
+                   5\t1\t1\t1\t2\t1\t0\t0\t9\t9\t-1\t \n5\t1\t2\t1\t1\t1\t0\t0\t9\t9\t80\tGruss\n";
+        let (text, conf) = from_tsv(tsv).unwrap();
+        assert_eq!(text, "Sehr geehrte\n\nGruss");
+        assert!((conf.unwrap() - (90.0 * 4.0 + 50.0 * 7.0 + 80.0 * 5.0) / 16.0).abs() < 0.01);
+        assert!(from_tsv("Praxis Dr. Muster").is_none());
+        let osd = "Page number: 0\nOrientation in degrees: 180\nRotate: 180\nOrientation confidence: 12.5\n";
+        assert_eq!(turn_from_osd(osd), Some(180));
+        assert_eq!(turn_from_osd(&osd.replace("12.5", "0.4")), None);
+        // White page with one black bar: bright, sharp edges.
+        let (w, h) = (20usize, 10usize);
+        let mut pgm = format!("P5\n# c\n{w} {h}\n255\n").into_bytes();
+        pgm.extend((0..w * h).map(|i| if (i % w) < 4 { 0 } else { 255 }));
+        let l = looks(&pgm).unwrap();
+        assert!(l.brightness > 150.0 && l.contrast > 50.0 && l.sharpness > 100.0, "{l:?}");
+        assert!(looks(b"P5\n99999 99999\n255\n").is_none());
+        let bad = Page { ocr: true, text: "x".repeat(50), confidence: Some(41.0), ..Page::default() };
+        assert_eq!(quality(&[bad]), ["Text schwer lesbar (OCR-Sicherheit 41 %)"]);
+    }
 
     #[test]
     fn pdf_header_may_come_late() {
