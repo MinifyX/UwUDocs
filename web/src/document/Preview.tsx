@@ -99,7 +99,7 @@ function Thumbs({ doc, page, hit, onPage }: { doc: api.Doc; page: number; hit: n
 /** On touch screens: the pages as pictures to swipe through, and the PDF in the phone's own viewer. */
 function PagePictures({ doc, url }: { doc: api.Doc; url: string }) {
   const pages = range(doc.pages);
-  const pics = usePagePictures(doc.id, pages);
+  const pics = usePagePictures(doc.id, pages, true);
   // A search hit starts on its page, once; after that the person swipes.
   const shownHit = useRef(false);
   const toHit = (e: HTMLLIElement | null) => {
@@ -109,7 +109,6 @@ function PagePictures({ doc, url }: { doc: api.Doc; url: string }) {
   };
   return (
     <div className="flex flex-col gap-3">
-      {/* shortcut: page pictures come at thumbnail size (320px); ask the server for reading size once it offers one. */}
       <Button icon={ICONS.openExternal} onClick={() => window.open(url, "_blank", "noopener")} className="self-start">
         PDF öffnen
       </Button>

@@ -258,8 +258,8 @@ export const merge = (id: string) => json<{ id: string }>("POST", `/api/document
 export const split = (id: string, at?: number[]) =>
   json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
 /** Page `n` of a PDF as a small JPEG, as an object URL the caller revokes. */
-export const pagePicture = async (id: string, n: number) =>
-  URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
+export const pagePicture = async (id: string, n: number, large = false) =>
+  URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}${large ? "?large=true" : ""}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
 export interface Immich {
   url: string | null;

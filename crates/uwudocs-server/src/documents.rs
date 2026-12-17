@@ -1610,11 +1610,18 @@ pub async fn split_document(
     Ok(Json(json!({ "ids": ids })))
 }
 
-/// Page `n` of a PDF as a small JPEG, for choosing where to split.
+#[derive(Deserialize)]
+pub struct PageSize {
+    #[serde(default)]
+    large: bool,
+}
+
+/// Page `n` of a PDF as a JPEG: small for choosing where to split, `?large=true` for reading.
 pub async fn page_picture(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path((id, n)): Path<(String, u32)>,
+    axum::extract::Query(size): axum::extract::Query<PageSize>,
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
     owned_meta(&st, s.user_id, &id)?;
@@ -1622,7 +1629,7 @@ pub async fn page_picture(
     if !crate::extract::is_pdf(&pdf) || n == 0 {
         return Err(ApiError::NotFound);
     }
-    let jpeg = st.extractor.thumbnail(&pdf, n).await.ok_or(ApiError::NotFound)?;
+    let jpeg = st.extractor.thumbnail(&pdf, n, size.large).await.ok_or(ApiError::NotFound)?;
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg))
 }
 

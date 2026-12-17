@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import * as api from "../api";
 
-/** Pictures of these pages of a PDF, loaded one after the other (each is a decrypt and a render on the server). */
-export function usePagePictures(id: string, pages: readonly number[]) {
+/** Pictures of these pages of a PDF, loaded one after the other (each is a decrypt and a render on the server);
+ * `large` at reading size for phones. */
+export function usePagePictures(id: string, pages: readonly number[], large = false) {
   const [pics, setPics] = useState<Record<number, string>>({});
   const key = pages.join(",");
   useEffect(() => {
@@ -11,7 +12,7 @@ export function usePagePictures(id: string, pages: readonly number[]) {
     void (async () => {
       for (const n of key.split(",").map(Number)) {
         if (!live || !n) break;
-        const url = await api.pagePicture(id, n).catch(() => null);
+        const url = await api.pagePicture(id, n, large).catch(() => null);
         if (!url) continue;
         // Gone meanwhile: nobody will revoke it later.
         if (!live) {
@@ -26,7 +27,7 @@ export function usePagePictures(id: string, pages: readonly number[]) {
       live = false;
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [id, key]);
+  }, [id, key, large]);
   return pics;
 }
 

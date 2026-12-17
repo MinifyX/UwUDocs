@@ -10,13 +10,14 @@
   - Verträge zeigen „kündbar bis“, wichtige Papiere lassen sich markieren und als Notfallmappe (eine PDF) exportieren, Fahrzeugakte mit Fristen und Kosten nach Art.
   - UwUSuite Design 2.6.0. `pnpm dev:mock` zeigt die Oberfläche ohne Server mit erfundenen Daten.
   - Überfällige Rechnungen (bis 60 Tage, nicht als bezahlt abgehakt) bleiben im Eingang, in den Fristen und in der Liste als „überfällig seit …“.
-  - Handy: PDFs als Seitenbilder untereinander mit „PDF öffnen“, Tippen auf eine Zeile wählt im Auswahlmodus aus, größere Tippflächen, kein Hineinzoomen in Eingabefelder, Querformat neben der Notch, Upload-Fehler als Meldung.
+  - Handy: PDFs als Seitenbilder untereinander mit „PDF öffnen“, Tippen auf eine Zeile wählt im Auswahlmodus aus, größere Tippflächen, kein Hineinzoomen in Eingabefelder, Querformat neben der Notch, Upload-Fehler als Meldung. Die Seitenbilder kommen in Lesegröße (1200 px, `GET /api/documents/{id}/pages/{n}?large=true`).
   - Große Ablagen: die Liste rechnet und zeichnet nur noch, was sich geändert hat; solange Dokumente gelesen werden, fragt die Seite seltener nach und nicht im Hintergrund-Tab.
 
 - Verträge „kündbar bis“: Aus Laufzeit bzw. Vertragsende und Kündigungsfrist („Laufzeit bis 31.12.2027“, „Kündigungsfrist 3 Monate“, „zum Ende des Kalenderjahres“, „verlängert sich um 12 Monate“) berechnet UwUDocs den letzten Tag, an dem die Kündigung ankommen muss. Verlängert sich ein Vertrag, gilt die nächste Frist nach dem Briefdatum. Das Feld lässt sich wie das Fälligkeitsdatum von Hand ändern. Bestehende Dokumente werden beim nächsten Anmelden neu erkannt.
 - Wichtige Papiere: Urkunden, Zeugnisse, Ausweise und Pässe, Rentenbescheide, Testament und Vollmachten werden als „wichtig“ markiert. Die Markierung lässt sich von Hand an- und abschalten, die Handwahl bleibt. Gespeichert wird sie verschlüsselt im Dokument, ohne Migration.
 - Export: Mehrere Dokumente als eine PDF, in der gewählten Reihenfolge. PDFs und JPEG-Bilder kommen hinein, andere Dateien werden übersprungen.
 - Server: Ein Export wartet nicht mehr auf laufende Texterkennung (eigener Platz, ein zweiter gleichzeitiger Export bekommt 503). Die Dokumentliste und der Papierkorb werden in Blöcken statt mit einer Abfrage pro Dokument gelesen.
+- Einsortieren in Bereiche und das Erkennen von Doppelten laufen noch einmal, wenn sich das Dokument währenddessen geändert hat; vorher blieb ein neues Dokument manchmal ohne Bereich.
 - Sicherheit: Der Body einer versiegelten Anfrage muss innerhalb von 30 s plus 1 s je MiB ankommen (sonst 408), und eine Adresse (IPv6: /64) belegt höchstens 3/8 des Speicherbudgets. Hängende Verbindungen können so nicht mehr alle Anfragen samt Login mit 503 aussperren.
 - Suche: Treffer nennen die erste Seite, auf der das Gesuchte steht.
 - API: `PUT /api/documents/{id}/important` (`{"important": bool}`), `POST /api/export` (`{"ids": [...]}`, höchstens 200, Antwort PDF mit `x-skipped`), Dokumente liefern `important`, `fields.cancel_by`, Suchtreffer `page`.
