@@ -609,9 +609,11 @@ fn sort_blocking(st: &AppState, s: &Session) {
             "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND extracted = ?3",
             rusqlite::params![sealed, id, old],
         );
-        if let Err(e) = res {
-            tracing::error!("sorting into areas: {e}");
-            return;
+        match res {
+            // Changed meanwhile (e.g. by the review run): sort once more on the fresh value.
+            Ok(0) => _ = start_job(st, ("sort", s.user_id)),
+            Ok(_) => {}
+            Err(e) => return tracing::error!("sorting into areas: {e}"),
         }
     }
 }
