@@ -377,7 +377,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       const { pdf, skipped } = await api.exportPdf(ids);
       saveBlob(pdf, name);
       toasts.show(
-        skipped ? `Exportiert. ${skipped} ${skipped === 1 ? "Datei ist" : "Dateien sind"} weder PDF noch JPEG und fehlen darin.` : "Exportiert.",
+        skipped ? `Exportiert. ${skipped} ${skipped === 1 ? "Datei fehlt" : "Dateien fehlen"} darin (kein PDF oder JPEG, oder nicht mehr vorhanden).` : "Exportiert.",
         { tone: skipped ? "info" : "success" },
       );
       if (docs.length > 200) toasts.show("Nur die ersten 200 Dokumente sind in der PDF.", { tone: "info" });
@@ -387,10 +387,11 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   }
 
   /** One call per document; stops at the first error and loads again either way. */
-  async function each(docs: api.Doc[], call: (d: api.Doc) => Promise<unknown>, done: string) {
+  async function each(docs: api.Doc[], call: (d: api.Doc) => Promise<unknown>, done: string, after?: () => void) {
     try {
       for (const d of docs) await call(d);
       toasts.show(done, { tone: "success" });
+      after?.();
     } catch (e) {
       fail(e);
     } finally {
@@ -409,11 +410,11 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       each(picked, async (d) => api.saveFields(d.id, { ...(await api.details(d.id)).fields, kind }), `${n(picked.length)}: ${KINDS[kind]}.`),
     important: (on) => each(picked, (d) => api.setImportant(d.id, on), on ? "Als wichtig markiert." : "Nicht mehr wichtig."),
     export: () => exportDocs(picked, "UwUDocs-Auswahl.pdf"),
-    remove: async () => {
-      await each(picked, (d) => api.remove(d.id), `${n(picked.length)} in den Papierkorb gelegt.`);
-      if (open && selection.ids.has(open.doc.id)) setOpen(null);
-      setSelection(NO_SELECTION);
-    },
+    remove: () =>
+      each(picked, (d) => api.remove(d.id), `${n(picked.length)} in den Papierkorb gelegt.`, () => {
+        if (open && picked.some((d) => d.id === open.doc.id)) setOpen(null);
+        setSelection(NO_SELECTION);
+      }),
   };
   const assign = (area: string, ids: string[]) => {
     const docs = (all ?? []).filter((d) => ids.includes(d.id) && !d.areas.includes(area));

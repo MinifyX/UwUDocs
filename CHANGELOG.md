@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (18.12.2026)
 
 - Neue Oberfläche:
   - Seitenleiste (Eingang, Fristen, Alle, Wichtige Papiere, Fahrzeuge, Arten, Bereiche, Verbindungen), Liste und Dokument nebeneinander; am Handy eine Spalte mit Leiste unten.

@@ -1585,6 +1585,9 @@ pub async fn split_document(
     let mut at = body.map(|b| b.0.at).filter(|a| !a.is_empty()).unwrap_or_else(|| ex.split_at.clone());
     at.sort_unstable();
     at.dedup();
+    if at.len() > 200 {
+        return Err(ApiError::BadRequest("at: at most 200 cuts"));
+    }
     let pdf = plaintext(&st, &s, &id).await?;
     if !crate::extract::is_pdf(&pdf) {
         return Err(ApiError::Conflict("only PDFs can be split"));

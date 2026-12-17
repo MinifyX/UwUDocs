@@ -149,7 +149,7 @@ pub(super) fn cancel_by(text: &str, written: Option<&str>) -> Option<String> {
 /// the document, where its heading is.
 static IMPORTANT: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)(\w*urkunde\b|\w*zeugnis\b|personalausweis|reisepass|aufenthalts(?:titel|erlaubnis)|führerschein|rentenbescheid|bescheid\s+über\s+ihre\s+rente|\btestament\b|\b(?:vorsorge|general|betreuungs)?vollmacht\b|patientenverfügung|betreuungsverfügung)",
+        r"(?i)(\w*urkunde\b|\b(?:arbeits|zwischen|schul|abschluss|abitur|prüfungs|ausbildungs|hochschul|führungs)?zeugnis(?:se)?\b|personalausweis|reisepass|aufenthalts(?:titel|erlaubnis)|führerschein|rentenbescheid|bescheid\s+über\s+ihre\s+rente|\btestament\b|\b(?:vorsorge|general|betreuungs)?vollmacht\b|patientenverfügung|betreuungsverfügung)",
     )
 });
 
@@ -235,6 +235,7 @@ mod tests {
     fn important_papers() {
         assert!(important("Standesamt Musterstadt\nGeburtsurkunde\nName: Erika Musterfrau"));
         assert!(important("Arbeitszeugnis\nFrau Muster war bei uns beschäftigt"));
+        assert!(!important("Lieferschein\nErzeugnis: Gartenstuhl"));
         assert!(important("Deutsche Rentenversicherung\nRentenbescheid"));
         assert!(important("Vorsorgevollmacht\nHiermit bevollmächtige ich"));
         assert!(important("Mein Testament"));

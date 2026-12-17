@@ -133,7 +133,7 @@ export function acceptKey(key: string) {
   serverKey = fromHex(key);
 }
 
-// The session lives per tab and ends when the tab closes.
+// The token stays in localStorage; the server ends the session after 30 idle days or on logout.
 export const loggedIn = () => localStorage.getItem(TOKEN_KEY) !== null;
 
 const MESSAGES: Record<number, string> = {
