@@ -623,6 +623,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                               {d.quality.length > 0 && <Tag tone="warning">schlechte Qualität</Tag>}
                               {d.duplicate_of && <Tag tone="warning">doppelt</Tag>}
                               {d.merge_with && <Tag>zusammenführen?</Tag>}
+                              {(d.split_at?.length ?? 0) > 0 && <Tag>aufteilen?</Tag>}
                               {d.photos && (
                                 <Tag tone={d.photos.error ? "warning" : "pink"}>
                                   {d.photos.error ? "Foto: Fehler" : d.photos.count === 1 ? "Foto" : `${d.photos.count} Fotos`}
@@ -1146,6 +1147,10 @@ function DocumentPanel({
   const original = doc.duplicate_of ? find(doc.duplicate_of) : undefined;
   const before = doc.merge_with ? find(doc.merge_with) : undefined;
   const noteBusy = busy !== "";
+  // The cuts the split dialog opens with; null: closed.
+  const [splitting, setSplitting] = useState<number[] | null>(null);
+  const splitAt = doc.split_at ?? [];
+  const canSplit = doc.status === "done" && doc.pages > 1 && doc.content_type === "application/pdf";
 
   const shownAreas = areaPick ?? doc.areas ?? [];
   async function moveTo(next: string[] | null) {
@@ -1183,6 +1188,9 @@ function DocumentPanel({
             disabled={!file}
             onClick={() => file && window.open(file.url, "_blank", "noopener")}
           />
+        )}
+        {canSplit && (
+          <IconButton icon={ICONS.files} label="Aufteilen" disabled={busy !== ""} onClick={() => setSplitting(splitAt)} />
         )}
         <IconButton icon={ICONS.download} label="Herunterladen" disabled={!file} onClick={saveFile} />
         <IconButton icon={ICONS.delete} label="Löschen" disabled={busy !== ""} onClick={() => setConfirmDelete(true)} />
@@ -1277,6 +1285,21 @@ function DocumentPanel({
                 Original öffnen
               </Button>
             )}
+          </Note>
+        </Hint>
+      )}
+      {splitAt.length > 0 && canSplit && (
+        <Hint>
+          <p>
+            Enthält wohl {splitAt.length + 1} Dokumente: ein neues beginnt auf Seite {splitAt.join(", ")}.
+          </p>
+          <Note>
+            <Button size="sm" variant="primary" disabled={noteBusy} onClick={() => setSplitting(splitAt)}>
+              Ansehen und aufteilen
+            </Button>
+            <Button size="sm" disabled={noteBusy} onClick={() => void act(() => api.dismiss(doc.id, "split"), "Gemerkt: ist ein Dokument.", false)}>
+              Ist ein Dokument
+            </Button>
           </Note>
         </Hint>
       )}
@@ -1449,6 +1472,19 @@ function DocumentPanel({
           )}
         </form>
       )}
+      {splitting && (
+        <SplitDialog
+          doc={doc}
+          initial={splitting}
+          onClose={() => setSplitting(null)}
+          onDone={(parts) => {
+            setSplitting(null);
+            toasts.show(`In ${parts} Dokumente aufgeteilt. Das Original liegt im Papierkorb.`, { tone: "success" });
+            onChanged(true);
+          }}
+          onError={onError}
+        />
+      )}
       <Dialog
         open={confirmDelete}
         onClose={() => setConfirmDelete(false)}
@@ -1472,6 +1508,131 @@ function DocumentPanel({
         „{doc.filename}“ kommt in den Papierkorb. Dort kannst du es 30 Tage lang zurückholen.
       </Dialog>
     </section>
+  );
+}
+
+/** Page ranges of the parts, e.g. "Seite 1–2, Seite 3, Seite 4–6". */
+function partRanges(pages: number, cuts: number[]) {
+  const starts = [1, ...cuts];
+  return starts
+    .map((a, i) => {
+      const b = (starts[i + 1] ?? pages + 1) - 1;
+      return a === b ? `Seite ${a}` : `Seite ${a}–${b}`;
+    })
+    .join(", ");
+}
+
+/** Choose where a PDF is cut: a click between two pages sets or takes away a cut. */
+function SplitDialog({
+  doc,
+  initial,
+  onClose,
+  onDone,
+  onError,
+}: {
+  doc: api.Doc;
+  initial: number[];
+  onClose: () => void;
+  onDone: (parts: number) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [cuts, setCuts] = useState(initial);
+  const [pics, setPics] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const urls: string[] = [];
+    void (async () => {
+      // One after the other: each page is a decrypt and a render on the server.
+      for (let n = 1; n <= doc.pages && live; n++) {
+        const url = await api.pagePicture(doc.id, n).catch(() => null);
+        if (!url) continue;
+        urls.push(url);
+        if (live) setPics((p) => ({ ...p, [n]: url }));
+      }
+    })();
+    return () => {
+      live = false;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [doc.id, doc.pages]);
+  const toggle = (n: number) =>
+    setCuts((c) => (c.includes(n) ? c.filter((x) => x !== n) : [...c, n].sort((a, b) => a - b)));
+  const parts = cuts.length + 1;
+  async function go() {
+    setBusy(true);
+    try {
+      await api.split(doc.id, cuts);
+      onDone(parts);
+    } catch (e) {
+      onError(e);
+      setBusy(false);
+    }
+  }
+  const pages = Array.from({ length: doc.pages }, (_, i) => i + 1);
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Aufteilen"
+      width="lg"
+      padded
+      footer={
+        <div className="flex w-full justify-end gap-2">
+          <Button onClick={onClose}>Abbrechen</Button>
+          <Button variant="primary" busy={busy} disabled={cuts.length === 0} onClick={() => void go()}>
+            {cuts.length ? `In ${parts} Dokumente aufteilen` : "Erst einen Schnitt setzen"}
+          </Button>
+        </div>
+      }
+    >
+      <p className="text-muted">
+        Klick zwischen zwei Seiten setzt oder entfernt einen Schnitt. Leere Seiten fallen weg, das Original bleibt 30
+        Tage im Papierkorb.
+      </p>
+      <ol aria-label="Seiten" className="mt-4 flex flex-wrap items-center gap-y-4">
+        {pages.map((n) => {
+          const cut = cuts.includes(n + 1);
+          return (
+            <li key={n} className="flex items-center">
+              <figure className="flex flex-col items-center gap-1">
+                {pics[n] ? (
+                  <img
+                    src={pics[n]}
+                    alt={`Seite ${n}`}
+                    className="h-32 w-24 rounded-lg border border-line bg-surface object-contain"
+                  />
+                ) : (
+                  <span className="grid h-32 w-24 place-items-center rounded-lg border border-line bg-elevated text-meta text-muted">
+                    {n}
+                  </span>
+                )}
+                <figcaption className="text-caption text-muted">Seite {n}</figcaption>
+              </figure>
+              {n < doc.pages && (
+                <button
+                  type="button"
+                  aria-pressed={cut}
+                  aria-label={cut ? `Schnitt vor Seite ${n + 1} entfernen` : `Vor Seite ${n + 1} schneiden`}
+                  onClick={() => toggle(n + 1)}
+                  className="group mx-1 flex h-32 w-8 items-center justify-center rounded-full hover:bg-accent-tint focus-visible:outline-2 focus-visible:outline-accent aria-pressed:bg-accent-tint"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={
+                      cut ? "h-28 border-l-2 border-dashed border-accent-solid" : "h-16 w-px bg-line group-hover:bg-accent"
+                    }
+                  />
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <p role="status" className="mt-4 text-meta">
+        {cuts.length ? `Wird zu ${parts} Dokumenten: ${partRanges(doc.pages, cuts)}.` : "Noch kein Schnitt gesetzt."}
+      </p>
+    </Dialog>
   );
 }
 

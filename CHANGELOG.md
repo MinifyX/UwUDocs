@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Aufteilen, genauer und von Hand:
+  - Ein Datum, das Monate vor oder nach dem ersten Brief liegt, zählt jetzt deutlich als neues Dokument; „Seite 1 von N“ beginnt eines auch ohne erkannten Briefkopf. So wird ein Brief mit dahinter gescannten fremden Unterlagen (z. B. Rechnung plus Bußgeldbescheid) getrennt, und jeder Teil bekommt seine eigene Art und seinen eigenen Absender.
+  - Sichere Schnitte teilt UwUDocs bei neuen Scans selbst, unsichere werden zur Frage „Enthält wohl N Dokumente“ mit „Ansehen und aufteilen“ und „Ist ein Dokument“. Ältere Dokumente bekommen beim nächsten Anmelden nur die Frage.
+  - Jede mehrseitige PDF lässt sich über „Aufteilen“ im Dokument von Hand teilen: Seiten als Vorschau, ein Klick zwischen zwei Seiten setzt oder entfernt einen Schnitt.
+  - API: `POST /api/documents/{id}/split` (`at`: Seiten, ab denen ein neues Dokument beginnt), `GET /api/documents/{id}/pages/{n}` (Seite als JPEG), Dokumente liefern `split_at`, `dismiss` kennt `split`.
+- Log: Scheitert ein Programm, steht jetzt seine erste Fehlerzeile im Debug-Log (z. B. warum poppler eine PDF nicht öffnet), nie der Inhalt.
+
 - Fotos nach Immich: Liegen auf einem Scan nur Fotos (Abzüge auf dem Scanner), schneidet UwUDocs jedes Foto aus, auch mehrere je Seite, und dreht es richtig herum (Gesichter, sonst Himmel). Das Gesichtsmodell läuft lokal (SeetaFace, BSD-2). Die Fotos gehen per Immich-API ins Album „Gescannte Fotos“, danach kommt der Scan in den Papierkorb. Eine beschriftete Rückseite („Sommer 07/2009“) wird Beschreibung und Aufnahmedatum. Seiten mit Text (Flyer, Anleitungen, Karten) zählen nicht als Foto. „Mit Immich verbinden“ steht im Menü „Verbindungen“, Adresse und API-Schlüssel werden verschlüsselt gespeichert (Migration 9). Bisher als „nicht lesbar“ markierte Foto-Scans werden neu gelesen. API: `GET/PUT/DELETE /api/immich`, `POST /api/immich/retry`, Dokumente liefern `photos`, `dismiss` kennt `photo`.
 - Aufbessern ohne KI: Seiten mit Qualitätshinweis bekommen einen gleichmäßig weißen Hintergrund ohne Farbstich, dunklere Schrift und etwas Schärfe. Sie werden in der PDF ersetzt, wenn die Texterkennung sie danach mindestens so sicher liest. Das Original liegt im Papierkorb, „Aufbessern rückgängig“ holt es zurück. Dokumente liefern `enhanced` (Seitennummern).
 
