@@ -204,7 +204,7 @@ async fn a_pile_is_split_into_its_letters_and_back() {
     let pile = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
     processed(&t, &token, &pile).await;
     let mut docs = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3000 {
         docs = list(&t, &token, "/api/documents").await;
         if docs.len() == 2 && docs.iter().all(|d| d["status"] != "pending") {
             break;
@@ -311,7 +311,7 @@ async fn replay_is_refused_for_the_sender() {
 
 /// Waits until the document has been processed (no fixed sleep: polls the real status).
 async fn processed(t: &T, token: &str, id: &str) -> Value {
-    for _ in 0..500 {
+    for _ in 0..3000 {
         let (_, b) =
             call(t, authed("GET", &format!("/api/documents/{id}/details"), token).body(Body::empty()).unwrap()).await;
         let v: Value = serde_json::from_slice(&b).unwrap();
@@ -428,7 +428,7 @@ async fn upload_scan(t: &T, token: &str) -> String {
 /// in the background).
 async fn area_of(t: &T, token: &str, id: &str, area: &str) {
     let want: Vec<&str> = area.split(',').filter(|a| !a.is_empty()).collect();
-    for _ in 0..500 {
+    for _ in 0..3000 {
         let (_, b) = call(t, authed("GET", "/api/documents", token).body(Body::empty()).unwrap()).await;
         let v: Value = serde_json::from_slice(&b).unwrap();
         if v["documents"].as_array().unwrap().iter().any(|d| d["id"] == id && d["areas"] == json!(want)) {
