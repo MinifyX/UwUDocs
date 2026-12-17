@@ -679,3 +679,23 @@ async fn export_puts_pdfs_and_pictures_into_one_pdf() {
     assert_eq!(call(&t, export(json!([]))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(call(&t, export(json!(vec![a.clone(); 201]))).await.0, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn the_list_reads_in_batches_and_misses_none() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    // More than one batch, most with the same created_at: ties must not be lost between batches.
+    for i in 0..70 {
+        let req = authed("POST", "/api/documents", &token)
+            .header("x-filename", format!("n{i}.txt"))
+            .header("x-created-at", "1700000000")
+            .body(Body::from(format!("note {i}")))
+            .unwrap();
+        assert_eq!(call(&t, req).await.0, StatusCode::OK);
+    }
+    let docs = list(&t, &token, "/api/documents").await;
+    let ids: std::collections::HashSet<_> = docs.iter().map(|d| d["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!((docs.len(), ids.len()), (70, 70));
+}

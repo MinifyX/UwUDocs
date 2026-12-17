@@ -775,21 +775,52 @@ fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
         .optional()?)
 }
 
-/// Every document of the user, newest first, with one sealed text in memory at a time. Blocking.
-fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
-    let ids: Vec<String> = {
-        let db = st.db.lock().expect("db lock");
-        let mut q =
-            db.prepare("SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NULL ORDER BY created_at DESC")?;
-        q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+/// Rows of the user, live or in the bin, newest first by `created_at` or `trashed_at`. Read in
+/// batches: a few sealed texts in memory at a time, the db lock held only per batch. Blocking.
+fn each_row(
+    st: &AppState,
+    user_id: i64,
+    trashed: bool,
+    mut f: impl FnMut(Row) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    const BATCH: i64 = 64;
+    let sql = if trashed {
+        "SELECT id, meta, created_at, status, extracted, trashed_at FROM documents WHERE owner = ?1 \
+         AND trashed_at IS NOT NULL AND (trashed_at, id) < (?2, ?3) ORDER BY trashed_at DESC, id DESC LIMIT ?4"
+    } else {
+        "SELECT id, meta, created_at, status, extracted, trashed_at FROM documents WHERE owner = ?1 \
+         AND trashed_at IS NULL AND (created_at, id) < (?2, ?3) ORDER BY created_at DESC, id DESC LIMIT ?4"
     };
-    for id in ids {
-        if let Some(r) = row(st, s.user_id, &id)? {
-            let (v, ex) = summary(s, &r)?;
-            f(v, ex);
+    // Starts above every real key: any id sorts below a lone U+FFFF.
+    let mut after = (i64::MAX, "\u{ffff}".to_owned());
+    loop {
+        let rows: Vec<Row> = {
+            let db = st.db.lock().expect("db lock");
+            let mut q = db.prepare_cached(sql)?;
+            q.query_map(rusqlite::params![user_id, after.0, after.1, BATCH], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = (if trashed { last.5.unwrap_or(0) } else { last.2 }, last.0.clone());
+        let full = rows.len() as i64 == BATCH;
+        for r in rows {
+            f(r)?;
+        }
+        if !full {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+/// Every document of the user, newest first. Blocking.
+fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
+    each_row(st, s.user_id, false, |r| {
+        let (v, ex) = summary(s, &r)?;
+        f(v, ex);
+        Ok(())
+    })
 }
 
 fn summary(
@@ -1185,8 +1216,9 @@ pub async fn export(
     if total > MAX_EXPORT_BYTES {
         return Err(ApiError::BadRequest("export too large, choose fewer documents"));
     }
-    // One of the processing slots before any plaintext is read: exports at once cannot pile up memory.
-    let _turn = st.processing.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
+    // One export at a time before any plaintext is read, so exports cannot pile up memory; a second
+    // one is refused rather than left waiting.
+    let Ok(_turn) = st.exports.clone().try_acquire_owned() else { return Err(ApiError::Busy) };
     let (mut all, mut lens) = (Vec::new(), Vec::new());
     for id in owned {
         let plain = plaintext(&st, &s, id).await?;
@@ -1256,19 +1288,11 @@ async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
 pub async fn list_trash(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let out = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
-        let ids: Vec<String> = {
-            let db = st.db.lock().expect("db lock");
-            let mut q = db.prepare(
-                "SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NOT NULL ORDER BY trashed_at DESC",
-            )?;
-            q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
-        };
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(r) = row(&st, s.user_id, &id)? {
-                out.push(summary(&s, &r)?.0);
-            }
-        }
+        each_row(&st, s.user_id, true, |r| {
+            out.push(summary(&s, &r)?.0);
+            Ok(())
+        })?;
         Ok(out)
     })
     .await??;

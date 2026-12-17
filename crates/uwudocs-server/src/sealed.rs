@@ -127,22 +127,34 @@ pub async fn handle(State((st, api)): State<(AppState, Router)>, req: axum::extr
     // Charged as bytes arrive, so a client that claims a size and sends nothing holds no budget.
     // Opening, the inner request and the reply each hold about one copy of the body.
     let busy = || (StatusCode::SERVICE_UNAVAILABLE, "busy, try again").into_response();
-    let Ok(mut budget) = st.memory_budget.clone().try_acquire_many_owned(64 * 3) else { return busy() };
+    let mut budget = Budget { st: st.clone(), ip, permit: None };
+    if !budget.grow_to(64 * 3) {
+        return busy();
+    }
     let mut body = req.into_body();
     let (mut chunks, mut received) = (Vec::new(), 0usize);
-    while let Some(frame) = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
-        let Ok(frame) = frame else { return bad("cannot read request") };
-        let Ok(data) = frame.into_data() else { continue };
-        received += data.len();
-        if received > len {
-            return bad("cannot read request");
+    // A client that sends most of a body and then stalls would hold its budget for good.
+    let deadline = std::time::Duration::from_secs(30 + (len >> 20) as u64);
+    let read = tokio::time::timeout(deadline, async {
+        while let Some(frame) = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+            let Ok(frame) = frame else { return Err(bad("cannot read request")) };
+            let Ok(data) = frame.into_data() else { continue };
+            received += data.len();
+            if received > len {
+                return Err(bad("cannot read request"));
+            }
+            if !budget.grow_to(u32::try_from((received / 1024 + 64) * 3).unwrap_or(u32::MAX)) {
+                return Err(busy());
+            }
+            chunks.push(data);
         }
-        let need = u32::try_from((received / 1024 + 64) * 3).unwrap_or(u32::MAX);
-        if let Some(more) = need.checked_sub(budget.num_permits() as u32).filter(|m| *m > 0) {
-            let Ok(more) = st.memory_budget.clone().try_acquire_many_owned(more) else { return busy() };
-            budget.merge(more);
-        }
-        chunks.push(data);
+        Ok(())
+    })
+    .await;
+    match read {
+        Ok(Ok(())) => {}
+        Ok(Err(res)) => return res,
+        Err(_) => return (StatusCode::REQUEST_TIMEOUT, "request too slow").into_response(),
     }
     let wire = chunks.concat();
     drop(chunks);
@@ -200,17 +212,59 @@ pub async fn handle(State((st, api)): State<(AppState, Router)>, req: axum::extr
         return (StatusCode::INTERNAL_SERVER_ERROR, "reply failed").into_response();
     };
     // A download is small going in but large coming out: the reply holds two copies while sealing.
-    let need = u32::try_from((body.len() / 1024) * 2).unwrap_or(u32::MAX);
-    let extra = need.checked_sub(budget.num_permits() as u32).filter(|m| *m > 0);
-    if let Some(more) = extra {
-        let Ok(more) = st.memory_budget.clone().try_acquire_many_owned(more) else {
-            return reply(StatusCode::SERVICE_UNAVAILABLE, b"busy, try again").await;
-        };
-        budget.merge(more);
+    if !budget.grow_to(u32::try_from((body.len() / 1024) * 2).unwrap_or(u32::MAX)) {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, b"busy, try again").await;
     }
     let reply = seal_reply(reply_key.clone(), status, headers, body.into()).await;
     drop(budget);
     reply
+}
+
+/// Most of `MEMORY_BUDGET_KIB` one client network may hold: room for one largest upload (about
+/// three copies), so a few clients cannot take all of it.
+pub const MAX_SHARE_KIB: u32 = (crate::MEMORY_BUDGET_KIB * 3 / 8) as u32;
+
+/// A request's part of the memory budget, also counted against its client network.
+struct Budget {
+    st: AppState,
+    ip: Option<IpAddr>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Budget {
+    fn held(&self) -> u32 {
+        self.permit.as_ref().map_or(0, |p| p.num_permits() as u32)
+    }
+
+    /// Holds at least `need` KiB; false when the budget or the client's share is used up.
+    fn grow_to(&mut self, need: u32) -> bool {
+        let Some(more) = need.checked_sub(self.held()).filter(|m| *m > 0) else { return true };
+        let mut shares = self.st.budget_by_client.lock().expect("budget lock");
+        let share = shares.entry(self.ip).or_default();
+        if share.saturating_add(more) > MAX_SHARE_KIB {
+            return false;
+        }
+        let Ok(p) = self.st.memory_budget.clone().try_acquire_many_owned(more) else { return false };
+        *share += more;
+        match &mut self.permit {
+            Some(held) => held.merge(p),
+            None => self.permit = Some(p),
+        }
+        true
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let held = self.held();
+        let mut shares = self.st.budget_by_client.lock().expect("budget lock");
+        if let Some(n) = shares.get_mut(&self.ip) {
+            *n -= held;
+            if *n == 0 {
+                shares.remove(&self.ip);
+            }
+        }
+    }
 }
 
 async fn seal_reply(
@@ -267,5 +321,22 @@ mod tests {
         // Once old enough, the flood's entries are forgotten again.
         enc[31] = 2;
         assert!(matches!(seen.check(enc, 2 * MAX_SKEW_SECS + 1, flood), Seen::New));
+    }
+
+    #[test]
+    fn one_client_holds_only_its_share_of_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::open(dir.path()).unwrap();
+        let a = Some("192.0.2.1".parse().unwrap());
+        let mut first = Budget { st: st.clone(), ip: a, permit: None };
+        assert!(first.grow_to(MAX_SHARE_KIB));
+        let mut second = Budget { st: st.clone(), ip: a, permit: None };
+        assert!(!second.grow_to(1), "the share is used up");
+        assert!(Budget { st: st.clone(), ip: Some("198.51.100.1".parse().unwrap()), permit: None }.grow_to(1));
+        drop(first);
+        assert!(second.grow_to(1), "freed again");
+        drop(second);
+        assert!(st.budget_by_client.lock().unwrap().is_empty());
+        assert_eq!(st.memory_budget.available_permits(), crate::MEMORY_BUDGET_KIB);
     }
 }

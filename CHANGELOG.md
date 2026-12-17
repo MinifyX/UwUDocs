@@ -13,6 +13,8 @@
 - Verträge „kündbar bis“: Aus Laufzeit bzw. Vertragsende und Kündigungsfrist („Laufzeit bis 31.12.2027“, „Kündigungsfrist 3 Monate“, „zum Ende des Kalenderjahres“, „verlängert sich um 12 Monate“) berechnet UwUDocs den letzten Tag, an dem die Kündigung ankommen muss. Verlängert sich ein Vertrag, gilt die nächste Frist nach dem Briefdatum. Das Feld lässt sich wie das Fälligkeitsdatum von Hand ändern. Bestehende Dokumente werden beim nächsten Anmelden neu erkannt.
 - Wichtige Papiere: Urkunden, Zeugnisse, Ausweise und Pässe, Rentenbescheide, Testament und Vollmachten werden als „wichtig“ markiert. Die Markierung lässt sich von Hand an- und abschalten, die Handwahl bleibt. Gespeichert wird sie verschlüsselt im Dokument, ohne Migration.
 - Export: Mehrere Dokumente als eine PDF, in der gewählten Reihenfolge. PDFs und JPEG-Bilder kommen hinein, andere Dateien werden übersprungen.
+- Server: Ein Export wartet nicht mehr auf laufende Texterkennung (eigener Platz, ein zweiter gleichzeitiger Export bekommt 503). Die Dokumentliste und der Papierkorb werden in Blöcken statt mit einer Abfrage pro Dokument gelesen.
+- Sicherheit: Der Body einer versiegelten Anfrage muss innerhalb von 30 s plus 1 s je MiB ankommen (sonst 408), und eine Adresse (IPv6: /64) belegt höchstens 3/8 des Speicherbudgets. Hängende Verbindungen können so nicht mehr alle Anfragen samt Login mit 503 aussperren.
 - Suche: Treffer nennen die erste Seite, auf der das Gesuchte steht.
 - API: `PUT /api/documents/{id}/important` (`{"important": bool}`), `POST /api/export` (`{"ids": [...]}`, höchstens 200, Antwort PDF mit `x-skipped`), Dokumente liefern `important`, `fields.cancel_by`, Suchtreffer `page`.
 

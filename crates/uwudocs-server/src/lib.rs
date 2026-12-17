@@ -58,12 +58,16 @@ pub struct AppState {
     pub started_at: i64,
     /// Bytes (in KiB) that sealed requests may hold in memory at once, against exhaustion.
     pub memory_budget: Arc<tokio::sync::Semaphore>,
+    /// Share of `memory_budget` (KiB) each client network holds now, capped by `sealed::MAX_SHARE_KIB`.
+    pub budget_by_client: Arc<Mutex<HashMap<Option<std::net::IpAddr>, u32>>>,
     pub extractor: Arc<extract::Extractor>,
     /// Reverse proxies (Caddy) whose `X-Forwarded-For` is believed: addresses or CIDR ranges
     /// (UWUDOCS_TRUSTED_PROXY).
     pub trusted_proxies: Vec<(std::net::IpAddr, u8)>,
     /// Documents read at once, each with its plaintext in memory; as many as the extractor runs programs.
     pub processing: Arc<tokio::sync::Semaphore>,
+    /// One export at a time, apart from `processing`: OCR runs must not hold it up.
+    pub exports: Arc<tokio::sync::Semaphore>,
     /// One-time code for creating the first account, printed to the log while there is none.
     pub setup_code: String,
     /// The built web interface (`web/dist`), served at `/` (UWUDOCS_WEB_DIR). None: API only.
@@ -95,10 +99,12 @@ impl AppState {
             seen_requests: Arc::default(),
             started_at: now(),
             memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
+            budget_by_client: Arc::default(),
             setup_code: random_token()[..16].to_owned(),
             extractor: Arc::default(),
             trusted_proxies: sealed::parse_proxies(&std::env::var("UWUDOCS_TRUSTED_PROXY").unwrap_or_default())?,
             processing: Arc::new(tokio::sync::Semaphore::new(2)),
+            exports: Arc::new(tokio::sync::Semaphore::new(1)),
             login_failures: Arc::default(),
             kdf_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             db: Arc::new(Mutex::new(conn)),
