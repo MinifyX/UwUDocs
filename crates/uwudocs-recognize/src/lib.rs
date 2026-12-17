@@ -7,6 +7,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+pub mod pages;
+mod vehicle;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -25,6 +28,8 @@ pub enum Kind {
     Insurance,
     /// Certificates and confirmations: Meldebescheinigung, Zeugnis, Urkunde.
     Certificate,
+    /// Car papers: registration, inspection report, car tax and insurance, leasing.
+    Vehicle,
     Other,
 }
 
@@ -42,6 +47,11 @@ pub struct Fields {
     pub total_cents: Option<i64>,
     pub iban: Option<String>,
     pub invoice_number: Option<String>,
+    /// The car's plate ("KR-AB 123") and identification number (FIN/VIN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vin: Option<String>,
 }
 
 fn re(s: &str) -> Regex {
@@ -281,6 +291,11 @@ fn classify(text: &str) -> Kind {
             best = (*kind, s);
         }
     }
+    // Car insurance and car tax belong with the car.
+    let car = score(&folded, head, vehicle::WORDS);
+    if car > best.1 || (car >= 4 && matches!(best.0, Kind::Insurance | Kind::Tax | Kind::Contract)) {
+        best = (Kind::Vehicle, car);
+    }
     // A consent or agreement for the patient of a practice belongs with the medical papers.
     if best.0 == Kind::Contract && medical && folded.contains("patient") {
         return Kind::MedicalReport;
@@ -289,7 +304,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -310,9 +325,15 @@ pub fn recognize(text: &str) -> Fields {
         sender,
         doctor,
         date,
-        due: if matches!(kind, Kind::Invoice | Kind::MedicalInvoice) { due } else { None },
+        due: match kind {
+            Kind::Invoice | Kind::MedicalInvoice => due,
+            Kind::Vehicle => vehicle::due(text),
+            _ => None,
+        },
         total_cents: if matches!(kind, Kind::Invoice | Kind::MedicalInvoice) { total(text) } else { None },
         iban: IBAN.captures_iter(text).map(|c| c[1].replace(' ', "")).find(|i| iban_valid(i)),
+        plate: vehicle::plate(text),
+        vin: vehicle::vin(text, kind == Kind::Vehicle),
         invoice_number: INVOICE_NO
             .captures(text)
             .map(|c| c[1].to_owned())
@@ -320,6 +341,13 @@ pub fn recognize(text: &str) -> Fields {
         title: None,
     };
     f.title = Some(title(&f, text));
+    // Several cars: the plate says which one.
+    if kind == Kind::Vehicle
+        && let (Some(t), Some(p)) = (&mut f.title, &f.plate)
+        && !t.contains(p.as_str())
+    {
+        *t = format!("{t} · {p}");
+    }
     f
 }
 
@@ -619,6 +647,7 @@ fn fallback(f: &Fields) -> String {
         Some(Kind::Contract) => "Vertrag",
         Some(Kind::Insurance) => "Versicherung",
         Some(Kind::Certificate) => "Bescheinigung",
+        Some(Kind::Vehicle) => "Fahrzeug",
         _ => "Dokument",
     };
     named(kind, f)
