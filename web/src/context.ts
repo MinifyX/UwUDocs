@@ -1,0 +1,29 @@
+import { createContext, useContext } from "react";
+import type * as api from "./api";
+
+/** What every part of the open workspace needs: the areas, Immich, and the ways back to the workspace. */
+export interface Workspace {
+  areas: api.Area[];
+  immich: api.Immich | null;
+  /** A document from the full list, by id. */
+  find: (id: string) => api.Doc | undefined;
+  /** Opens a document; `edit` opens its facts for editing. */
+  open: (doc: api.Doc, edit?: boolean) => void;
+  /** Opens the split dialog with these cuts. */
+  split: (doc: api.Doc, cuts: number[]) => void;
+  /** Ticks inbox entries off. */
+  ack: (keys: string[]) => void;
+  /** Something changed on the server: load again. `gone`: this document is no longer there. */
+  changed: (gone?: string) => void;
+  fail: (e: unknown) => void;
+  connectImmich: () => void;
+  editAreas: () => void;
+}
+
+export const WorkspaceContext = createContext<Workspace | null>(null);
+
+export function useWorkspace() {
+  const w = useContext(WorkspaceContext);
+  if (!w) throw new Error("outside the workspace");
+  return w;
+}

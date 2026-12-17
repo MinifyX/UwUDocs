@@ -85,6 +85,11 @@ pub(crate) struct Extracted {
     pub(crate) split_at: Vec<u32>,
     #[serde(default)]
     pub(crate) not_split: bool,
+    /// A paper to keep safe (see `uwudocs_recognize::important`); the person's choice wins.
+    #[serde(default)]
+    important: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    important_by_hand: Option<bool>,
 }
 
 pub(crate) fn extracted_aad(id: &str) -> Vec<u8> {
@@ -319,6 +324,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     };
     let turned = if crate::extract::is_pdf(&file) { 0 } else { read.pages.first().map_or(0, |p| p.turned) };
     let ex = Extracted {
+        important: uwudocs_recognize::important(&text),
         text,
         fields,
         version: uwudocs_recognize::VERSION,
@@ -485,19 +491,27 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
                 .flatten();
             let Some(old) = old else { continue };
             let Ok(Some(ex)) = open_extracted(&s, &id, Some(&old)) else { continue };
-            if ex.edited || ex.version >= uwudocs_recognize::VERSION {
+            if ex.version >= uwudocs_recognize::VERSION {
                 continue;
             }
-            let fields = uwudocs_recognize::recognize(&truncate(ex.text.clone(), RECOGNIZE_CHARS));
+            // Fields corrected by hand stay; whether it is an important paper is read anyway.
+            let important = uwudocs_recognize::important(&ex.text);
+            let fields = if ex.edited {
+                ex.fields.clone()
+            } else {
+                uwudocs_recognize::recognize(&truncate(ex.text.clone(), RECOGNIZE_CHARS))
+            };
             // Older piles get the question too (only new scans are split without asking).
             let pages: Vec<&str> = ex.text.split(crate::extract::PAGE_BREAK).collect();
-            let split_at =
-                if ex.not_split || pages.len() < 2 || meta_of(&st, &s, &id).is_none_or(|m| !m.merged_from.is_empty()) {
-                    Vec::new()
-                } else {
-                    uwudocs_recognize::pages::cuts(&pages).iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect()
-                };
-            let new = Extracted { fields, split_at, version: uwudocs_recognize::VERSION, ..ex };
+            let split_at = if ex.edited {
+                ex.split_at.clone()
+            } else if ex.not_split || pages.len() < 2 || meta_of(&st, &s, &id).is_none_or(|m| !m.merged_from.is_empty())
+            {
+                Vec::new()
+            } else {
+                uwudocs_recognize::pages::cuts(&pages).iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect()
+            };
+            let new = Extracted { fields, split_at, important, version: uwudocs_recognize::VERSION, ..ex };
             let Ok(json) = serde_json::to_vec(&new) else { continue };
             let sealed = s.data_key.seal(&extracted_aad(&id), &json);
             // Only if nobody changed it meanwhile: a correction made now wins.
@@ -595,9 +609,11 @@ fn sort_blocking(st: &AppState, s: &Session) {
             "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND extracted = ?3",
             rusqlite::params![sealed, id, old],
         );
-        if let Err(e) = res {
-            tracing::error!("sorting into areas: {e}");
-            return;
+        match res {
+            // Changed meanwhile (e.g. by the review run): sort once more on the fresh value.
+            Ok(0) => _ = start_job(st, ("sort", s.user_id)),
+            Ok(_) => {}
+            Err(e) => return tracing::error!("sorting into areas: {e}"),
         }
     }
 }
@@ -761,21 +777,52 @@ fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
         .optional()?)
 }
 
-/// Every document of the user, newest first, with one sealed text in memory at a time. Blocking.
-fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
-    let ids: Vec<String> = {
-        let db = st.db.lock().expect("db lock");
-        let mut q =
-            db.prepare("SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NULL ORDER BY created_at DESC")?;
-        q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+/// Rows of the user, live or in the bin, newest first by `created_at` or `trashed_at`. Read in
+/// batches: a few sealed texts in memory at a time, the db lock held only per batch. Blocking.
+fn each_row(
+    st: &AppState,
+    user_id: i64,
+    trashed: bool,
+    mut f: impl FnMut(Row) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    const BATCH: i64 = 64;
+    let sql = if trashed {
+        "SELECT id, meta, created_at, status, extracted, trashed_at FROM documents WHERE owner = ?1 \
+         AND trashed_at IS NOT NULL AND (trashed_at, id) < (?2, ?3) ORDER BY trashed_at DESC, id DESC LIMIT ?4"
+    } else {
+        "SELECT id, meta, created_at, status, extracted, trashed_at FROM documents WHERE owner = ?1 \
+         AND trashed_at IS NULL AND (created_at, id) < (?2, ?3) ORDER BY created_at DESC, id DESC LIMIT ?4"
     };
-    for id in ids {
-        if let Some(r) = row(st, s.user_id, &id)? {
-            let (v, ex) = summary(s, &r)?;
-            f(v, ex);
+    // Starts above every real key: any id sorts below a lone U+FFFF.
+    let mut after = (i64::MAX, "\u{ffff}".to_owned());
+    loop {
+        let rows: Vec<Row> = {
+            let db = st.db.lock().expect("db lock");
+            let mut q = db.prepare_cached(sql)?;
+            q.query_map(rusqlite::params![user_id, after.0, after.1, BATCH], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = (if trashed { last.5.unwrap_or(0) } else { last.2 }, last.0.clone());
+        let full = rows.len() as i64 == BATCH;
+        for r in rows {
+            f(r)?;
+        }
+        if !full {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+/// Every document of the user, newest first. Blocking.
+fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
+    each_row(st, s.user_id, false, |r| {
+        let (v, ex) = summary(s, &r)?;
+        f(v, ex);
+        Ok(())
+    })
 }
 
 fn summary(
@@ -808,6 +855,7 @@ fn summary(
         })),
         "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
         "trashed_at": trashed_at,
+        "important": e.is_some_and(|e| e.important_by_hand.unwrap_or(e.important)),
     });
     Ok((v, ex))
 }
@@ -856,6 +904,9 @@ pub async fn search(
             });
             if let Some(shown) = found {
                 v["match"] = json!(shown);
+                if let Some(page) = query.page(ex.text.split(crate::extract::PAGE_BREAK)) {
+                    v["page"] = json!(page);
+                }
                 out.push(v);
             }
         })?;
@@ -1012,7 +1063,7 @@ fn check_fields(f: &Fields) -> Result<(), ApiError> {
         return Err(ApiError::BadRequest("fields are limited to 200 characters"));
     }
     let date_ok = |d: &Option<String>| d.as_deref().is_none_or(uwudocs_recognize::valid_iso_date);
-    if !date_ok(&f.date) || !date_ok(&f.due) {
+    if !date_ok(&f.date) || !date_ok(&f.due) || !date_ok(&f.cancel_by) {
         return Err(ApiError::BadRequest("dates must be YYYY-MM-DD"));
     }
     Ok(())
@@ -1079,6 +1130,125 @@ pub async fn set_area(
 }
 
 /// Into the bin; it is deleted for good after `KEEP_TRASHED_DAYS` or by `purge`.
+#[derive(Deserialize)]
+pub struct SetImportant {
+    important: bool,
+}
+
+/// Marks a paper as important or not, by hand; this wins over the automatic choice for good.
+pub async fn set_important(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SetImportant>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    if !valid_id(&id) {
+        return Err(ApiError::NotFound);
+    }
+    let old: Option<Vec<u8>> = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "SELECT extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            rusqlite::params![id, s.user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    let Some(ex) = open_extracted(&s, &id, old.as_deref())? else {
+        return Err(ApiError::Conflict("document is still being read"));
+    };
+    let new = Extracted { important_by_hand: Some(body.important), ..ex };
+    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&new)?);
+    // Only over what was read: a field correction or a new reading in between is not lost.
+    let changed = st.db.lock().expect("db lock").execute(
+        "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND owner = ?3 AND extracted = ?4",
+        rusqlite::params![sealed, id, s.user_id, old],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::Conflict("document changed meanwhile, try again"));
+    }
+    Ok(Json(json!({})))
+}
+
+/// Most documents in one export, and their total size (the PDF program's output limit).
+const MAX_EXPORT_IDS: usize = 200;
+const MAX_EXPORT_BYTES: i64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub struct Export {
+    ids: Vec<String>,
+}
+
+/// The PDFs and JPEG pictures among `ids`, in their order, as one PDF. Other files, and ids
+/// that are not the person's, are left out and counted in `x-skipped`.
+// shortcut: pictures other than JPEG (PNG, HEIC) are skipped; convert them once there is a decoder.
+pub async fn export(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Export>,
+) -> Result<impl IntoResponse, ApiError> {
+    let s = st.session(&headers)?;
+    if body.ids.is_empty() || body.ids.len() > MAX_EXPORT_IDS {
+        return Err(ApiError::BadRequest("ids: 1 to 200 documents"));
+    }
+    let mut total = 0i64;
+    let mut owned = Vec::new();
+    for id in &body.ids {
+        let size: Option<i64> = if valid_id(id) {
+            st.db
+                .lock()
+                .expect("db lock")
+                .query_row(
+                    "SELECT size FROM documents WHERE id = ?1 AND owner = ?2 AND trashed_at IS NULL",
+                    rusqlite::params![id, s.user_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        if let Some(size) = size {
+            total = total.saturating_add(size);
+            owned.push(id.as_str());
+        }
+    }
+    if total > MAX_EXPORT_BYTES {
+        return Err(ApiError::BadRequest("export too large, choose fewer documents"));
+    }
+    // One export at a time before any plaintext is read, so exports cannot pile up memory; a second
+    // one is refused rather than left waiting.
+    let Ok(_turn) = st.exports.clone().try_acquire_owned() else { return Err(ApiError::Busy) };
+    let (mut all, mut lens) = (Vec::new(), Vec::new());
+    for id in owned {
+        let plain = plaintext(&st, &s, id).await?;
+        if crate::extract::is_pdf(&plain) || crate::pdf::jpeg_size(&plain).is_some() {
+            all.extend_from_slice(&plain);
+            lens.push(plain.len().to_string());
+        }
+    }
+    let skipped = body.ids.len() - lens.len();
+    if lens.pop().is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let out = st
+        .extractor
+        .pdf(&["append", &lens.join(",")], &all)
+        .await
+        .ok_or(ApiError::Conflict("the documents could not be put together"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_owned()),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"UwUDocs-Export.pdf\"".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::HeaderName::from_static("x-skipped"), skipped.to_string()),
+        ],
+        out,
+    ))
+}
+
 pub async fn delete(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1120,19 +1290,11 @@ async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
 pub async fn list_trash(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let out = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
-        let ids: Vec<String> = {
-            let db = st.db.lock().expect("db lock");
-            let mut q = db.prepare(
-                "SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NOT NULL ORDER BY trashed_at DESC",
-            )?;
-            q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
-        };
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(r) = row(&st, s.user_id, &id)? {
-                out.push(summary(&s, &r)?.0);
-            }
-        }
+        each_row(&st, s.user_id, true, |r| {
+            out.push(summary(&s, &r)?.0);
+            Ok(())
+        })?;
         Ok(out)
     })
     .await??;
@@ -1423,6 +1585,9 @@ pub async fn split_document(
     let mut at = body.map(|b| b.0.at).filter(|a| !a.is_empty()).unwrap_or_else(|| ex.split_at.clone());
     at.sort_unstable();
     at.dedup();
+    if at.len() > 200 {
+        return Err(ApiError::BadRequest("at: at most 200 cuts"));
+    }
     let pdf = plaintext(&st, &s, &id).await?;
     if !crate::extract::is_pdf(&pdf) {
         return Err(ApiError::Conflict("only PDFs can be split"));
@@ -1448,11 +1613,18 @@ pub async fn split_document(
     Ok(Json(json!({ "ids": ids })))
 }
 
-/// Page `n` of a PDF as a small JPEG, for choosing where to split.
+#[derive(Deserialize)]
+pub struct PageSize {
+    #[serde(default)]
+    large: bool,
+}
+
+/// Page `n` of a PDF as a JPEG: small for choosing where to split, `?large=true` for reading.
 pub async fn page_picture(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path((id, n)): Path<(String, u32)>,
+    axum::extract::Query(size): axum::extract::Query<PageSize>,
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
     owned_meta(&st, s.user_id, &id)?;
@@ -1460,7 +1632,7 @@ pub async fn page_picture(
     if !crate::extract::is_pdf(&pdf) || n == 0 {
         return Err(ApiError::NotFound);
     }
-    let jpeg = st.extractor.thumbnail(&pdf, n).await.ok_or(ApiError::NotFound)?;
+    let jpeg = st.extractor.thumbnail(&pdf, n, size.large).await.ok_or(ApiError::NotFound)?;
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg))
 }
 

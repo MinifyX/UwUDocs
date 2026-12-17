@@ -312,10 +312,11 @@ impl Extractor {
         self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
     }
 
-    /// Page `n` small, as a JPEG: for choosing pages.
-    pub async fn thumbnail(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
+    /// Page `n` as a JPEG: small for choosing pages, `large` for reading on a phone.
+    pub async fn thumbnail(&self, pdf: &[u8], n: u32, large: bool) -> Option<Vec<u8>> {
         let p = n.to_string();
-        let args = ["-r", "50", "-scale-to", "320", "-f", &p, "-l", &p, "-singlefile", "-"];
+        let (r, px) = if large { ("150", "1200") } else { ("50", "320") };
+        let args = ["-r", r, "-scale-to", px, "-f", &p, "-l", &p, "-singlefile", "-"];
         let ppm = self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())?;
         crate::picture::Rgb::from_pnm(&ppm)?.jpeg().ok()
     }

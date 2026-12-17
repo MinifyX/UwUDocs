@@ -131,11 +131,83 @@ pub fn images(bytes: &[u8], pictures: &[(u32, &[u8], u32, u32)]) -> anyhow::Resu
     save(doc)
 }
 
+/// Width, height and colour components (1 or 3) of a baseline or progressive JPEG, from its
+/// frame header; None for anything else (CMYK, lossless, not a JPEG).
+pub fn jpeg_size(b: &[u8]) -> Option<(u32, u32, u8)> {
+    if b.get(..3)? != [0xFF, 0xD8, 0xFF] {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        if *b.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *b.get(i + 1)?;
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([*b.get(i + 2)?, *b.get(i + 3)?]));
+        if matches!(marker, 0xC0..=0xC2) {
+            let h = u32::from(u16::from_be_bytes([*b.get(i + 5)?, *b.get(i + 6)?]));
+            let w = u32::from(u16::from_be_bytes([*b.get(i + 7)?, *b.get(i + 8)?]));
+            let c = *b.get(i + 9)?;
+            return (w > 0 && h > 0 && matches!(c, 1 | 3)).then_some((w, h, c));
+        }
+        if len < 2 || marker == 0xDA {
+            return None;
+        }
+        i += 2 + len;
+    }
+}
+
+/// A one-page PDF showing the JPEG, the page A4 wide.
+pub fn picture(jpeg: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use lopdf::{Stream, dictionary};
+    let (w, h, c) = jpeg_size(jpeg).ok_or_else(|| anyhow::anyhow!("not a JPEG"))?;
+    let (pw, ph) = (595.0_f32, 595.0 * h as f32 / w as f32);
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => i64::from(w), "Height" => i64::from(h),
+            "ColorSpace" => if c == 1 { "DeviceGray" } else { "DeviceRGB" }, "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpeg.to_vec(),
+    ));
+    let content = doc.add_object(Stream::new(dictionary! {}, format!("q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q").into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), pw.into(), ph.into()],
+        "Resources" => dictionary! {"XObject" => dictionary! {"Im0" => image}},
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}),
+    );
+    let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+    doc.trailer.set("Root", catalog);
+    save(doc)
+}
+
+/// PDFs and JPEGs one after another, as one PDF.
+pub fn join(parts: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+    let as_pdf = |p: &[u8]| if jpeg_size(p).is_some() { picture(p) } else { Ok(p.to_vec()) };
+    let (first, rest) = parts.split_first().ok_or_else(|| anyhow::anyhow!("nothing to join"))?;
+    let mut out = as_pdf(first)?;
+    for p in rest {
+        out = append(&out, &as_pdf(p)?)?;
+    }
+    Ok(out)
+}
+
 pub fn page_count(bytes: &[u8]) -> anyhow::Result<usize> {
     Ok(load(bytes)?.get_pages().len())
 }
 
-/// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of the first> | images … | count`.
+/// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of each but the last, comma-separated>
+/// | images … | count`. `append` takes PDFs and JPEGs.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -152,10 +224,18 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             rotate(&input, &turns)?
         }
         (Some("keep"), Some(spec)) => keep(&input, &nums(spec)?)?,
-        (Some("append"), Some(len)) => {
-            let len: usize = len.parse()?;
-            anyhow::ensure!(len <= input.len(), "length past the input");
-            append(&input[..len], &input[len..])?
+        (Some("append"), Some(lens)) => {
+            let mut parts = Vec::new();
+            let mut rest = input.as_slice();
+            for len in lens.split(',').filter(|l| !l.is_empty()) {
+                let len: usize = len.parse()?;
+                anyhow::ensure!(len <= rest.len(), "length past the input");
+                let (part, more) = rest.split_at(len);
+                parts.push(part);
+                rest = more;
+            }
+            parts.push(rest);
+            join(&parts)?
         }
         (Some("count"), None) => page_count(&input)?.to_string().into_bytes(),
         // images 1:1654:2339,3:… ; stdin: the PDF, then each JPEG, as `picture::frames`.
@@ -240,6 +320,23 @@ pub(crate) mod tests {
         assert_eq!((rot(1), rot(2), rot(3)), (None, Some(90), Some(270)));
         assert_eq!(page_count(&pdf).unwrap(), 3);
         assert!(load(b"no pdf").is_err());
+    }
+
+    #[test]
+    fn pdfs_and_jpegs_joined() {
+        let jpeg = crate::picture::Rgb { w: 4, h: 6, px: vec![200; 72] }.jpeg().unwrap();
+        assert_eq!(jpeg_size(&jpeg), Some((4, 6, 3)));
+        assert_eq!(jpeg_size(b"\xFF\xD8\xFF"), None);
+        assert_eq!(jpeg_size(b"%PDF"), None);
+        // Cut short anywhere: no panic, no size.
+        for n in 0..jpeg.len().min(200) {
+            let _ = jpeg_size(&jpeg[..n]);
+        }
+        let out = join(&[&sample(&["eins"]), &jpeg, &sample(&["zwei", "drei"])]).unwrap();
+        assert_eq!(page_count(&out).unwrap(), 4);
+        let doc = Document::load_mem(&out).unwrap();
+        assert!(String::from_utf8_lossy(&doc.get_page_content(doc.get_pages()[&2])).contains("/Im0 Do"));
+        assert!(join(&[&sample(&["eins"]), b"no pdf"]).is_err());
     }
 
     #[test]

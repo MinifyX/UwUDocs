@@ -158,9 +158,11 @@ fn run(st: &AppState, s: &Session) {
             "UPDATE documents SET extracted = ?1 WHERE id = ?2 AND extracted = ?3",
             rusqlite::params![sealed, d.id, old],
         );
-        if let Err(e) = res {
-            tracing::error!("noting copies and continuations: {e}");
-            return;
+        match res {
+            // Changed meanwhile (e.g. by area sorting): look once more on the fresh value.
+            Ok(0) => _ = start_job(st, ("review", s.user_id)),
+            Ok(_) => {}
+            Err(e) => return tracing::error!("noting copies and continuations: {e}"),
         }
     }
 }

@@ -40,6 +40,8 @@ export interface Fields {
   plate?: string | null;
   /** Vehicle identification number (FIN). */
   vin?: string | null;
+  /** Contracts: the last day a notice must arrive (YYYY-MM-DD). */
+  cancel_by?: string | null;
 }
 
 export interface Doc {
@@ -75,6 +77,10 @@ export interface Doc {
   enhanced?: number[];
   /** Pages (from 1) where another document may begin: a question to the person. */
   split_at?: number[];
+  /** An important paper (certificate, ID, will …): found by the server or set by hand. */
+  important?: boolean;
+  /** In search results: the first page (from 1) with a hit. */
+  page?: number | null;
 }
 
 export interface Photos {
@@ -127,7 +133,7 @@ export function acceptKey(key: string) {
   serverKey = fromHex(key);
 }
 
-// The session lives per tab and ends when the tab closes.
+// The token stays in localStorage; the server ends the session after 30 idle days or on logout.
 export const loggedIn = () => localStorage.getItem(TOKEN_KEY) !== null;
 
 const MESSAGES: Record<number, string> = {
@@ -137,7 +143,17 @@ const MESSAGES: Record<number, string> = {
 };
 
 /** One sealed round trip. Returns the body of a 2xx reply. */
-async function call(method: string, path: string, body: Uint8Array = new Uint8Array(), headers: Record<string, string> = {}) {
+const call = async (method: string, path: string, body?: Uint8Array, headers?: Record<string, string>) =>
+  (await exchange(method, path, body, headers)).out;
+
+/** `call`, also returning the reply header `want` (lower case). */
+async function exchange(
+  method: string,
+  path: string,
+  body: Uint8Array = new Uint8Array(),
+  headers: Record<string, string> = {},
+  want?: string,
+) {
   if (!serverKey) throw new ApiError("Nicht verbunden.");
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers = { ...headers, authorization: `Bearer ${token}` };
@@ -160,9 +176,10 @@ async function call(method: string, path: string, body: Uint8Array = new Uint8Ar
       throw new ApiError("Die Antwort kommt nicht vom gepinnten Server.");
     }
     const status = reply.status;
+    const got = want ? reply.header(want) : undefined;
     const out = reply.takeBody();
     reply.free();
-    if (status >= 200 && status < 300) return out;
+    if (status >= 200 && status < 300) return { out, got };
     if (status === 401) localStorage.removeItem(TOKEN_KEY);
     let message = MESSAGES[status];
     if (!message) {
@@ -219,7 +236,6 @@ export const details = (id: string) => json<Details>("GET", `/api/documents/${id
 export const saveFields = (id: string, fields: Fields) => json("PUT", `/api/documents/${id}/fields`, fields);
 export const areas = () => json<{ areas: Area[] }>("GET", "/api/areas").then((r) => r.areas);
 export const saveAreas = (areas: Area[]) => json("PUT", "/api/areas", { areas });
-/** `null` hands the document back to automatic sorting. */
 /** By hand into these areas (`[]`: none); `null` hands the document back to automatic sorting. */
 export const setAreas = (id: string, areas: string[] | null) => json("PUT", `/api/documents/${id}/area`, { areas });
 /** Documents that belong with this one, each with the reason in words. */
@@ -242,8 +258,8 @@ export const merge = (id: string) => json<{ id: string }>("POST", `/api/document
 export const split = (id: string, at?: number[]) =>
   json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
 /** Page `n` of a PDF as a small JPEG, as an object URL the caller revokes. */
-export const pagePicture = async (id: string, n: number) =>
-  URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
+export const pagePicture = async (id: string, n: number, large = false) =>
+  URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}${large ? "?large=true" : ""}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
 export interface Immich {
   url: string | null;
@@ -272,6 +288,19 @@ export const revokeIntake = () => json("POST", "/api/intake/revoke");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
+
+const jsonBody = (body: unknown) => new TextEncoder().encode(JSON.stringify(body));
+
+/** By hand, for good: the automatic guess no longer changes it. */
+export async function setImportant(id: string, important: boolean) {
+  await call("PUT", `/api/documents/${id}/important`, jsonBody({ important }), { "content-type": "application/json" });
+}
+
+/** PDFs and JPEGs of these documents (at most 200) as one PDF, in this order; `skipped` counts what was left out. */
+export async function exportPdf(ids: string[]) {
+  const { out, got } = await exchange("POST", "/api/export", jsonBody({ ids }), { "content-type": "application/json" }, "x-skipped");
+  return { pdf: new Blob([out as Uint8Array<ArrayBuffer>], { type: "application/pdf" }), skipped: Number(got ?? 0) };
+}
 
 export async function upload(file: File) {
   const body = new Uint8Array(await file.arrayBuffer());

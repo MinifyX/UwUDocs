@@ -1,0 +1,238 @@
+// Dev only (`pnpm dev:mock`): the API with made-up documents in memory, so the screens can be seen
+// and screenshotted without a server. vite.config.ts swaps it in for ../api in mode "mock"; the
+// production build never imports it. Every name and number here is invented.
+import type * as real from "../api";
+import type { Area, Details, Doc, Fields, Immich, Vehicle } from "../api";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status = 0,
+  ) {
+    super(message);
+  }
+}
+
+export const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+export const fromHex = (s: string) => new Uint8Array((s.match(/../g) ?? []).map((h) => parseInt(h, 16)));
+
+const KEY = "a1".repeat(32);
+const wait = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
+const DAY = 86400;
+const NOW = Math.floor(Date.now() / 1000);
+const iso = (daysFromNow: number) => new Date((NOW + daysFromNow * DAY) * 1000).toLocaleDateString("sv-SE");
+let seq = 0;
+const id = () => (++seq).toString(16).padStart(64, "0");
+
+const AREAS: Area[] = [
+  { id: "privat", name: "Privat", words: [] },
+  { id: "wohnung", name: "Wohnung", words: ["Stadtwerke"] },
+  { id: "firma", name: "Firma", words: [] },
+];
+
+function doc(
+  title: string,
+  f: Partial<Fields>,
+  more: Partial<Doc> & { age?: number } = {},
+): Doc & { text: string } {
+  const { age = 5, ...rest } = more;
+  return {
+    id: id(),
+    filename: `${title.toLowerCase().replace(/\W+/g, "-")}.pdf`,
+    content_type: "application/pdf",
+    created_at: NOW - age * DAY,
+    status: "done",
+    fields: {
+      kind: "invoice",
+      title,
+      sender: null,
+      doctor: null,
+      date: iso(-age),
+      due: null,
+      total_cents: null,
+      iban: null,
+      invoice_number: null,
+      ...f,
+    },
+    areas: ["privat"],
+    area_by_hand: false,
+    pages: 2,
+    quality: [],
+    turned: 0,
+    duplicate_of: null,
+    merge_with: null,
+    split_from: null,
+    merged: false,
+    trashed_at: null,
+    important: false,
+    text: `${title}\nBeispieltext.`,
+    ...rest,
+  };
+}
+
+const VIN = "WVWZZZ1JZXW004711";
+const docs: (Doc & { text: string })[] = [
+  doc("Jahresabrechnung Strom 2026", { sender: "Stadtwerke Beispielstadt", total_cents: 12840, due: iso(16), iban: "DE89 3704 0044 0532 0130 00", invoice_number: "4711-2026" }, { areas: ["privat", "wohnung"], age: 3, pages: 2 }),
+  doc("Rechnung Heizungswartung", { sender: "Heizungsbau Beispiel", total_cents: 18950, due: iso(-6) }, { age: 20 }),
+  doc("Rechnung Zahnreinigung", { kind: "medical_invoice", sender: "Zahnarztpraxis Muster", doctor: "Dr. Beispiel", total_cents: 8612, due: iso(13) }, { age: 6 }),
+  doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
+  doc("Beitragsrechnung Kfz 2027", { kind: "insurance", sender: "Versicherung Beispiel AG", total_cents: 41200, due: iso(15), plate: "AB-CD 123", vin: VIN }, { age: 14 }),
+  doc("4 gescannte Fotos", { kind: "other", title: null }, { age: 0, filename: "scan-fotos.pdf", pages: 1, photos: { count: 4, note: "Urlaub", date: "2009", done: true, error: null } }),
+  doc("Mobilfunk-Rechnung und Bußgeld", { sender: "Telefonanbieter Beispiel", total_cents: 3999 }, { age: 0, pages: 5, split_at: [3, 5] }),
+  doc("Zulassungsbescheinigung Teil I", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 1, duplicate_of: "" }),
+  doc("Leasingvertrag Fahrzeug", { kind: "contract", sender: "Leasing Beispiel GmbH", total_cents: 28900, cancel_by: iso(40), plate: "AB-CD 123", vin: VIN }, { age: 2, pages: 20 }),
+  doc("Mietvertrag Wohnung", { kind: "contract", sender: "Hausverwaltung Muster", cancel_by: iso(250) }, { age: 45, areas: ["wohnung"], pages: 8 }),
+  doc("Steuerbescheid 2025", { kind: "tax", sender: "Finanzamt Beispielstadt", total_cents: -31200 }, { age: 19 }),
+  doc("Prüfbericht Hauptuntersuchung", { kind: "vehicle", sender: "Prüfstelle", plate: "XY-Z 99", vin: VIN, due: iso(700) }, { age: 28 }),
+  doc("Geburtsurkunde", { kind: "certificate", sender: "Standesamt Beispielstadt" }, { age: 60, important: true, pages: 1 }),
+  doc("Abiturzeugnis", { kind: "certificate", sender: "Gymnasium Beispielstadt" }, { age: 61, important: true }),
+  doc("Werkstattrechnung Inspektion", { kind: "vehicle", sender: "Autohaus Muster", total_cents: 61420, plate: "AB-CD 123" }, { age: 33 }),
+  doc("Unbekannter Brief", { kind: "other", sender: null, title: "Brief" }, { age: 1, quality: ["sehr blass"] }),
+  doc("Bußgeldbescheid Geschwindigkeit", { kind: "vehicle", sender: "Bußgeldstelle Beispielkreis", total_cents: 3000, due: iso(5), plate: "AB-CD 123" }, { age: 4 }),
+];
+// The copy points at an older original.
+docs[6]!.duplicate_of = docs[10]!.id;
+const bin: (Doc & { text: string })[] = [doc("Alter Werbebrief", { kind: "other", sender: "Beispiel Versand" }, { age: 40, trashed_at: NOW - DAY })];
+let cars: Vehicle[] = [];
+let immichState: Immich = { url: "https://immich.example.com", connected: true, album: "Gescannte Fotos" };
+
+const find = (i: string) => {
+  const d = docs.find((x) => x.id === i);
+  if (!d) throw new ApiError("Nicht gefunden.", 404);
+  return d;
+};
+const strip = ({ text: _t, ...d }: Doc & { text: string }): Doc => d;
+
+export async function connect(): Promise<real.KeyCheck> {
+  return { state: "ok", key: KEY };
+}
+export const acceptKey = (_key: string) => undefined;
+export const loggedIn = () => true;
+export const setup = async (_n: string, _p: string, _c: string) => "MOCK-RECOVERY-KEY";
+export const login = async (_n: string, _p: string) => undefined;
+export const recover = async (_n: string, _k: string, _p: string) => undefined;
+export const logout = async () => undefined;
+
+export const documents = (q: string) => {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const list = words.length
+    ? docs
+        .filter((d) => words.every((w) => `${d.fields?.title} ${d.fields?.sender} ${d.text}`.toLowerCase().includes(w)))
+        .map((d) => ({ ...strip(d), match: words[0]!, page: d.pages > 2 ? 3 : 1 }))
+    : docs.map(strip);
+  return wait(list.sort((a, b) => b.created_at - a.created_at));
+};
+export const details = (i: string) => {
+  const d = find(i);
+  return wait<Details>({ status: d.status, fields: d.fields!, text: d.text, edited: false });
+};
+export const saveFields = (i: string, fields: Fields) => wait((find(i).fields = fields));
+export const areas = () => wait(AREAS);
+export const saveAreas = (a: Area[]) => wait(AREAS.splice(0, AREAS.length, ...a));
+export const setAreas = (i: string, a: string[] | null) => {
+  const d = find(i);
+  d.areas = a ?? d.areas;
+  d.area_by_hand = a !== null;
+  return wait({});
+};
+export const related = (i: string) =>
+  wait(docs.filter((d) => d.id !== i && d.fields?.sender && d.fields.sender === find(i).fields?.sender).map((d) => ({ ...strip(d), reason: "gleicher Absender" })));
+export const remove = (i: string) => {
+  const d = find(i);
+  docs.splice(docs.indexOf(d), 1);
+  bin.unshift({ ...d, trashed_at: NOW });
+  return wait({});
+};
+export const trash = () => wait({ documents: bin.map(strip), keep_days: 30 });
+export const restore = (i: string) => {
+  const d = bin.find((x) => x.id === i)!;
+  bin.splice(bin.indexOf(d), 1);
+  docs.push({ ...d, trashed_at: null });
+  return wait({});
+};
+export const purge = (i: string) => wait(bin.splice(bin.findIndex((x) => x.id === i), 1));
+export const undo = (_i: string) => wait({});
+export const dismiss = (i: string, what: "quality" | "duplicate" | "merge" | "photo" | "split") => {
+  const d = find(i);
+  if (what === "quality") d.quality = [];
+  if (what === "duplicate") d.duplicate_of = null;
+  if (what === "merge") d.merge_with = null;
+  if (what === "split") d.split_at = [];
+  return wait({});
+};
+export const merge = async (_i: string) => id();
+export async function split(i: string, at?: number[]) {
+  const d = find(i);
+  const cuts = at ?? d.split_at ?? [];
+  const starts = [1, ...cuts];
+  docs.splice(docs.indexOf(d), 1);
+  const parts = starts.map((s, n) => doc(`${d.fields?.title} (Teil ${n + 1})`, { sender: d.fields?.sender }, { age: 0, pages: (starts[n + 1] ?? d.pages + 1) - s, split_from: d.id }));
+  docs.push(...parts);
+  return wait(parts.map((p) => p.id));
+}
+
+/** A page as a small drawing: a heading bar and grey lines. */
+export async function pagePicture(_i: string, n: number) {
+  const lines = Array.from({ length: 9 }, (_, k) => `<rect x="14" y="${40 + k * 12}" width="${60 + ((k * 37 + n * 13) % 50)}" height="4" fill="#e9dde4"/>`).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="140" height="198"><rect width="140" height="198" fill="#fff"/><rect x="14" y="16" width="${40 + n * 6}" height="9" rx="2" fill="#716672"/>${lines}<text x="120" y="188" font-size="11" fill="#716672" text-anchor="end">${n}</text></svg>`;
+  return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+}
+
+export const immich = () => wait(immichState);
+export const saveImmich = async (url: string, _key: string) => {
+  immichState = { ...immichState, url, connected: true };
+  return { ok: true };
+};
+export const removeImmich = async () => {
+  immichState = { ...immichState, connected: false };
+};
+export const retryImmich = async () => undefined;
+export const vehicles = () => wait(cars);
+export const saveVehicles = async (v: Vehicle[]) => {
+  cars = v;
+};
+export const pairIntake = async () => ({ token: "mock-token", public_key: "b2".repeat(32) });
+export const revokeIntake = async () => undefined;
+export const pinnedKey = () => KEY;
+
+/** A real, tiny PDF with one line of text per page, so the viewer has something to show. */
+function pdf(title: string, pages: number) {
+  const objs: string[] = ["<< /Type /Catalog /Pages 2 0 R >>", ""];
+  const kids: string[] = [];
+  for (let p = 1; p <= pages; p++) {
+    const page = objs.length + 1;
+    const content = `BT /F1 18 Tf 60 760 Td (${title.replace(/[()\\]/g, "").replace(/[^\x20-\x7e]/g, "?")} - Seite ${p}) Tj ET`;
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${page + 1} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>`);
+    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    kids.push(`${page} 0 R`);
+  }
+  objs[1] = `<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${pages} >>`;
+  let out = "%PDF-1.4\n";
+  const offsets = objs.map((o, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(out);
+}
+
+export const download = async (i: string) => {
+  const d = find(i);
+  return pdf(d.fields?.title ?? d.filename, d.pages);
+};
+export async function upload(file: File) {
+  docs.push(doc(file.name, { kind: null, title: null }, { age: 0, filename: file.name, status: "pending" }));
+}
+export const setImportant = async (i: string, on: boolean) => {
+  find(i).important = on;
+};
+// Like the server: PDFs and JPEGs go in, the rest is skipped.
+const exportable = (d: Doc) => d.content_type === "application/pdf" || d.content_type === "image/jpeg";
+export const exportPdf = async (ids: string[]) => ({
+  pdf: new Blob([pdf(`Export (${ids.length})`, Math.max(1, ids.length)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" }),
+  skipped: ids.filter((i) => !exportable(find(i))).length,
+});
+
