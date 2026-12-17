@@ -69,6 +69,20 @@ export interface Doc {
   /** Put together from two documents. */
   merged: boolean;
   trashed_at: number | null;
+  /** A scan of photos only, on its way to Immich. */
+  photos?: Photos | null;
+  /** Pages made readable; the original lies in the bin. */
+  enhanced?: number[];
+}
+
+export interface Photos {
+  count: number;
+  /** What the backs say. */
+  note: string | null;
+  /** Year or month the backs name, e.g. "2009" or "2009-07". */
+  date: string | null;
+  done: boolean;
+  error: string | null;
 }
 
 export interface Area {
@@ -218,10 +232,22 @@ export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
 /** Undoes a split (from any part) or a merge. */
 export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
 /** The person says a note is wrong, for good. */
-export const dismiss = (id: string, what: "quality" | "duplicate" | "merge") =>
+export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo") =>
   json("POST", `/api/documents/${id}/dismiss`, { what });
 /** Appends this document to the one in its `merge_with`; returns the new document's id. */
 export const merge = (id: string) => json<{ id: string }>("POST", `/api/documents/${id}/merge`).then((r) => r.id);
+
+export interface Immich {
+  url: string | null;
+  connected: boolean;
+  album: string;
+}
+export const immich = () => json<Immich>("GET", "/api/immich");
+/** Tries address and key first: `ok: false` with the reason when Immich refuses. */
+export const saveImmich = (url: string, key: string) =>
+  json<{ ok: boolean; error?: string }>("PUT", "/api/immich", { url, key });
+export const removeImmich = () => json("DELETE", "/api/immich");
+export const retryImmich = () => json("POST", "/api/immich/retry");
 
 export interface Vehicle {
   id: string;

@@ -389,6 +389,10 @@ const FACE_MODEL: &[u8] = include_bytes!("../assets/seeta_fd_frontal_v1.0.bin");
 /// where the sky is (much brighter and bluer at one edge), else not at all.
 pub fn upright(img: &Rgb) -> u16 {
     let small = img.shrunk(640);
+    // Too small for a face (and for the detector's windows).
+    if small.w.min(small.h) < 48 {
+        return 0;
+    }
     let Ok(model) = rustface::read_model(std::io::Cursor::new(FACE_MODEL)) else { return 0 };
     let mut detector = rustface::create_detector_with_model(model);
     detector.set_min_face_size(24);
@@ -556,5 +560,6 @@ mod tests {
         assert_eq!(upright(&img), 90);
         let plain = page(200, 120, |_, _| [90, 90, 90]);
         assert_eq!(upright(&plain), 0);
+        assert_eq!(upright(&page(20, 30, |_, _| [9, 9, 9])), 0);
     }
 }
