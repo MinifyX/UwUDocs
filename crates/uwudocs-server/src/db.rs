@@ -58,6 +58,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE documents ADD COLUMN trashed_at INTEGER;
     ALTER TABLE documents ADD COLUMN prepared INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN vehicles BLOB;",
+    // 8: scans that failed while many were read at once: try them again (they read fine alone).
+    "UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

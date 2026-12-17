@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- „Nicht lesbar“ bei Scans, die eingingen, während viele Dokumente gelesen wurden: Ein Dokument ohne Text wird jetzt sofort ein zweites Mal gelesen, und alle bisher nicht lesbaren werden beim nächsten Anmelden noch einmal versucht (Migration 8). Das Log nennt jetzt, welches Programm warum scheiterte (Zeitlimit, Startfehler; Exit-Status auf Debug), nie den Inhalt.
+- Qualität: Fast leere Seiten gelten nicht mehr als „blass“ (Tinte am dunkelsten 0,1 % gemessen).
+
 - Scans aufräumen:
   - Mehrere Dokumente in einer PDF werden automatisch aufgeteilt (an „Seite 1 von n“, neuem Absender, Datum und Anrede). Die ursprüngliche PDF kommt in den Papierkorb, „Aufteilen rückgängig“ im Dokument holt sie zurück.
   - Falsch herum gescannte Seiten werden erkannt (Tesseract-OSD) und in der PDF fest gedreht. Bei Fotos wird nur die Vorschau gedreht.
