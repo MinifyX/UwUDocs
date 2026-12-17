@@ -228,6 +228,10 @@ export async function upload(file: File) {
 export const setImportant = async (i: string, on: boolean) => {
   find(i).important = on;
 };
-export const exportPdf = async (ids: string[]) =>
-  new Blob([pdf(`Export (${ids.length})`, Math.max(1, ids.length)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" });
+// Like the server: PDFs and JPEGs go in, the rest is skipped.
+const exportable = (d: Doc) => d.content_type === "application/pdf" || d.content_type === "image/jpeg";
+export const exportPdf = async (ids: string[]) => ({
+  pdf: new Blob([pdf(`Export (${ids.length})`, Math.max(1, ids.length)) as Uint8Array<ArrayBuffer>], { type: "application/pdf" }),
+  skipped: ids.filter((i) => !exportable(find(i))).length,
+});
 

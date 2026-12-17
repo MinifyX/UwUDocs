@@ -188,6 +188,3 @@ export function clickSelect(
   else next.add(id);
   return { selected: next, anchor: id };
 }
-
-/** Which of these documents the export can put into the PDF; the rest is left out. */
-export const exportable = (d: Doc) => d.content_type === "application/pdf" || d.content_type.startsWith("image/");

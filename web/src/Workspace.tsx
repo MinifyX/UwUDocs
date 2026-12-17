@@ -16,7 +16,6 @@ import {
   addDays,
   deadlines,
   deadlineText,
-  exportable,
   groupByMonth,
   inboxItems,
   KINDS,
@@ -310,12 +309,11 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
 
   async function exportDocs(docs: api.Doc[], name: string) {
     const ids = docs.slice(0, 200).map((d) => d.id);
-    // shortcut: the sealed reply does not expose x-skipped to the web yet; counted from the types instead.
-    const skipped = docs.slice(0, 200).filter((d) => !exportable(d)).length;
     try {
-      saveBlob(await api.exportPdf(ids), name);
+      const { pdf, skipped } = await api.exportPdf(ids);
+      saveBlob(pdf, name);
       toasts.show(
-        skipped ? `Exportiert. ${skipped} ${skipped === 1 ? "Datei ist" : "Dateien sind"} weder PDF noch Bild und fehlen darin.` : "Exportiert.",
+        skipped ? `Exportiert. ${skipped} ${skipped === 1 ? "Datei ist" : "Dateien sind"} weder PDF noch JPEG und fehlen darin.` : "Exportiert.",
         { tone: skipped ? "info" : "success" },
       );
       if (docs.length > 200) toasts.show("Nur die ersten 200 Dokumente sind in der PDF.", { tone: "info" });

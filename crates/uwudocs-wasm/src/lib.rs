@@ -33,6 +33,7 @@ impl Sealed {
 #[wasm_bindgen]
 pub struct Reply {
     status: u16,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -41,6 +42,11 @@ impl Reply {
     #[wasm_bindgen(getter)]
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// A reply header by its lower-case name (e.g. `x-skipped`).
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers.get(name).cloned()
     }
 
     /// The body. Taken once.
@@ -84,7 +90,7 @@ fn open_reply(key: &ResponseKey, sealed: &[u8]) -> Result<Reply, &'static str> {
     let plain = key.open(sealed).map_err(|_| "reply not from the pinned server")?;
     let (head, body) = unframe(&plain).ok_or("reply damaged")?;
     let head: ResponseHead = serde_json::from_slice(head).map_err(|_| "reply damaged")?;
-    Ok(Reply { status: head.status, body: body.to_vec() })
+    Ok(Reply { status: head.status, headers: head.headers, body: body.to_vec() })
 }
 
 #[cfg(test)]
@@ -105,8 +111,10 @@ mod tests {
         assert_eq!(head.headers["authorization"], "Bearer t");
         assert!(body.is_empty());
 
-        let head = serde_json::to_vec(&ResponseHead { status: 200, headers: HashMap::new() }).unwrap();
+        let headers = HashMap::from([("x-skipped".to_owned(), "2".to_owned())]);
+        let head = serde_json::to_vec(&ResponseHead { status: 200, headers }).unwrap();
         let mut reply = open_reply(&sealed.key, &reply_key.seal(&frame(&head, b"{}"))).unwrap();
+        assert_eq!((reply.header("x-skipped"), reply.header("etag")), (Some("2".to_owned()), None));
         assert_eq!((reply.status, reply.take_body()), (200, b"{}".to_vec()));
 
         // Another server's reply, and junk headers, are refused.
