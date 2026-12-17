@@ -73,6 +73,7 @@ const KINDS: [string[], string][] = [
   [["vertrag", "vollmacht", "contract"], "Vertrag & Vollmacht"],
   [["versicherung", "insurance"], "Versicherung"],
   [["bescheinigung", "zeugnis", "urkunde", "certificate"], "Bescheinigung"],
+  [["fahrzeug", "auto", "kfz", "vehicle"], "Fahrzeug"],
   [["sonstiges", "other"], "Sonstiges"],
 ];
 

@@ -21,12 +21,12 @@ pub const MAX_UPLOAD: usize = 100 * 1024 * 1024;
 
 /// Text and fields, sealed together in `documents.extracted`.
 #[derive(Serialize, Deserialize, Default)]
-struct Extracted {
-    text: String,
-    fields: Fields,
+pub(crate) struct Extracted {
+    pub(crate) text: String,
+    pub(crate) fields: Fields,
     /// The person changed the fields by hand.
     #[serde(default)]
-    edited: bool,
+    pub(crate) edited: bool,
     /// `uwudocs_recognize::VERSION` that found the fields; older ones are sorted again at login.
     #[serde(default)]
     version: u32,
@@ -39,9 +39,36 @@ struct Extracted {
     /// The person chose `areas` (maybe none) by hand.
     #[serde(default)]
     area_by_hand: bool,
+    /// Pages read; a PDF with more is cut off at `extract::MAX_PAGES`.
+    #[serde(default)]
+    pages: u32,
+    /// What makes the scan hard to read (see `extract::quality`); `quality_ok`: the person said
+    /// it is fine.
+    #[serde(default)]
+    pub(crate) quality: Vec<String>,
+    #[serde(default)]
+    quality_ok: bool,
+    /// A picture lying turned: the viewer turns it this far clockwise.
+    #[serde(default)]
+    turned: i64,
+    /// Of the stored file, for finding the same file twice.
+    #[serde(default)]
+    pub(crate) sha256: String,
+    /// Another copy of the same document (this one is the worse or later one), and the documents
+    /// the person said are no copy of it.
+    #[serde(default)]
+    pub(crate) duplicate_of: Option<String>,
+    #[serde(default)]
+    pub(crate) not_duplicate: Vec<String>,
+    /// The document this one likely goes on from (its pages belong after that one's), and the
+    /// documents the person said it does not belong to.
+    #[serde(default)]
+    pub(crate) merge_with: Option<String>,
+    #[serde(default)]
+    pub(crate) not_together: Vec<String>,
 }
 
-fn extracted_aad(id: &str) -> Vec<u8> {
+pub(crate) fn extracted_aad(id: &str) -> Vec<u8> {
     [id.as_bytes(), b":extracted"].concat()
 }
 
@@ -49,7 +76,12 @@ fn extracted_aad(id: &str) -> Vec<u8> {
 const MAX_TEXT: usize = 1024 * 1024;
 const RECOGNIZE_CHARS: usize = 64 * 1024;
 /// Total time for reading one document.
-const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Raised when scan preparation (turning, splitting, quality) changes: documents prepared by an
+/// older one go through it again after login.
+pub const PREPARED: i64 = 1;
+/// Days a document stays in the bin.
+const KEEP_TRASHED_DAYS: i64 = 30;
 
 fn truncate(mut s: String, max: usize) -> String {
     if s.len() > max {
@@ -68,7 +100,7 @@ fn session_of(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
 }
 
 /// Marks the owner's job as running; when it already runs, asks it to run once more and says false.
-fn start_job(st: &AppState, key: (&'static str, i64)) -> bool {
+pub(crate) fn start_job(st: &AppState, key: (&'static str, i64)) -> bool {
     let mut jobs = st.jobs.lock().expect("jobs lock");
     if let Some(again) = jobs.get_mut(&key) {
         *again = true;
@@ -79,7 +111,7 @@ fn start_job(st: &AppState, key: (&'static str, i64)) -> bool {
 }
 
 /// After a run: true when the job was asked for again meanwhile; otherwise it ends.
-fn job_again(st: &AppState, key: (&'static str, i64)) -> bool {
+pub(crate) fn job_again(st: &AppState, key: (&'static str, i64)) -> bool {
     let mut jobs = st.jobs.lock().expect("jobs lock");
     if jobs.get(&key) == Some(&true) {
         jobs.insert(key, false);
@@ -92,20 +124,37 @@ fn job_again(st: &AppState, key: (&'static str, i64)) -> bool {
 /// Missing or broken file: nothing can ever read it.
 fn give_up(st: &AppState, id: &str) {
     tracing::warn!("document {id} cannot be decrypted, marking it unreadable");
-    let res = st
-        .db
-        .lock()
-        .expect("db lock")
-        .execute("UPDATE documents SET status = 'unreadable' WHERE id = ?1 AND status = 'pending'", [id]);
+    let res = st.db.lock().expect("db lock").execute(
+        "UPDATE documents SET status = 'unreadable', prepared = ?2 WHERE id = ?1",
+        rusqlite::params![id, PREPARED],
+    );
     if let Err(e) = res {
         tracing::error!("marking document unreadable: {e}");
     }
 }
 
-/// Reads one pending document's text and recognises fields while the owner's key is unlocked;
-/// only the sealed result is stored. Holds one of the server's processing slots throughout.
+/// Reads one document and recognises fields while the owner's key is unlocked; only the sealed
+/// result is stored. New documents (`pending`) and older ones prepared by an older `PREPARED`:
+/// pages lying turned are put upright in the stored PDF, a pile of documents scanned as one is
+/// split into its documents (the pile goes to the bin), the scan's quality is checked. What the
+/// person set (fields, areas, dismissed notes) stays. Holds one of the processing slots throughout.
 async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     let Ok(_turn) = st.processing.clone().acquire_owned().await else { return };
+    let Some((status, old_sealed)) = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row("SELECT status, extracted FROM documents WHERE id = ?1", [id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+        })
+        .optional()
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let fresh = status == "pending";
+    let old = open_extracted(s, id, old_sealed.as_deref()).ok().flatten();
     let blob = match tokio::fs::read(blob_path(st, id)).await {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return give_up(st, id),
@@ -116,45 +165,163 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     else {
         return give_up(st, id);
     };
+    let Some(meta) = meta_of(st, s, id) else { return give_up(st, id) };
+    let mail = is_mail_meta(&meta);
     // No waiting inside the deadline (as many slots as extractor programs), so too slow stays too
     // slow: unreadable, instead of holding back the owner's newer documents in every later run.
-    let text = if is_mail(st, s, id) {
+    let read = if mail {
         // Off the runtime: a large mail must not stall other requests, a hostile one not the worker.
-        tokio::task::spawn_blocking(move || crate::extract::mail_text(&plain)).await.ok().flatten()
+        let plain = plain.clone();
+        tokio::task::spawn_blocking(move || crate::extract::mail_text(&plain)).await.ok().flatten().map(|text| {
+            crate::extract::Read { pages: vec![crate::extract::Page { text, ..Default::default() }], upright: None }
+        })
     } else {
-        let text = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.text(&plain)).await.ok().flatten();
-        drop(plain);
-        text
+        tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.read(&plain)).await.ok().flatten()
     };
-    // Logged out or expired meanwhile: leave it pending, the next login picks it up again.
+    // Logged out or expired meanwhile: leave it, the next login picks it up again.
     if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, s)) {
         return;
     }
-    let status = if text.is_some() { "done" } else { "unreadable" };
-    if text.is_none() {
-        tracing::warn!("document {id}: no text found, marking it unreadable");
+    let mut file: Vec<u8> = plain.to_vec();
+    drop(plain);
+    if let Some(upright) = read.as_ref().and_then(|r| r.upright.clone()) {
+        match replace_file(st, s, id, &upright).await {
+            Ok(()) => file = upright,
+            Err(e) => tracing::error!("storing turned pages of {id}: {e:?}"),
+        }
     }
-    let text = truncate(text.unwrap_or_default(), MAX_TEXT);
-    let fields = tokio::task::spawn_blocking({
-        let head = truncate(text.clone(), RECOGNIZE_CHARS);
-        move || uwudocs_recognize::recognize(&head)
-    })
-    .await
-    .unwrap_or_default();
-    let Ok(json) =
-        serde_json::to_vec(&Extracted { text, fields, version: uwudocs_recognize::VERSION, ..Default::default() })
-    else {
-        return;
+    let Some(read) = read else {
+        tracing::warn!("document {id}: no text found, marking it unreadable");
+        let ex =
+            Extracted { sha256: sha256_hex(&file), version: uwudocs_recognize::VERSION, ..old.unwrap_or_default() };
+        return save_processed(st, s, id, "unreadable", &ex, fresh, old_sealed.as_deref());
     };
+    let old = old.unwrap_or_default();
+    // A pile scanned as one: its documents become documents of their own, the pile goes to the bin.
+    if !old.edited && meta.split_from.is_none() && crate::extract::is_pdf(&file) && read.pages.len() > 1 {
+        let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
+        let cuts = uwudocs_recognize::pages::split_points(&texts);
+        if !cuts.is_empty() && split(st, s, id, &meta, &file, &texts, &cuts).await {
+            let ex = Extracted { text: read.text(), version: uwudocs_recognize::VERSION, ..old };
+            save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+            let _ = st
+                .db
+                .lock()
+                .expect("db lock")
+                .execute("UPDATE documents SET trashed_at = ?1 WHERE id = ?2", rusqlite::params![crate::now(), id]);
+            return;
+        }
+    }
+    let text = truncate(read.text(), MAX_TEXT);
+    let fields = if old.edited {
+        old.fields.clone()
+    } else {
+        let head = truncate(text.clone(), RECOGNIZE_CHARS);
+        tokio::task::spawn_blocking(move || uwudocs_recognize::recognize(&head)).await.unwrap_or_default()
+    };
+    let turned = if crate::extract::is_pdf(&file) { 0 } else { read.pages.first().map_or(0, |p| p.turned) };
+    let ex = Extracted {
+        text,
+        fields,
+        version: uwudocs_recognize::VERSION,
+        pages: u32::try_from(read.pages.len()).unwrap_or(u32::MAX),
+        quality: crate::extract::quality(&read.pages),
+        turned,
+        sha256: sha256_hex(&file),
+        ..old
+    };
+    save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Stores the result, only if nobody changed the document meanwhile: a correction made now wins.
+fn save_processed(st: &AppState, s: &Session, id: &str, status: &str, ex: &Extracted, fresh: bool, old: Option<&[u8]>) {
+    let Ok(json) = serde_json::to_vec(ex) else { return };
     let sealed = s.data_key.seal(&extracted_aad(id), &json);
-    // Only while still pending: a correction made meanwhile wins.
-    let res = st.db.lock().expect("db lock").execute(
-        "UPDATE documents SET status = ?1, extracted = ?2 WHERE id = ?3 AND status = 'pending'",
-        rusqlite::params![status, sealed, id],
-    );
+    let db = st.db.lock().expect("db lock");
+    let res = if fresh {
+        db.execute(
+            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3 WHERE id = ?4 AND status = 'pending'",
+            rusqlite::params![status, sealed, PREPARED, id],
+        )
+    } else {
+        db.execute(
+            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3 WHERE id = ?4 AND extracted IS ?5",
+            rusqlite::params![status, sealed, PREPARED, id, old],
+        )
+    };
     if let Err(e) = res {
         tracing::error!("saving recognised fields: {e}");
     }
+}
+
+/// Replaces the stored file of a document (same id, so the same key binding).
+async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -> Result<(), ApiError> {
+    let (k, aad, plain) = (s.clone(), id.to_owned(), plain.to_vec());
+    let blob = tokio::task::spawn_blocking(move || k.data_key.encrypt_chunked(aad.as_bytes(), &plain)).await?;
+    let tmp = blob_path(st, &format!("{id}.tmp"));
+    tokio::fs::write(&tmp, &blob).await?;
+    tokio::fs::rename(&tmp, blob_path(st, id)).await?;
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET size = ?1 WHERE id = ?2", rusqlite::params![i64::try_from(blob.len())?, id])?;
+    Ok(())
+}
+
+/// Splits the PDF at `cuts` (page indexes where a document begins) into new documents, leaving out
+/// blank pages. False, with nothing stored, when a part cannot be made.
+async fn split(
+    st: &AppState,
+    s: &Arc<Session>,
+    id: &str,
+    meta: &Meta,
+    pdf: &[u8],
+    texts: &[&str],
+    cuts: &[usize],
+) -> bool {
+    let mut bounds = vec![0];
+    bounds.extend_from_slice(cuts);
+    bounds.push(texts.len());
+    let mut parts = Vec::new();
+    for w in bounds.windows(2) {
+        let pages: Vec<String> =
+            (w[0]..w[1]).filter(|&i| !uwudocs_recognize::pages::blank(texts[i])).map(|i| (i + 1).to_string()).collect();
+        if pages.is_empty() {
+            continue;
+        }
+        let Some(part) = st.extractor.pdf(&["keep", &pages.join(",")], pdf).await else { return false };
+        parts.push(part);
+    }
+    if parts.len() < 2 {
+        return false;
+    }
+    let created_at: i64 = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row("SELECT created_at FROM documents WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap_or_else(|_| crate::now());
+    let stem =
+        meta.filename.strip_suffix(".pdf").or_else(|| meta.filename.strip_suffix(".PDF")).unwrap_or(&meta.filename);
+    let n = parts.len();
+    for (k, part) in parts.into_iter().enumerate() {
+        let m = Meta {
+            filename: format!("{stem} (Teil {} von {n}).pdf", k + 1),
+            content_type: "application/pdf".into(),
+            source: meta.source.clone(),
+            split_from: Some(id.to_owned()),
+            ..Meta::default()
+        };
+        if let Err(e) = store(st, s, m, created_at, part.into()).await {
+            tracing::error!("storing a part of {id}: {e:?}");
+        }
+    }
+    true
 }
 
 /// After login: recognises again, from the stored text, every document read by older rules and
@@ -164,7 +331,9 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
     tokio::task::spawn_blocking(move || {
         let ids: Vec<String> = {
             let db = st.db.lock().expect("db lock");
-            let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
+            let Ok(mut q) = db
+                .prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL AND trashed_at IS NULL")
+            else {
                 return;
             };
             q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
@@ -220,7 +389,7 @@ pub fn sort_into_areas(st: &AppState, s: &Arc<Session>) {
     });
 }
 
-fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Extracted)> {
+pub(crate) fn sealed_extracted(st: &AppState, s: &Session, id: &str) -> Option<(Vec<u8>, Extracted)> {
     let old: Vec<u8> = st
         .db
         .lock()
@@ -245,7 +414,9 @@ fn sort_blocking(st: &AppState, s: &Session) {
     };
     let ids: Vec<String> = {
         let db = st.db.lock().expect("db lock");
-        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL") else {
+        let Ok(mut q) =
+            db.prepare("SELECT id FROM documents WHERE owner = ?1 AND extracted IS NOT NULL AND trashed_at IS NULL")
+        else {
             return;
         };
         q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
@@ -290,11 +461,20 @@ fn sort_blocking(st: &AppState, s: &Session) {
     }
 }
 
-/// The owner's oldest pending document not tried in this run.
+/// The owner's oldest pending document not tried in this run; else the oldest prepared by an older
+/// `PREPARED`.
 fn next_pending(st: &AppState, user_id: i64, tried: &std::collections::HashSet<String>) -> Option<String> {
     let db = st.db.lock().expect("db lock");
-    let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND status = 'pending' ORDER BY rowid").ok()?;
-    q.query_map([user_id], |r| r.get::<_, String>(0)).ok()?.filter_map(Result::ok).find(|id| !tried.contains(id))
+    let mut q = db
+        .prepare(
+            "SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NULL AND (status = 'pending' OR prepared < ?2)
+             ORDER BY status != 'pending', rowid",
+        )
+        .ok()?;
+    q.query_map(rusqlite::params![user_id, PREPARED], |r| r.get::<_, String>(0))
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|id| !tried.contains(id))
 }
 
 /// Reads the owner's pending documents one at a time, oldest first (after upload, intake, login,
@@ -322,6 +502,7 @@ pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
             && let Some(s) = session_of(&st, key.1)
         {
             sort_into_areas(&st, &s);
+            crate::review::start(&st, &s);
         }
     });
 }
@@ -334,21 +515,29 @@ fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option
     Ok(Some(ex))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Meta {
     pub filename: String,
     pub content_type: String,
     /// Where the intake agent took it from, e.g. `uwumail:<emailId>`; see `IntakeHead::source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Cut out of this pile (see `split`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<String>,
+    /// Put together from these documents (see `merge`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_from: Vec<String>,
+}
+
+pub(crate) fn meta_of(st: &AppState, s: &Session, id: &str) -> Option<Meta> {
+    let m = owned_meta(st, s.user_id, id).ok()?;
+    serde_json::from_slice(&s.data_key.open(id.as_bytes(), &m).ok()?).ok()
 }
 
 /// Filed mails (`message/rfc822`, `.eml`) are read as mails, not as their raw source text.
-fn is_mail(st: &AppState, s: &Session, id: &str) -> bool {
-    let meta = owned_meta(st, s.user_id, id).ok().and_then(|m| s.data_key.open(id.as_bytes(), &m).ok());
-    meta.and_then(|m| serde_json::from_slice::<Meta>(&m).ok()).is_some_and(|m| {
-        m.content_type.eq_ignore_ascii_case("message/rfc822") || m.filename.to_ascii_lowercase().ends_with(".eml")
-    })
+fn is_mail_meta(m: &Meta) -> bool {
+    m.content_type.eq_ignore_ascii_case("message/rfc822") || m.filename.to_ascii_lowercase().ends_with(".eml")
 }
 
 fn blob_path(st: &AppState, id: &str) -> std::path::PathBuf {
@@ -383,7 +572,7 @@ pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
             .filter(|t| (1..=crate::now()).contains(t))
             .ok_or(ApiError::BadRequest("X-Created-At must be Unix seconds in the past"))?,
     };
-    let id = store(&st, &s, Meta { filename, content_type, source: None }, created_at, body).await?;
+    let id = store(&st, &s, Meta { filename, content_type, ..Meta::default() }, created_at, body).await?;
     Ok(Json(json!({ "id": id, "status": "pending" })))
 }
 
@@ -413,7 +602,7 @@ pub(crate) async fn store(
     Ok(id)
 }
 
-type Row = (String, Vec<u8>, i64, String, Option<Vec<u8>>);
+type Row = (String, Vec<u8>, i64, String, Option<Vec<u8>>, Option<i64>);
 
 fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
     Ok(st
@@ -421,9 +610,9 @@ fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
         .lock()
         .expect("db lock")
         .query_row(
-            "SELECT id, meta, created_at, status, extracted FROM documents WHERE id = ?1 AND owner = ?2",
+            "SELECT id, meta, created_at, status, extracted, trashed_at FROM documents WHERE id = ?1 AND owner = ?2",
             rusqlite::params![id, user_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?)
 }
@@ -432,7 +621,8 @@ fn row(st: &AppState, user_id: i64, id: &str) -> Result<Option<Row>, ApiError> {
 fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Extracted>)) -> Result<(), ApiError> {
     let ids: Vec<String> = {
         let db = st.db.lock().expect("db lock");
-        let mut q = db.prepare("SELECT id FROM documents WHERE owner = ?1 ORDER BY created_at DESC")?;
+        let mut q =
+            db.prepare("SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NULL ORDER BY created_at DESC")?;
         q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     for id in ids {
@@ -446,20 +636,29 @@ fn each_document(st: &AppState, s: &Session, mut f: impl FnMut(Value, Option<Ext
 
 fn summary(
     s: &Session,
-    (id, meta, created_at, status, extracted): &Row,
+    (id, meta, created_at, status, extracted, trashed_at): &Row,
 ) -> Result<(Value, Option<Extracted>), ApiError> {
     let m: Meta = serde_json::from_slice(&s.data_key.open(id.as_bytes(), meta).map_err(anyhow::Error::from)?)?;
     let ex = open_extracted(s, id, extracted.as_deref())?;
+    let e = ex.as_ref();
     let v = json!({
         "id": id,
         "filename": m.filename,
         "content_type": m.content_type,
         "created_at": created_at,
         "status": status,
-        "fields": ex.as_ref().map(|e| &e.fields),
-        "areas": ex.as_ref().map_or(&[][..], |e| &e.areas[..]),
-        "area_by_hand": ex.as_ref().is_some_and(|e| e.area_by_hand),
+        "fields": e.map(|e| &e.fields),
+        "areas": e.map_or(&[][..], |e| &e.areas[..]),
+        "area_by_hand": e.is_some_and(|e| e.area_by_hand),
         "source": m.source,
+        "pages": e.map_or(0, |e| e.pages),
+        "quality": e.filter(|e| !e.quality_ok).map_or(&[][..], |e| &e.quality[..]),
+        "turned": e.map_or(0, |e| e.turned),
+        "duplicate_of": e.and_then(|e| e.duplicate_of.as_deref()),
+        "merge_with": e.and_then(|e| e.merge_with.as_deref()),
+        "split_from": m.split_from,
+        "merged": !m.merged_from.is_empty(),
+        "trashed_at": trashed_at,
     });
     Ok((v, ex))
 }
@@ -612,8 +811,9 @@ pub async fn related(
         drop(target);
         let ids: Vec<(String, i64)> = {
             let db = st.db.lock().expect("db lock");
-            let mut q =
-                db.prepare("SELECT id, created_at FROM documents WHERE owner = ?1 AND extracted IS NOT NULL")?;
+            let mut q = db.prepare(
+                "SELECT id, created_at FROM documents WHERE owner = ?1 AND extracted IS NOT NULL AND trashed_at IS NULL",
+            )?;
             q.query_map([s.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         let my_time = ids.iter().find(|(x, _)| *x == id).map_or(0, |(_, t)| *t);
@@ -658,7 +858,7 @@ pub async fn related(
 pub const MAX_FIELDS_BODY: usize = 16 * 1024;
 
 fn check_fields(f: &Fields) -> Result<(), ApiError> {
-    let texts = [&f.title, &f.sender, &f.doctor, &f.iban, &f.invoice_number];
+    let texts = [&f.title, &f.sender, &f.doctor, &f.iban, &f.invoice_number, &f.plate, &f.vin];
     if texts.iter().any(|t| t.as_ref().is_some_and(|t| t.chars().count() > 200)) {
         return Err(ApiError::BadRequest("fields are limited to 200 characters"));
     }
@@ -729,6 +929,7 @@ pub async fn set_area(
     Ok(Json(json!({})))
 }
 
+/// Into the bin; it is deleted for good after `KEEP_TRASHED_DAYS` or by `purge`.
 pub async fn delete(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -736,10 +937,238 @@ pub async fn delete(
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     owned_meta(&st, s.user_id, &id)?;
-    st.db.lock().expect("db lock").execute("DELETE FROM documents WHERE id = ?1", [&id])?;
-    // The row is gone first: a leftover file is unreadable garbage, a leftover row would be a broken document.
-    let _ = tokio::fs::remove_file(blob_path(&st, &id)).await;
+    trash(&st, &[id.as_str()])?;
     Ok(Json(json!({})))
+}
+
+fn trash(st: &AppState, ids: &[&str]) -> Result<(), ApiError> {
+    let db = st.db.lock().expect("db lock");
+    for id in ids {
+        db.execute(
+            "UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NULL",
+            rusqlite::params![crate::now(), id],
+        )?;
+    }
+    Ok(())
+}
+
+fn untrash(st: &AppState, ids: &[&str]) -> Result<(), ApiError> {
+    let db = st.db.lock().expect("db lock");
+    for id in ids {
+        db.execute("UPDATE documents SET trashed_at = NULL WHERE id = ?1", [id])?;
+    }
+    Ok(())
+}
+
+/// Deletes for good: the row first, so a leftover file is unreadable garbage, never a broken document.
+async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
+    st.db.lock().expect("db lock").execute("DELETE FROM documents WHERE id = ?1", [id])?;
+    let _ = tokio::fs::remove_file(blob_path(st, id)).await;
+    Ok(())
+}
+
+/// The bin, latest first.
+pub async fn list_trash(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let out = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
+        let ids: Vec<String> = {
+            let db = st.db.lock().expect("db lock");
+            let mut q = db.prepare(
+                "SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NOT NULL ORDER BY trashed_at DESC",
+            )?;
+            q.query_map([s.user_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = row(&st, s.user_id, &id)? {
+                out.push(summary(&s, &r)?.0);
+            }
+        }
+        Ok(out)
+    })
+    .await??;
+    Ok(Json(json!({ "documents": out, "keep_days": KEEP_TRASHED_DAYS })))
+}
+
+/// The owner's documents made from `id`: parts of a split pile, or a merge of it.
+fn made_from(st: &AppState, s: &Session, id: &str) -> Vec<String> {
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1") else { return Vec::new() };
+        q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
+    };
+    ids.into_iter()
+        .filter(|x| {
+            meta_of(st, s, x)
+                .is_some_and(|m| m.split_from.as_deref() == Some(id) || m.merged_from.iter().any(|f| f == id))
+        })
+        .collect()
+}
+
+/// Back out of the bin. A split pile takes the place of its parts again (they go to the bin).
+pub async fn restore(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    owned_meta(&st, s.user_id, &id)?;
+    let parts = made_from(&st, &s, &id);
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    trash(&st, &parts)?;
+    untrash(&st, &[id.as_str()])?;
+    crate::review::start(&st, &s);
+    Ok(Json(json!({})))
+}
+
+/// Undoes a split (from any of its parts) or a merge: the earlier documents come back, the made
+/// ones go to the bin.
+pub async fn undo(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let meta = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let (back, gone) = if let Some(pile) = meta.split_from {
+        let parts = made_from(&st, &s, &pile);
+        (vec![pile], parts)
+    } else if !meta.merged_from.is_empty() {
+        (meta.merged_from, vec![id.clone()])
+    } else {
+        return Err(ApiError::Conflict("nothing to undo"));
+    };
+    for b in &back {
+        owned_meta(&st, s.user_id, b)?;
+    }
+    trash(&st, &gone.iter().map(String::as_str).collect::<Vec<_>>())?;
+    untrash(&st, &back.iter().map(String::as_str).collect::<Vec<_>>())?;
+    crate::review::start(&st, &s);
+    Ok(Json(json!({ "restored": back })))
+}
+
+/// Deletes one document in the bin for good.
+pub async fn purge(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    owned_meta(&st, s.user_id, &id)?;
+    let trashed: bool = st.db.lock().expect("db lock").query_row(
+        "SELECT trashed_at IS NOT NULL FROM documents WHERE id = ?1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    if !trashed {
+        return Err(ApiError::Conflict("only documents in the bin can be deleted for good"));
+    }
+    erase(&st, &id).await?;
+    Ok(Json(json!({})))
+}
+
+/// Empties what has been in the owner's bin longer than `KEEP_TRASHED_DAYS`.
+pub fn purge_old(st: &AppState, s: &Session) {
+    let ids: Vec<String> = {
+        let db = st.db.lock().expect("db lock");
+        let Ok(mut q) = db.prepare("SELECT id FROM documents WHERE owner = ?1 AND trashed_at < ?2") else { return };
+        q.query_map(rusqlite::params![s.user_id, crate::now() - KEEP_TRASHED_DAYS * 86_400], |r| r.get(0))
+            .map(|r| r.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    };
+    let st = st.clone();
+    tokio::spawn(async move {
+        for id in ids {
+            if let Err(e) = erase(&st, &id).await {
+                tracing::error!("emptying the bin: {e:?}");
+            }
+        }
+    });
+}
+
+#[derive(Deserialize)]
+pub struct Dismiss {
+    what: String,
+}
+
+/// The person says a note is wrong: the scan is fine, it is no copy, it does not belong there.
+/// Kept for good.
+pub async fn dismiss(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Dismiss>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (_, ex) = owned_extracted(&st, &s, &id)?;
+    let Some(mut ex) = ex else { return Err(ApiError::Conflict("document is still being read")) };
+    match body.what.as_str() {
+        "quality" => ex.quality_ok = true,
+        "duplicate" => {
+            if let Some(d) = ex.duplicate_of.take() {
+                ex.not_duplicate.push(d);
+            }
+        }
+        "merge" => {
+            if let Some(m) = ex.merge_with.take() {
+                ex.not_together.push(m);
+            }
+        }
+        _ => return Err(ApiError::BadRequest("what: quality, duplicate or merge")),
+    }
+    let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&ex)?);
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    Ok(Json(json!({})))
+}
+
+async fn plaintext(st: &AppState, s: &Arc<Session>, id: &str) -> Result<Vec<u8>, ApiError> {
+    let blob = tokio::fs::read(blob_path(st, id)).await?;
+    let (k, aad) = (s.clone(), id.to_owned());
+    let plain = tokio::task::spawn_blocking(move || k.data_key.decrypt_chunked(aad.as_bytes(), &blob))
+        .await?
+        .map_err(anyhow::Error::from)?;
+    Ok(plain.to_vec())
+}
+
+/// Puts this document's pages after those of the one it likely goes on from (`merge_with`), as a
+/// new document; both go to the bin.
+pub async fn merge(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (_, ex) = owned_extracted(&st, &s, &id)?;
+    let first = ex.and_then(|e| e.merge_with).ok_or(ApiError::Conflict("nothing to merge with"))?;
+    let meta = meta_of(&st, &s, &first).ok_or(ApiError::NotFound)?;
+    let (a, b) = (plaintext(&st, &s, &first).await?, plaintext(&st, &s, &id).await?);
+    if !crate::extract::is_pdf(&a) || !crate::extract::is_pdf(&b) {
+        return Err(ApiError::Conflict("only PDFs can be put together"));
+    }
+    let len = a.len().to_string();
+    let both = st
+        .extractor
+        .pdf(&["append", &len], &[a, b].concat())
+        .await
+        .ok_or(ApiError::Conflict("the PDFs could not be put together"))?;
+    let created_at: i64 =
+        st.db
+            .lock()
+            .expect("db lock")
+            .query_row("SELECT created_at FROM documents WHERE id = ?1", [&first], |r| r.get(0))?;
+    let m = Meta {
+        filename: meta.filename,
+        content_type: "application/pdf".into(),
+        source: meta.source,
+        merged_from: vec![first.clone(), id.clone()],
+        ..Meta::default()
+    };
+    let new = store(&st, &s, m, created_at, both.into()).await?;
+    trash(&st, &[first.as_str(), id.as_str()])?;
+    Ok(Json(json!({ "id": new })))
 }
 
 fn percent_decode(s: &str) -> String {

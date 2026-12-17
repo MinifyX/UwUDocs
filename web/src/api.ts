@@ -23,6 +23,7 @@ export type Kind =
   | "contract"
   | "insurance"
   | "certificate"
+  | "vehicle"
   | "other";
 
 export interface Fields {
@@ -35,6 +36,10 @@ export interface Fields {
   total_cents: number | null;
   iban: string | null;
   invoice_number: string | null;
+  /** Number plate, e.g. "KR-AB 123". */
+  plate?: string | null;
+  /** Vehicle identification number (FIN). */
+  vin?: string | null;
 }
 
 export interface Doc {
@@ -50,6 +55,20 @@ export interface Doc {
   area_by_hand: boolean;
   /** In search results: the text a building block found, e.g. "Kundennummer: 4711". */
   match?: string | null;
+  pages: number;
+  /** Why the scan is hard to read; empty when fine or the person said so. */
+  quality: string[];
+  /** Degrees the picture has to be turned clockwise to stand upright (PDFs are turned already). */
+  turned: number;
+  /** This is a copy of that document. */
+  duplicate_of: string | null;
+  /** This likely goes on from that document. */
+  merge_with: string | null;
+  /** Cut out of that pile. */
+  split_from: string | null;
+  /** Put together from two documents. */
+  merged: boolean;
+  trashed_at: number | null;
 }
 
 export interface Area {
@@ -190,7 +209,28 @@ export const setAreas = (id: string, areas: string[] | null) => json("PUT", `/ap
 /** Documents that belong with this one, each with the reason in words. */
 export const related = (id: string) =>
   json<{ related: (Doc & { reason: string })[] }>("GET", `/api/documents/${id}/related`).then((r) => r.related);
+/** Into the bin; back with `restore` for some days. */
 export const remove = (id: string) => json("DELETE", `/api/documents/${id}`);
+export const trash = () => json<{ documents: Doc[]; keep_days: number }>("GET", "/api/trash");
+export const restore = (id: string) => json("POST", `/api/documents/${id}/restore`);
+/** Deletes a document in the bin for good. */
+export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
+/** Undoes a split (from any part) or a merge. */
+export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
+/** The person says a note is wrong, for good. */
+export const dismiss = (id: string, what: "quality" | "duplicate" | "merge") =>
+  json("POST", `/api/documents/${id}/dismiss`, { what });
+/** Appends this document to the one in its `merge_with`; returns the new document's id. */
+export const merge = (id: string) => json<{ id: string }>("POST", `/api/documents/${id}/merge`).then((r) => r.id);
+
+export interface Vehicle {
+  id: string;
+  name: string;
+  /** Plates and FINs that are this car. */
+  keys: string[];
+}
+export const vehicles = () => json<{ vehicles: Vehicle[] }>("GET", "/api/vehicles").then((r) => r.vehicles);
+export const saveVehicles = (vehicles: Vehicle[]) => json("PUT", "/api/vehicles", { vehicles });
 /** A new upload token for an agent (UwUMail, scanner) and the account's intake key. */
 export const pairIntake = () => json<{ token: string; public_key: string }>("POST", "/api/intake/pair");
 /** Every agent token stops working. */

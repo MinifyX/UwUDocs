@@ -44,6 +44,18 @@ fn main() {
                 name
             );
         }
+        if std::env::var_os("SPLITS").is_some() {
+            let text = d["text"].as_str().unwrap_or("");
+            let pages: Vec<&str> = text.split('\x0c').collect();
+            let cuts = uwudocs_recognize::pages::split_points(&pages);
+            if !cuts.is_empty() || uwudocs_recognize::pages::garbled(text) {
+                println!("SEITEN {} {cuts:?} kaputt={}", name, uwudocs_recognize::pages::garbled(text));
+                for c in &cuts {
+                    let p = &pages[*c];
+                    println!("  {c}: {}", uwudocs_recognize::pages::explain(pages[0], pages[c - 1], p));
+                }
+            }
+        }
         let got = serde_json::to_value(f.kind).unwrap().as_str().unwrap_or("none").to_owned();
         let want = d["label"].as_str().unwrap_or("").to_owned();
         if got == want {

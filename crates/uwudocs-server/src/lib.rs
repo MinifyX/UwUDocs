@@ -6,9 +6,12 @@ pub mod db;
 pub mod documents;
 pub mod extract;
 pub mod intake;
+pub mod pdf;
 pub mod related;
+pub mod review;
 pub mod sealed;
 pub mod search;
+pub mod vehicles;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -202,6 +205,19 @@ fn api(state: AppState) -> Router {
         .route("/api/documents/{id}", get(documents::download).delete(documents::delete))
         .route("/api/documents/{id}/details", get(documents::details))
         .route("/api/documents/{id}/related", get(documents::related))
+        .route("/api/documents/{id}/restore", post(documents::restore))
+        .route("/api/documents/{id}/undo", post(documents::undo))
+        .route("/api/documents/{id}/merge", post(documents::merge))
+        .route(
+            "/api/documents/{id}/dismiss",
+            post(documents::dismiss).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route("/api/trash", get(documents::list_trash))
+        .route("/api/trash/{id}", axum::routing::delete(documents::purge))
+        .route(
+            "/api/vehicles",
+            get(vehicles::list).put(vehicles::set).layer(axum::extract::DefaultBodyLimit::max(vehicles::MAX_BODY)),
+        )
         .route(
             "/api/documents/{id}/fields",
             axum::routing::put(documents::set_fields)

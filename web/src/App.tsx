@@ -25,6 +25,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import * as api from "./api";
 import * as search from "./search";
 import { euro, euroInput, isoToDe, keepTouched, pairingCode, parseEuro } from "./format";
+import { cars, costs, upcoming, type Car } from "./vehicles";
 
 const toasts = createToasts();
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -262,6 +263,7 @@ const KINDS: Record<api.Kind, string> = {
   contract: "Vertrag & Vollmacht",
   insurance: "Versicherung",
   certificate: "Bescheinigung",
+  vehicle: "Fahrzeug",
   other: "Sonstiges",
 };
 
@@ -280,6 +282,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   const [area, setArea] = useState("all");
   const [editAreas, setEditAreas] = useState(false);
   const [link, setLink] = useState<"pair" | "revoke" | null>(null);
+  const [view, setView] = useState<"vehicles" | "due" | "trash" | null>(null);
   const [uploading, setUploading] = useState<{
     name: string;
     done: number;
@@ -460,6 +463,16 @@ function Documents({ onLogout }: { onLogout: () => void }) {
         />
         <Menu
           align="end"
+          label="Übersichten"
+          trigger={(p) => <IconButton icon={ICONS.more} label="Übersichten" {...p} onClick={p.toggle} />}
+          items={[
+            { label: "Fahrzeuge", icon: ICONS.card, onSelect: () => setView("vehicles") },
+            { label: "Fristen", icon: ICONS.reminder, onSelect: () => setView("due") },
+            { label: "Papierkorb", icon: ICONS.delete, onSelect: () => setView("trash") },
+          ]}
+        />
+        <Menu
+          align="end"
           label="Verbindungen"
           trigger={(p) => <IconButton icon={ICONS.connect} label="Verbindungen" {...p} onClick={p.toggle} />}
           items={[
@@ -596,6 +609,9 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                                   .map((a) => <Tag key={a.id}>{a.name}</Tag>)}
                               {d.status === "pending" && <Tag>wird gelesen</Tag>}
                               {d.status === "unreadable" && <Tag tone="warning">nicht lesbar</Tag>}
+                              {d.quality.length > 0 && <Tag tone="warning">schlechte Qualität</Tag>}
+                              {d.duplicate_of && <Tag tone="warning">doppelt</Tag>}
+                              {d.merge_with && <Tag>zusammenführen?</Tag>}
                               {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
                                 <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>
                               )}
@@ -615,6 +631,7 @@ function Documents({ onLogout }: { onLogout: () => void }) {
               key={selected.id}
               doc={selected}
               areas={areas}
+              find={(id) => docs?.find((d) => d.id === id)}
               onOpen={setOpen}
               onClose={() => {
                 backTo.current = selected.id;
@@ -648,6 +665,24 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       )}
       {link === "pair" && <PairDialog onClose={() => setLink(null)} onError={fail} />}
       {link === "revoke" && <RevokeDialog onClose={() => setLink(null)} onError={fail} />}
+      {view === "trash" && (
+        <TrashDialog
+          onClose={() => setView(null)}
+          onChanged={() => loadRef.current()}
+          onError={fail}
+        />
+      )}
+      {(view === "vehicles" || view === "due") && (
+        <OverviewDialog
+          view={view}
+          onClose={() => setView(null)}
+          onOpen={(d) => {
+            setView(null);
+            setOpen(d);
+          }}
+          onError={fail}
+        />
+      )}
     </>
   );
 }
@@ -932,11 +967,16 @@ const TEXT_FIELDS = [
   ["doctor", "Arzt"],
   ["invoice_number", "Rechnungsnummer"],
   ["iban", "IBAN"],
+  ["plate", "Kennzeichen"],
+  ["vin", "FIN"],
 ] as const;
+// Only shown for cars, or where the server found one.
+const CAR_FIELDS: readonly string[] = ["plate", "vin"];
 
 function DocumentPanel({
   doc,
   areas,
+  find,
   onOpen,
   onClose,
   onChanged,
@@ -944,6 +984,7 @@ function DocumentPanel({
 }: {
   doc: api.Doc;
   areas: api.Area[];
+  find: (id: string) => api.Doc | undefined;
   onOpen: (doc: api.Doc) => void;
   onClose: () => void;
   onChanged: (deleted: boolean) => void;
@@ -953,7 +994,7 @@ function DocumentPanel({
   const [related, setRelated] = useState<(api.Doc & { reason: string })[]>([]);
   const [fields, setFields] = useState<api.Fields | null>(null);
   const [total, setTotal] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "delete">("");
+  const [busy, setBusy] = useState<"" | "save" | "delete" | "note">("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   // Shown at once; the list brings the server's answer later.
   const [areaPick, setAreaPick] = useState<string[] | null>(null);
@@ -1053,6 +1094,23 @@ function DocumentPanel({
       setConfirmDelete(false);
     }
   }
+
+  /** One click on a note: the server call, what to say, and whether this document is gone. */
+  async function act(call: () => Promise<unknown>, done: string, gone: boolean) {
+    setBusy("note");
+    try {
+      await call();
+      toasts.show(done, { tone: "success" });
+      onChanged(gone);
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy("");
+    }
+  }
+  const original = doc.duplicate_of ? find(doc.duplicate_of) : undefined;
+  const before = doc.merge_with ? find(doc.merge_with) : undefined;
+  const noteBusy = busy !== "";
 
   const shownAreas = areaPick ?? doc.areas ?? [];
   async function moveTo(next: string[] | null) {
@@ -1156,6 +1214,69 @@ function DocumentPanel({
           </ul>
         </section>
       )}
+      {doc.quality.length > 0 && (
+        <Hint tone="warning">
+          <p>Schwer lesbar: {doc.quality.join("; ")}. Am besten neu scannen.</p>
+          <Note>
+            <Button size="sm" disabled={noteBusy} onClick={() => void act(() => api.dismiss(doc.id, "quality"), "Wird nicht mehr gemeldet.", false)}>
+              Nicht mehr melden
+            </Button>
+          </Note>
+        </Hint>
+      )}
+      {doc.duplicate_of && (
+        <Hint tone="warning">
+          <p>
+            Doppelt: Das ist eine Kopie von „{original ? label(original) : "einem anderen Dokument"}“. Die besser lesbare
+            Fassung bleibt.
+          </p>
+          <Note>
+            <Button size="sm" variant="danger" disabled={noteBusy} onClick={() => void act(() => api.remove(doc.id), "Kopie in den Papierkorb gelegt.", true)}>
+              Diese Kopie löschen
+            </Button>
+            <Button size="sm" disabled={noteBusy} onClick={() => void act(() => api.dismiss(doc.id, "duplicate"), "Gemerkt: kein Duplikat.", false)}>
+              Ist kein Duplikat
+            </Button>
+            {original && (
+              <Button size="sm" variant="ghost" onClick={() => onOpen(original)}>
+                Original öffnen
+              </Button>
+            )}
+          </Note>
+        </Hint>
+      )}
+      {doc.merge_with && (
+        <Hint>
+          <p>Geht wohl weiter von „{before ? label(before) : "einem anderen Dokument"}“. Zu einer PDF zusammenführen?</p>
+          <Note>
+            <Button size="sm" variant="primary" disabled={noteBusy} onClick={() => void act(() => api.merge(doc.id), "Zusammengeführt. Die beiden Teile liegen im Papierkorb.", true)}>
+              Zusammenführen
+            </Button>
+            <Button size="sm" disabled={noteBusy} onClick={() => void act(() => api.dismiss(doc.id, "merge"), "Gemerkt: gehört nicht zusammen.", false)}>
+              Nein
+            </Button>
+            {before && (
+              <Button size="sm" variant="ghost" onClick={() => onOpen(before)}>
+                Anderes öffnen
+              </Button>
+            )}
+          </Note>
+        </Hint>
+      )}
+      {(doc.split_from || doc.merged) && (
+        <Hint>
+          <p>
+            {doc.split_from
+              ? "Aus einer PDF mit mehreren Dokumenten herausgetrennt."
+              : "Aus zwei Dokumenten zusammengeführt."}
+          </p>
+          <Note>
+            <Button size="sm" disabled={noteBusy} onClick={() => void act(() => api.undo(doc.id), "Rückgängig gemacht.", true)}>
+              {doc.split_from ? "Aufteilen rückgängig" : "Zusammenführen rückgängig"}
+            </Button>
+          </Note>
+        </Hint>
+      )}
       <Preview doc={doc} file={file} />
       {!fields ? (
         <Spinner />
@@ -1186,7 +1307,7 @@ function DocumentPanel({
                 </Select>
               )}
             </Field>
-            {TEXT_FIELDS.map(([k, label]) => (
+            {TEXT_FIELDS.filter(([k]) => !CAR_FIELDS.includes(k) || fields.kind === "vehicle" || fields[k]).map(([k, label]) => (
               <Field key={k} label={label}>
                 {(id) => <TextInput id={id} maxLength={200} value={text(k)} onChange={setText(k)} />}
               </Field>
@@ -1248,12 +1369,12 @@ function DocumentPanel({
               busy={busy === "delete"}
               onClick={() => void del()}
             >
-              Löschen
+              In den Papierkorb
             </Button>
           </div>
         }
       >
-        „{doc.filename}“ wird endgültig gelöscht. Das lässt sich nicht rückgängig machen.
+        „{doc.filename}“ kommt in den Papierkorb. Dort kannst du es 30 Tage lang zurückholen.
       </Dialog>
     </section>
   );
@@ -1270,12 +1391,337 @@ function Preview({ doc, file }: { doc: api.Doc; file: { url: string; text?: stri
   if (doc.content_type === "application/pdf")
     return <iframe src={file.url} title={`Vorschau: ${doc.filename}`} className={box} />;
   if (doc.content_type.startsWith("image/") && INLINE_TYPES.includes(doc.content_type))
-    return <img src={file.url} alt={`Vorschau: ${doc.filename}`} className={`${box} object-contain`} />;
+    return (
+      <div className={`${box} overflow-hidden`}>
+        {/* The server turns PDFs for good; pictures stay as taken and are only shown upright. */}
+        <img
+          src={file.url}
+          alt={`Vorschau: ${doc.filename}`}
+          className="size-full object-contain"
+          style={doc.turned ? { rotate: `${doc.turned}deg` } : undefined}
+        />
+      </div>
+    );
   if (file.text !== undefined)
     return <pre className={`${box} overflow-auto whitespace-pre-wrap p-3 text-meta`}>{file.text}</pre>;
   return (
     <div className={`${box} grid place-items-center p-4 text-center text-muted`}>
       Für diesen Dateityp gibt es keine Vorschau. Lade ihn herunter, um ihn zu öffnen.
     </div>
+  );
+}
+
+const Note = ({ children }: { children: ReactNode }) => <div className="mt-2 flex flex-wrap gap-2">{children}</div>;
+
+/** A document as one line in a dialog's list. */
+function DocLine({ doc, extra, onOpen }: { doc: api.Doc; extra?: ReactNode; onOpen?: () => void }) {
+  const body = (
+    <>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate font-semibold">{label(doc)}</span>
+        <span className="truncate text-meta text-muted">{subtitle(doc)}</span>
+      </span>
+      {doc.fields?.total_cents != null && (
+        <span className="shrink-0 tabular-nums text-meta font-semibold">{euro(doc.fields.total_cents)}</span>
+      )}
+    </>
+  );
+  return (
+    <li className="flex items-center gap-2 px-3 py-2">
+      {onOpen ? (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left hover:text-accent-ink focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          {body}
+        </button>
+      ) : (
+        <span className="flex min-w-0 flex-1 items-center gap-3">{body}</span>
+      )}
+      {extra}
+    </li>
+  );
+}
+
+const LIST = "flex flex-col divide-y divide-hairline rounded-card border border-hairline bg-surface";
+
+/** What was deleted, split or merged: back, or gone for good. */
+function TrashDialog({
+  onClose,
+  onChanged,
+  onError,
+}: {
+  onClose: () => void;
+  onChanged: () => void;
+  onError: (e: unknown) => void;
+}) {
+  const [bin, setBin] = useState<{ documents: api.Doc[]; keep_days: number } | null>(null);
+  const [sure, setSure] = useState<string | null>(null);
+  const load = useCallback(() => {
+    api.trash().then(setBin).catch(onError);
+  }, [onError]);
+  useEffect(load, [load]);
+  async function act(call: Promise<unknown>) {
+    try {
+      await call;
+      setSure(null);
+      load();
+      onChanged();
+    } catch (e) {
+      onError(e);
+    }
+  }
+  return (
+    <Dialog open onClose={onClose} title="Papierkorb" width="lg" padded footer={<Button onClick={onClose}>Fertig</Button>}>
+      {!bin ? (
+        <Spinner />
+      ) : bin.documents.length === 0 ? (
+        <p className="text-muted">Der Papierkorb ist leer.</p>
+      ) : (
+        <div className="flex flex-col gap-3">
+          <p className="text-muted">
+            Gelöschte Dokumente, aufgeteilte PDFs und zusammengeführte Teile. Nach {bin.keep_days} Tagen werden sie
+            endgültig gelöscht.
+          </p>
+          <ul className={LIST}>
+            {bin.documents.map((d) => (
+              <DocLine
+                key={d.id}
+                doc={d}
+                extra={
+                  <span className="flex shrink-0 gap-1">
+                    <Button size="sm" icon={ICONS.restore} onClick={() => void act(api.restore(d.id))}>
+                      Zurückholen
+                    </Button>
+                    {sure === d.id ? (
+                      <Button size="sm" variant="danger" onClick={() => void act(api.purge(d.id))}>
+                        Wirklich endgültig löschen
+                      </Button>
+                    ) : (
+                      <IconButton icon={ICONS.delete} label={`„${label(d)}“ endgültig löschen`} onClick={() => setSure(d.id)} />
+                    )}
+                  </span>
+                }
+              />
+            ))}
+          </ul>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+const today = () => new Date().toLocaleDateString("sv-SE");
+
+/** Cars with their papers, costs and deadlines; or everything that falls due. */
+function OverviewDialog({
+  view,
+  onClose,
+  onOpen,
+  onError,
+}: {
+  view: "vehicles" | "due";
+  onClose: () => void;
+  onOpen: (d: api.Doc) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [docs, setDocs] = useState<api.Doc[] | null>(null);
+  const [vehicles, setVehicles] = useState<api.Vehicle[]>([]);
+  useEffect(() => {
+    Promise.all([api.documents(""), api.vehicles()])
+      .then(([d, v]) => {
+        setDocs(d);
+        setVehicles(v);
+      })
+      .catch(onError);
+  }, [onError]);
+  async function saveVehicles(next: api.Vehicle[]) {
+    try {
+      await api.saveVehicles(next);
+      setVehicles(next);
+    } catch (e) {
+      onError(e);
+    }
+  }
+  const from = today();
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={view === "vehicles" ? "Fahrzeuge" : "Fristen"}
+      width="lg"
+      padded
+      footer={<Button onClick={onClose}>Fertig</Button>}
+    >
+      {!docs ? (
+        <Spinner />
+      ) : view === "due" ? (
+        <DueList docs={upcoming(docs, from)} onOpen={onOpen} />
+      ) : (
+        <Vehicles docs={docs} vehicles={vehicles} from={from} onSave={saveVehicles} onOpen={onOpen} />
+      )}
+    </Dialog>
+  );
+}
+
+function DueList({ docs, onOpen }: { docs: api.Doc[]; onOpen: (d: api.Doc) => void }) {
+  if (!docs.length) return <p className="text-muted">Nichts fällig.</p>;
+  return (
+    <ul className={LIST}>
+      {docs.map((d) => (
+        <DocLine
+          key={d.id}
+          doc={d}
+          onOpen={() => onOpen(d)}
+          extra={<span className="shrink-0 tabular-nums text-meta">fällig {isoToDe(d.fields!.due!)}</span>}
+        />
+      ))}
+    </ul>
+  );
+}
+
+function Vehicles({
+  docs,
+  vehicles,
+  from,
+  onSave,
+  onOpen,
+}: {
+  docs: api.Doc[];
+  vehicles: api.Vehicle[];
+  from: string;
+  onSave: (v: api.Vehicle[]) => Promise<void>;
+  onOpen: (d: api.Doc) => void;
+}) {
+  const found = cars(docs, vehicles);
+  const loose = docs.filter((d) => d.fields?.kind === "vehicle" && !d.fields.plate && !d.fields.vin);
+  // The person's entry for a car: its name and every plate and FIN that is it.
+  const entry = (c: Car, name: string, keys = c.keys): api.Vehicle => ({
+    id: c.vehicle?.id ?? crypto.randomUUID(),
+    name: name.trim().slice(0, 40),
+    keys: keys.slice(0, 20),
+  });
+  const others = (...gone: Car[]) => vehicles.filter((v) => !gone.some((c) => c.vehicle?.id === v.id));
+  if (!found.length && !loose.length)
+    return <p className="text-muted">Noch keine Fahrzeug-Unterlagen mit Kennzeichen oder FIN.</p>;
+  return (
+    <div className="flex flex-col gap-6">
+      <p className="text-muted">
+        Ein Auto erkennt UwUDocs an der FIN. Ein früheres Kennzeichen gehört dazu, sobald ein Dokument beide zeigt; sonst
+        legst du zwei Einträge hier selbst zusammen.
+      </p>
+      {found.map((c) => (
+        <CarCard
+          key={c.keys.join()}
+          car={c}
+          others={found.filter((o) => o !== c)}
+          from={from}
+          onOpen={onOpen}
+          onRename={(name) => void onSave([...others(c), entry(c, name)])}
+          onJoin={(o) => void onSave([...others(c, o), entry(c, c.vehicle?.name || o.vehicle?.name || "", [...c.keys, ...o.keys])])}
+          onSplit={() => void onSave(others(c))}
+        />
+      ))}
+      {loose.length > 0 && (
+        <section className="flex flex-col gap-2">
+          <h2 className="font-semibold">Ohne Kennzeichen und FIN</h2>
+          <ul className={LIST}>
+            {loose.map((d) => (
+              <DocLine key={d.id} doc={d} onOpen={() => onOpen(d)} />
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function CarCard({
+  car,
+  others,
+  from,
+  onOpen,
+  onRename,
+  onJoin,
+  onSplit,
+}: {
+  car: Car;
+  others: Car[];
+  from: string;
+  onOpen: (d: api.Doc) => void;
+  onRename: (name: string) => void;
+  onJoin: (other: Car) => void;
+  onSplit: () => void;
+}) {
+  const [name, setName] = useState(car.vehicle?.name ?? "");
+  const next = upcoming(car.docs, from)[0];
+  const money = costs(car.docs);
+  return (
+    <section aria-label={car.name} className="flex flex-col gap-3 rounded-card border border-hairline p-3">
+      <div className="flex flex-wrap items-end gap-2">
+        <h2 className="min-w-0 flex-1 truncate text-lg font-bold">{car.name}</h2>
+        <form
+          className="flex items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onRename(name);
+          }}
+        >
+          <Field label="Name">
+            {(id) => (
+              <TextInput id={id} maxLength={40} placeholder="z. B. Golf" value={name} onChange={(e) => setName(e.target.value)} />
+            )}
+          </Field>
+          <Button type="submit" size="sm">
+            Speichern
+          </Button>
+        </form>
+      </div>
+      <p className="flex flex-wrap gap-1">
+        {car.keys.map((k) => (
+          <Tag key={k}>{k}</Tag>
+        ))}
+      </p>
+      {next?.fields?.due && (
+        <p>
+          Nächste Frist: <strong>{isoToDe(next.fields.due)}</strong> ({label(next)})
+        </p>
+      )}
+      {money.length > 0 && (
+        <p className="text-meta">
+          Kosten:{" "}
+          {money.map(([y, c], i) => (
+            <span key={y} className="tabular-nums">
+              {i > 0 && " · "}
+              {y}: {euro(c)}
+            </span>
+          ))}
+        </p>
+      )}
+      <ul className={LIST}>
+        {car.docs.map((d) => (
+          <DocLine key={d.id} doc={d} onOpen={() => onOpen(d)} />
+        ))}
+      </ul>
+      <div className="flex flex-wrap gap-2">
+        {others.length > 0 && (
+          <Menu
+            label="Zusammenlegen"
+            trigger={(p) => (
+              <Button size="sm" {...p} onClick={p.toggle}>
+                Ist dasselbe Auto wie …
+              </Button>
+            )}
+            items={others.map((o) => ({ label: `${o.name} (${o.keys.join(", ")})`, onSelect: () => onJoin(o) }))}
+          />
+        )}
+        {car.vehicle && car.vehicle.keys.length > 1 && (
+          <Button size="sm" variant="ghost" onClick={onSplit}>
+            Zusammenlegung lösen
+          </Button>
+        )}
+      </div>
+    </section>
   );
 }

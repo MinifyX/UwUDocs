@@ -132,6 +132,7 @@ fn start_session(st: &AppState, user_id: i64, data_key: Key) -> Result<String, A
 fn begin(st: &AppState, session: &Arc<Session>) {
     crate::documents::resume_pending(st, session);
     crate::documents::refresh_fields(st, session);
+    crate::documents::purge_old(st, session);
     crate::intake::take_in(st, session);
 }
 
