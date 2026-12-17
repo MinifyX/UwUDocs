@@ -79,6 +79,12 @@ pub(crate) struct Extracted {
     /// The person undid the enhancing: never again.
     #[serde(default)]
     pub(crate) no_enhance: bool,
+    /// Pages (from 1) where another document may begin: a question to the person (sure ones are
+    /// split right away); `not_split`: the person said it is one document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) split_at: Vec<u32>,
+    #[serde(default)]
+    pub(crate) not_split: bool,
 }
 
 pub(crate) fn extracted_aad(id: &str) -> Vec<u8> {
@@ -279,10 +285,18 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         }
     }
     // A pile scanned as one: its documents become documents of their own, the pile goes to the bin.
-    if !old.edited && meta.split_from.is_none() && crate::extract::is_pdf(&file) && read.pages.len() > 1 {
+    // Where a document only may begin, the person is asked.
+    let mut split_at = Vec::new();
+    if !old.edited && crate::extract::is_pdf(&file) && read.pages.len() > 1 {
         let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
-        let cuts = uwudocs_recognize::pages::split_points(&texts);
-        if !cuts.is_empty() && split(st, s, id, &meta, &file, &texts, &cuts).await {
+        let cuts = uwudocs_recognize::pages::cuts(&texts);
+        let sure: Vec<usize> = cuts.iter().filter(|c| c.1).map(|c| c.0).collect();
+        let blank: Vec<bool> = texts.iter().map(|t| uwudocs_recognize::pages::blank(t)).collect();
+        if meta.split_from.is_none()
+            && meta.merged_from.is_empty()
+            && !sure.is_empty()
+            && split(st, s, id, &meta, &file, &blank, &sure).await.is_some()
+        {
             let ex = Extracted { text: read.text(), version: uwudocs_recognize::VERSION, ..old };
             save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
             let _ = st
@@ -291,6 +305,9 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
                 .expect("db lock")
                 .execute("UPDATE documents SET trashed_at = ?1 WHERE id = ?2", rusqlite::params![crate::now(), id]);
             return;
+        }
+        if !old.not_split && meta.merged_from.is_empty() {
+            split_at = cuts.iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect();
         }
     }
     let text = truncate(read.text(), MAX_TEXT);
@@ -309,6 +326,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         quality: crate::extract::quality(&read.pages),
         turned,
         sha256: sha256_hex(&file),
+        split_at,
         ..old
     };
     save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
@@ -388,31 +406,30 @@ async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -
 }
 
 /// Splits the PDF at `cuts` (page indexes where a document begins) into new documents, leaving out
-/// blank pages. False, with nothing stored, when a part cannot be made.
+/// the pages marked `blank` (one entry per page). The new ids; `None`, with nothing stored, when a
+/// part cannot be made.
 async fn split(
     st: &AppState,
     s: &Arc<Session>,
     id: &str,
     meta: &Meta,
     pdf: &[u8],
-    texts: &[&str],
+    blank: &[bool],
     cuts: &[usize],
-) -> bool {
+) -> Option<Vec<String>> {
     let mut bounds = vec![0];
     bounds.extend_from_slice(cuts);
-    bounds.push(texts.len());
+    bounds.push(blank.len());
     let mut parts = Vec::new();
     for w in bounds.windows(2) {
-        let pages: Vec<String> =
-            (w[0]..w[1]).filter(|&i| !uwudocs_recognize::pages::blank(texts[i])).map(|i| (i + 1).to_string()).collect();
+        let pages: Vec<String> = (w[0]..w[1]).filter(|&i| !blank[i]).map(|i| (i + 1).to_string()).collect();
         if pages.is_empty() {
             continue;
         }
-        let Some(part) = st.extractor.pdf(&["keep", &pages.join(",")], pdf).await else { return false };
-        parts.push(part);
+        parts.push(st.extractor.pdf(&["keep", &pages.join(",")], pdf).await?);
     }
     if parts.len() < 2 {
-        return false;
+        return None;
     }
     let created_at: i64 = st
         .db
@@ -423,6 +440,7 @@ async fn split(
     let stem =
         meta.filename.strip_suffix(".pdf").or_else(|| meta.filename.strip_suffix(".PDF")).unwrap_or(&meta.filename);
     let n = parts.len();
+    let mut ids = Vec::new();
     for (k, part) in parts.into_iter().enumerate() {
         let m = Meta {
             filename: format!("{stem} (Teil {} von {n}).pdf", k + 1),
@@ -431,11 +449,12 @@ async fn split(
             split_from: Some(id.to_owned()),
             ..Meta::default()
         };
-        if let Err(e) = store(st, s, m, created_at, part.into()).await {
-            tracing::error!("storing a part of {id}: {e:?}");
+        match store(st, s, m, created_at, part.into()).await {
+            Ok(new) => ids.push(new),
+            Err(e) => tracing::error!("storing a part of {id}: {e:?}"),
         }
     }
-    true
+    Some(ids)
 }
 
 /// After login: recognises again, from the stored text, every document read by older rules and
@@ -470,7 +489,15 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
                 continue;
             }
             let fields = uwudocs_recognize::recognize(&truncate(ex.text.clone(), RECOGNIZE_CHARS));
-            let new = Extracted { fields, version: uwudocs_recognize::VERSION, ..ex };
+            // Older piles get the question too (only new scans are split without asking).
+            let pages: Vec<&str> = ex.text.split(crate::extract::PAGE_BREAK).collect();
+            let split_at =
+                if ex.not_split || pages.len() < 2 || meta_of(&st, &s, &id).is_none_or(|m| !m.merged_from.is_empty()) {
+                    Vec::new()
+                } else {
+                    uwudocs_recognize::pages::cuts(&pages).iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect()
+                };
+            let new = Extracted { fields, split_at, version: uwudocs_recognize::VERSION, ..ex };
             let Ok(json) = serde_json::to_vec(&new) else { continue };
             let sealed = s.data_key.seal(&extracted_aad(&id), &json);
             // Only if nobody changed it meanwhile: a correction made now wins.
@@ -773,6 +800,7 @@ fn summary(
         "turned": e.map_or(0, |e| e.turned),
         "duplicate_of": e.and_then(|e| e.duplicate_of.as_deref()),
         "merge_with": e.and_then(|e| e.merge_with.as_deref()),
+        "split_at": e.map_or(&[][..], |e| &e.split_at[..]),
         "split_from": m.split_from,
         "merged": !m.merged_from.is_empty(),
         "photos": e.and_then(|e| e.photos.as_ref()).map(|p| json!({
@@ -1312,7 +1340,11 @@ pub async fn dismiss(
             ex.photos = None;
             ex.not_photo = true;
         }
-        _ => return Err(ApiError::BadRequest("what: quality, duplicate, merge or photo")),
+        "split" => {
+            ex.split_at.clear();
+            ex.not_split = true;
+        }
+        _ => return Err(ApiError::BadRequest("what: quality, duplicate, merge, photo or split")),
     }
     let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&ex)?);
     st.db
@@ -1367,6 +1399,69 @@ pub async fn merge(
     let new = store(&st, &s, m, created_at, both.into()).await?;
     trash(&st, &[first.as_str(), id.as_str()])?;
     Ok(Json(json!({ "id": new })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SplitAt {
+    /// Pages (from 1) where a new document begins; none: the suggested ones.
+    #[serde(default)]
+    at: Vec<u32>,
+}
+
+/// Splits a PDF into documents of their own, at the pages given or else at the suggested ones;
+/// blank pages are left out and the PDF goes to the bin. The new ids.
+pub async fn split_document(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<SplitAt>>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (_, ex) = owned_extracted(&st, &s, &id)?;
+    let ex = ex.ok_or(ApiError::Conflict("document is still being read"))?;
+    let meta = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let mut at = body.map(|b| b.0.at).filter(|a| !a.is_empty()).unwrap_or_else(|| ex.split_at.clone());
+    at.sort_unstable();
+    at.dedup();
+    let pdf = plaintext(&st, &s, &id).await?;
+    if !crate::extract::is_pdf(&pdf) {
+        return Err(ApiError::Conflict("only PDFs can be split"));
+    }
+    let count = st
+        .extractor
+        .pdf(&["count"], &pdf)
+        .await
+        .and_then(|c| String::from_utf8(c).ok()?.trim().parse::<usize>().ok())
+        .ok_or(ApiError::Conflict("the PDF could not be read"))?;
+    if at.is_empty() || at.iter().any(|&p| p < 2 || p as usize > count) {
+        return Err(ApiError::BadRequest("at: pages from 2 to the page count"));
+    }
+    let texts: Vec<&str> = ex.text.split(crate::extract::PAGE_BREAK).collect();
+    // Pages past the read text count as not blank: they are kept.
+    let blank: Vec<bool> =
+        (0..count).map(|i| texts.get(i).is_some_and(|t| uwudocs_recognize::pages::blank(t))).collect();
+    let cuts: Vec<usize> = at.iter().map(|&p| p as usize - 1).collect();
+    let ids = split(&st, &s, &id, &meta, &pdf, &blank, &cuts)
+        .await
+        .ok_or(ApiError::Conflict("the PDF could not be split there"))?;
+    trash(&st, &[id.as_str()])?;
+    Ok(Json(json!({ "ids": ids })))
+}
+
+/// Page `n` of a PDF as a small JPEG, for choosing where to split.
+pub async fn page_picture(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, n)): Path<(String, u32)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let s = st.session(&headers)?;
+    owned_meta(&st, s.user_id, &id)?;
+    let pdf = plaintext(&st, &s, &id).await?;
+    if !crate::extract::is_pdf(&pdf) || n == 0 {
+        return Err(ApiError::NotFound);
+    }
+    let jpeg = st.extractor.thumbnail(&pdf, n).await.ok_or(ApiError::NotFound)?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg))
 }
 
 fn percent_decode(s: &str) -> String {

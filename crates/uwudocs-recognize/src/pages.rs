@@ -72,10 +72,20 @@ fn first_date(page: &str) -> Option<String> {
     DATE.captures(&head(page)).and_then(|c| super::iso(&c))
 }
 
+/// Roughly how many days lie between two ISO dates (months counted as 31 days).
+fn days_apart(a: &str, b: &str) -> i64 {
+    let day = |d: &str| -> Option<i64> {
+        let mut it = d.split('-').map(|x| x.parse::<i64>().ok());
+        Some(it.next()?? * 372 + it.next()?? * 31 + it.next()??)
+    };
+    day(a).zip(day(b)).map_or(0, |(a, b)| (a - b).abs())
+}
+
 /// How much page `page` looks like the first page of a new document after `prev` (the page
 /// before) in a part that began with `start`.
 pub fn starts_new(start: &str, prev: &str, page: &str) -> i32 {
     let mut score = 0;
+    let first = matches!(marker(page), Some((1, _)));
     match marker(page) {
         Some((1, _)) => score += 4,
         Some(_) => score -= 6,
@@ -94,10 +104,15 @@ pub fn starts_new(start: &str, prev: &str, page: &str) -> i32 {
     }
     let new_date = first_date(page);
     if let (Some(a), Some(b)) = (first_date(start), &new_date) {
-        score += if a == *b { -1 } else { 2 };
+        // Letters of one document carry one date; one months away is another letter.
+        score += match days_apart(&a, b) {
+            0 => -1,
+            d if d > 60 => 3,
+            _ => 2,
+        };
     }
     // A first page names who wrote it or when; an enclosure numbered on its own does not.
-    if new_sender.is_none() && new_date.is_none() {
+    if !first && new_sender.is_none() && new_date.is_none() {
         score -= 4;
     }
     let ls = lines(page);
@@ -113,7 +128,10 @@ pub fn starts_new(start: &str, prev: &str, page: &str) -> i32 {
     score
 }
 
-const NEW_DOCUMENT: i32 = 4;
+/// From this score a page surely begins another document: the scan is split without asking.
+const SURE: i32 = 5;
+/// From this score it may: the person is asked.
+const MAYBE: i32 = 3;
 
 /// The signals behind `starts_new`, for tuning.
 pub fn explain(start: &str, prev: &str, page: &str) -> String {
@@ -129,9 +147,9 @@ pub fn explain(start: &str, prev: &str, page: &str) -> String {
     )
 }
 
-/// Indexes of the pages where another document begins (never 0). Blank pages neither start nor
-/// end a document.
-pub fn split_points(pages: &[&str]) -> Vec<usize> {
+/// Indexes of the pages where another document begins (never 0), each with whether that is
+/// sure. Blank pages neither start nor end a document.
+pub fn cuts(pages: &[&str]) -> Vec<(usize, bool)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut prev: Option<usize> = None;
@@ -139,16 +157,22 @@ pub fn split_points(pages: &[&str]) -> Vec<usize> {
         if blank(page) {
             continue;
         }
-        if let (Some(s), Some(p)) = (start, prev)
-            && starts_new(pages[s], pages[p], page) >= NEW_DOCUMENT
-        {
-            out.push(i);
-            start = Some(i);
+        if let (Some(s), Some(p)) = (start, prev) {
+            let score = starts_new(pages[s], pages[p], page);
+            if score >= MAYBE {
+                out.push((i, score >= SURE));
+                start = Some(i);
+            }
         }
         start.get_or_insert(i);
         prev = Some(i);
     }
     out
+}
+
+/// The sure ones of `cuts`.
+pub fn split_points(pages: &[&str]) -> Vec<usize> {
+    cuts(pages).into_iter().filter(|c| c.1).map(|c| c.0).collect()
 }
 
 /// How surely `next` (the first page of another document) goes on from `last` (the last page of
@@ -192,6 +216,20 @@ mod tests {
         let contract = "Arbeitsvertrag\n§ 1 Beginn\nDas Arbeitsverhältnis beginnt am 01.01.2027.";
         let page2 = "§ 2 Tätigkeit\nDer Arbeitnehmer wird als Entwickler eingestellt.";
         assert!(split_points(&[contract, page2, page2]).is_empty());
+    }
+
+    #[test]
+    fn a_letter_with_other_papers_behind_it() {
+        // A phone bill, its blank back, then a fine from months before without a letterhead found.
+        let bill = "Telefon Beispiel GmbH · Postfach 1 · 12345 Musterstadt\nIhre Rechnung\nDatum: 14.09.2026\nSehr geehrter Herr Muster,\nanbei Ihre Rechnung.\nMit freundlichen Grüßen";
+        let fine = "Anhörung im Bußgeldverfahren\nDatum: 09.03.2026\nSehr geehrter Herr Muster,\nIhnen wird vorgeworfen, zu schnell gefahren zu sein.";
+        let fine2 = "Beweisfoto und Messprotokoll\nGemessene Geschwindigkeit 61 km/h";
+        assert_eq!(cuts(&[bill, "", fine, fine2]), vec![(2, true)]);
+        // The same letter's second page stays with it.
+        assert!(cuts(&[LETTER_A1, LETTER_A2]).is_empty());
+        // A page that only might begin another document is a question.
+        let maybe = "Anlage\nDatum: 01.06.2026\nÜbersicht der Leistungen";
+        assert_eq!(cuts(&["Beispiel GmbH\nRechnung\nDatum: 14.09.2026\nText", maybe]), vec![(1, false)]);
     }
 
     #[test]

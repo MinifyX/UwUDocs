@@ -211,6 +211,11 @@ fn api(state: AppState) -> Router {
         .route("/api/documents/{id}/undo", post(documents::undo))
         .route("/api/documents/{id}/merge", post(documents::merge))
         .route(
+            "/api/documents/{id}/split",
+            post(documents::split_document).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route("/api/documents/{id}/pages/{n}", get(documents::page_picture))
+        .route(
             "/api/documents/{id}/dismiss",
             post(documents::dismiss).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )

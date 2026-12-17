@@ -65,7 +65,12 @@ async fn inspect() -> anyhow::Result<()> {
         }
     }
     let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
-    println!("Schnitte {:?}", uwudocs_recognize::pages::split_points(&texts));
+    // Page numbers from 1; "?" marks a cut that is only suggested.
+    let cuts: Vec<String> = uwudocs_recognize::pages::cuts(&texts)
+        .iter()
+        .map(|&(i, sure)| format!("{}{}", i + 1, if sure { "" } else { "?" }))
+        .collect();
+    println!("Schnitte {cuts:?}");
     println!("Qualität {:?}", uwudocs_server::extract::quality(&read.pages));
     Ok(())
 }

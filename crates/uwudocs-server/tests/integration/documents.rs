@@ -231,6 +231,49 @@ async fn a_pile_is_split_into_its_letters_and_back() {
 }
 
 #[tokio::test]
+async fn an_unsure_cut_is_asked_and_split_by_hand() {
+    // The second page only may begin another document (another date, nothing else): a question.
+    let a = "Beispiel GmbH\nRechnung\nDatum: 14.09.2026\nVielen Dank für Ihren Auftrag und die gute Zusammenarbeit.";
+    let b = "Anlage\nDatum: 01.06.2026\nÜbersicht der Leistungen im Abrechnungszeitraum mit allen Positionen.";
+    let t = setup_with(&format!("{a}\x0c{b}\x0c").replace("\\n", "\n"));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token)
+        .header("x-filename", "Scan.pdf")
+        .header("content-type", "application/pdf")
+        .body(Body::from(pdf(&["A", "B"])))
+        .unwrap();
+    let (_, body) = call(&t, req).await;
+    let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    processed(&t, &token, &id).await;
+    let docs = list(&t, &token, "/api/documents").await;
+    assert_eq!(docs.len(), 1, "an unsure cut is not split without asking");
+    assert_eq!(docs[0]["split_at"], json!([2]));
+    // Pages outside the PDF are refused.
+    let bad = authed("POST", &format!("/api/documents/{id}/split"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"at":[1]}"#))
+        .unwrap();
+    assert_eq!(call(&t, bad).await.0, StatusCode::BAD_REQUEST);
+    // "One document" is kept; splitting by hand still works.
+    let no = authed("POST", &format!("/api/documents/{id}/dismiss"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"what":"split"}"#))
+        .unwrap();
+    assert_eq!(call(&t, no).await.0, StatusCode::OK);
+    assert_eq!(list(&t, &token, "/api/documents").await[0]["split_at"], json!([]));
+    let cut = authed("POST", &format!("/api/documents/{id}/split"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"at":[2]}"#))
+        .unwrap();
+    let (status, body) = call(&t, cut).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"].as_array().unwrap().len(), 2);
+    assert_eq!(list(&t, &token, "/api/trash").await[0]["id"], id.as_str());
+}
+
+#[tokio::test]
 async fn recovery_key_sets_new_password_and_keeps_documents() {
     let t = setup();
     let (_, r) = post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;

@@ -105,9 +105,12 @@ pub struct Read {
 impl Read {
     /// All pages, separated by form feeds like pdftotext does.
     pub fn text(&self) -> String {
-        self.pages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\x0c")
+        self.pages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(PAGE_BREAK)
     }
 }
+
+/// Between the pages of a stored text.
+pub const PAGE_BREAK: &str = "\n\x0c";
 
 /// Readers accept the header anywhere in the first KiB, and some banks' PDFs put bytes before it.
 pub fn is_pdf(bytes: &[u8]) -> bool {
@@ -309,6 +312,14 @@ impl Extractor {
         self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
     }
 
+    /// Page `n` small, as a JPEG: for choosing pages.
+    pub async fn thumbnail(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
+        let p = n.to_string();
+        let args = ["-r", "50", "-scale-to", "320", "-f", &p, "-l", &p, "-singlefile", "-"];
+        let ppm = self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())?;
+        crate::picture::Rgb::from_pnm(&ppm)?.jpeg().ok()
+    }
+
     /// One page in colour (PPM).
     async fn render_colour(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
         let p = n.to_string();
@@ -369,7 +380,8 @@ impl Extractor {
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
     async fn run(&self, program: &str, args: &[&str], input: &[u8], limit: u64) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
-        // Why a program failed, without its output: the server must not leak what it reads.
+        // Why a program failed, without its output: the server must not leak what it reads. The
+        // first line of its error output names the error (poppler, Tesseract), not the content.
         let name = format!("{} {}", program.rsplit('/').next().unwrap_or(program), args.first().unwrap_or(&""));
         let mut cmd = tokio::process::Command::new(program);
         limit_memory(&mut cmd);
@@ -377,7 +389,7 @@ impl Extractor {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             // One thread per Tesseract run: the slots, not OpenMP, decide how much runs at once.
             .env("OMP_THREAD_LIMIT", "1")
@@ -391,13 +403,14 @@ impl Extractor {
         };
         let mut stdin = child.stdin.take()?;
         let mut stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
         let work = async move {
             let feed = async move {
                 let _ = stdin.write_all(input).await;
             };
             let mut out = Vec::new();
             let mut limited = (&mut stdout).take(limit);
-            let (_, read) = tokio::join!(feed, limited.read_to_end(&mut out));
+            let (_, read, errors) = tokio::join!(feed, limited.read_to_end(&mut out), first_line(stderr));
             read.map_err(|e| format!("reading its output: {e}"))?;
             if out.len() as u64 >= limit {
                 // Cut off: the program would block writing the rest until the timeout.
@@ -405,7 +418,7 @@ impl Extractor {
                 return Err(format!("output over {limit} bytes"));
             }
             let status = child.wait().await.map_err(|e| e.to_string())?;
-            if status.success() { Ok(out) } else { Err(status.to_string()) }
+            if status.success() { Ok(out) } else { Err(format!("{status}: {errors}")) }
         };
         match tokio::time::timeout(self.timeout, work).await {
             Ok(Ok(out)) => Some(out),
@@ -506,6 +519,17 @@ fn limit_memory(cmd: &mut tokio::process::Command) {
 // shortcut: no per-program memory limit elsewhere; compose's mem_limit bounds the container.
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn limit_memory(_: &mut tokio::process::Command) {}
+
+/// The first line of a program's error output, at most 200 bytes; the rest is read and dropped,
+/// so the program never blocks on a full pipe.
+async fn first_line(mut r: impl tokio::io::AsyncRead + Unpin) -> String {
+    let (mut kept, mut buf) = (Vec::new(), [0u8; 1024]);
+    while let Ok(n @ 1..) = r.read(&mut buf).await {
+        let room = 200usize.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+    }
+    String::from_utf8_lossy(&kept).lines().next().unwrap_or_default().to_owned()
+}
 
 #[cfg(test)]
 mod tests {
