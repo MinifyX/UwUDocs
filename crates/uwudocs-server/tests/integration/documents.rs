@@ -607,3 +607,73 @@ async fn documents_of_a_removed_area_are_sorted_again() {
     let (_, b) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["documents"][0]["area_by_hand"], false);
 }
+
+async fn upload_file(t: &T, token: &str, name: &str, ty: &str, body: Vec<u8>) -> String {
+    let req = authed("POST", "/api/documents", token)
+        .header("x-filename", name)
+        .header("content-type", ty)
+        .body(Body::from(body))
+        .unwrap();
+    serde_json::from_slice::<Value>(&call(t, req).await.1).unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn important_papers_and_the_page_a_search_hits() {
+    let first = "Geburtsurkunde\nStandesamt Musterstadt\nName des Kindes: Erika Musterfrau\nGeburtsort: Musterstadt";
+    let second = "Hinweise zur Urkunde\nDiese Abschrift wird unter der Registernummer 4711 im Register geführt.";
+    let t = setup_with(&format!("{first}\x0c{second}\x0c"));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let id = upload_file(&t, &token, "Urkunde.pdf", "application/pdf", pdf(&["A", "B"])).await;
+    processed(&t, &token, &id).await;
+    let doc = |docs: Vec<Value>| docs.into_iter().find(|d| d["id"] == id.as_str()).unwrap();
+    assert_eq!(doc(list(&t, &token, "/api/documents").await)["important"], true, "found by its text");
+
+    let found = list(&t, &token, "/api/search?q=registernummer").await;
+    assert_eq!(found[0]["page"], 2);
+    let found = list(&t, &token, "/api/search?q=Urkunde.pdf").await;
+    assert_eq!(found[0]["id"], id.as_str());
+    assert!(found[0].get("page").is_none(), "only the name matched");
+
+    let path = format!("/api/documents/{id}/important");
+    assert_eq!(put_json(&t, &path, &token, json!({"important": false})).await, StatusCode::OK);
+    assert_eq!(doc(list(&t, &token, "/api/documents").await)["important"], false, "the hand wins");
+    assert_eq!(put_json(&t, &path, &token, json!({"important": "ja"})).await, StatusCode::UNPROCESSABLE_ENTITY);
+    let other = format!("/api/documents/{}/important", "0".repeat(64));
+    assert_eq!(put_json(&t, &other, &token, json!({"important": true})).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn export_puts_pdfs_and_pictures_into_one_pdf() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let a = upload_file(&t, &token, "a.pdf", "application/pdf", pdf(&["A", "B"])).await;
+    let b = upload_file(&t, &token, "b.pdf", "application/pdf", pdf(&["C"])).await;
+    let jpeg = uwudocs_server::picture::Rgb { w: 4, h: 6, px: vec![200; 72] }.jpeg().unwrap();
+    let c = upload_file(&t, &token, "c.jpg", "image/jpeg", jpeg).await;
+    let note = upload_file(&t, &token, "notiz.txt", "text/plain", b"nur Text".to_vec()).await;
+    let stranger = "f".repeat(64);
+    let export = |ids: Value| {
+        authed("POST", "/api/export", &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "ids": ids }).to_string()))
+            .unwrap()
+    };
+
+    let (wire, rk) = seal(&t, export(json!([a, note, b, stranger, c]))).await;
+    let res = t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(wire)).unwrap()).await.unwrap();
+    let plain = rk.open(&to_bytes(res.into_body(), 1 << 26).await.unwrap()).unwrap();
+    let (head, body) = unframe(&plain).unwrap();
+    let head: ResponseHead = serde_json::from_slice(head).unwrap();
+    assert_eq!(head.status, 200);
+    assert_eq!(head.headers["content-type"], "application/pdf");
+    assert_eq!(head.headers["x-skipped"], "2", "the text file and the id that is not mine");
+    assert_eq!(lopdf::Document::load_mem(body).unwrap().get_pages().len(), 4, "2 + 1 pages and the picture");
+
+    assert_eq!(call(&t, export(json!([stranger]))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&t, export(json!([]))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&t, export(json!(vec![a.clone(); 201]))).await.0, StatusCode::BAD_REQUEST);
+}

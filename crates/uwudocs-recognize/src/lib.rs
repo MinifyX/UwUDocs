@@ -7,8 +7,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod contract;
 pub mod pages;
 mod vehicle;
+
+pub use contract::important;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +55,9 @@ pub struct Fields {
     pub plate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vin: Option<String>,
+    /// ISO date a notice of termination must arrive by ("kündbar bis").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_by: Option<String>,
 }
 
 fn re(s: &str) -> Regex {
@@ -304,7 +310,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -339,7 +345,9 @@ pub fn recognize(text: &str) -> Fields {
             .map(|c| c[1].to_owned())
             .filter(|n| n.chars().any(|ch| ch.is_ascii_digit())),
         title: None,
+        cancel_by: None,
     };
+    f.cancel_by = contract::cancel_by(text, f.date.as_deref());
     f.title = Some(title(&f, text));
     // Several cars: the plate says which one.
     if kind == Kind::Vehicle
