@@ -95,11 +95,47 @@ pub fn append(a: &[u8], b: &[u8]) -> anyhow::Result<Vec<u8>> {
     save(doc)
 }
 
+/// Pages replaced by pictures: `pictures` holds (page number from 1, JPEG, width, height in
+/// pixels). The page keeps its size; a turn it had is in the picture already, so it goes.
+pub fn images(bytes: &[u8], pictures: &[(u32, &[u8], u32, u32)]) -> anyhow::Result<Vec<u8>> {
+    use lopdf::{Stream, dictionary};
+    let mut doc = load(bytes)?;
+    let pages = doc.get_pages();
+    for &(n, jpeg, w, h) in pictures {
+        let id = *pages.get(&n).ok_or_else(|| anyhow::anyhow!("no page {n}"))?;
+        let rect = |o: Option<Object>| -> Option<Vec<f32>> {
+            o?.as_array().ok()?.iter().map(|v| v.as_float().ok()).collect::<Option<Vec<f32>>>().filter(|r| r.len() == 4)
+        };
+        let b = rect(inherited(&doc, id, b"CropBox"))
+            .or_else(|| rect(inherited(&doc, id, b"MediaBox")))
+            .unwrap_or_else(|| vec![0.0, 0.0, 595.0, 842.0]);
+        let turned = inherited(&doc, id, b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0).rem_euclid(180) == 90;
+        let (pw, ph) = ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
+        let (pw, ph) = if turned { (ph, pw) } else { (pw, ph) };
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => i64::from(w), "Height" => i64::from(h),
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+            },
+            jpeg.to_vec(),
+        ));
+        let content =
+            doc.add_object(Stream::new(dictionary! {}, format!("q {pw} 0 0 {ph} 0 0 cm /Im0 Do Q").into_bytes()));
+        let page = doc.get_dictionary_mut(id)?;
+        page.set("MediaBox", vec![0.into(), 0.into(), pw.into(), ph.into()]);
+        page.remove(b"CropBox");
+        page.set("Rotate", 0);
+        page.set("Contents", content);
+        page.set("Resources", dictionary! {"XObject" => dictionary! {"Im0" => image}});
+    }
+    save(doc)
+}
+
 pub fn page_count(bytes: &[u8]) -> anyhow::Result<usize> {
     Ok(load(bytes)?.get_pages().len())
 }
 
-/// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of the first> | count`.
+/// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of the first> | images … | count`.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -122,7 +158,22 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             append(&input[..len], &input[len..])?
         }
         (Some("count"), None) => page_count(&input)?.to_string().into_bytes(),
-        _ => anyhow::bail!("pdf rotate <page:deg,…> | keep <pages> | append <len> | count"),
+        // images 1:1654:2339,3:… ; stdin: the PDF, then each JPEG, as `picture::frames`.
+        (Some("images"), Some(spec)) => {
+            let parts = crate::picture::frames(&input).ok_or_else(|| anyhow::anyhow!("bad frames"))?;
+            let specs: Vec<(u32, u32, u32)> = spec
+                .split(',')
+                .map(|t| {
+                    let v: Vec<u32> = t.split(':').map(str::parse).collect::<Result<_, _>>()?;
+                    anyhow::ensure!(v.len() == 3, "page:width:height");
+                    Ok((v[0], v[1], v[2]))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            anyhow::ensure!(parts.len() == specs.len() + 1, "one JPEG per page");
+            let pics: Vec<_> = specs.iter().zip(&parts[1..]).map(|(&(n, w, h), j)| (n, *j, w, h)).collect();
+            images(parts[0], &pics)?
+        }
+        _ => anyhow::bail!("pdf rotate <page:deg,…> | keep <pages> | append <len> | images <page:w:h,…> | count"),
     };
     std::io::stdout().write_all(&out)?;
     Ok(())
@@ -189,5 +240,18 @@ pub(crate) mod tests {
         assert_eq!((rot(1), rot(2), rot(3)), (None, Some(90), Some(270)));
         assert_eq!(page_count(&pdf).unwrap(), 3);
         assert!(load(b"no pdf").is_err());
+    }
+
+    #[test]
+    fn page_becomes_picture() {
+        let pdf = rotate(&sample(&["eins", "zwei"]), &[(2, 90)]).unwrap();
+        let jpeg = crate::picture::Rgb { w: 4, h: 6, px: vec![200; 72] }.jpeg().unwrap();
+        let out = images(&pdf, &[(2, &jpeg, 4, 6)]).unwrap();
+        let doc = Document::load_mem(&out).unwrap();
+        assert!(String::from_utf8_lossy(&doc.get_page_content(doc.get_pages()[&1])).contains("(eins)"));
+        let id = doc.get_pages()[&2];
+        assert!(String::from_utf8_lossy(&doc.get_page_content(id)).contains("/Im0 Do"));
+        assert_eq!(inherited(&doc, id, b"Rotate").and_then(|o| o.as_i64().ok()), Some(0));
+        assert!(images(&pdf, &[(5, &jpeg, 4, 6)]).is_err());
     }
 }

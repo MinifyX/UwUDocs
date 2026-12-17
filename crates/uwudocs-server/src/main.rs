@@ -16,11 +16,12 @@ fn main() -> anyhow::Result<()> {
         }
         // PDF changes in a process of their own; see `pdf`.
         Some("pdf") => uwudocs_server::pdf::main(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("picture") => uwudocs_server::picture::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         // Reads a file from stdin like the server does and prints what it found per page, without
         // the text: for checking rotation and quality thresholds on real scans.
         Some("inspect") => inspect(),
         None | Some("serve") => serve(&listen),
-        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health, pdf)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health, pdf, picture, inspect)"),
     }
 }
 
@@ -33,14 +34,35 @@ async fn inspect() -> anyhow::Result<()> {
     let Some(read) = ex.read(&input).await else { anyhow::bail!("nothing readable") };
     for (i, p) in read.pages.iter().enumerate() {
         println!(
-            "Seite {}: {} Zeichen, OCR {}, Sicherheit {:?}, gedreht {}, {:?}",
+            "Seite {}: {} Zeichen, {} Wörter, OCR {}, Sicherheit {:?}, gedreht {}, {:?}",
             i + 1,
             p.text.chars().count(),
+            p.words,
             p.ocr,
             p.confidence.map(|c| c.round()),
             p.turned,
             p.looks
         );
+    }
+    for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| !p.photos.is_empty()) {
+        println!("Seite {}: {} Fotos", i + 1, p.photos.len());
+    }
+    println!(
+        "Fotodokument {:?}",
+        uwudocs_server::immich::photo_document(&read.pages).map(|p| (p.pages, p.count, p.date))
+    );
+    // What enhancing would give, without the text.
+    for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| !uwudocs_server::extract::issues(p).is_empty()) {
+        let n = u32::try_from(i + 1)?;
+        match ex.enhance_page(&input, n).await {
+            Some((_, w, h, page)) => println!(
+                "Seite {n} aufgebessert ({w}×{h}): Sicherheit {:?} → {:?}, {:?}",
+                p.confidence.map(|c| c.round()),
+                page.confidence.map(|c| c.round()),
+                uwudocs_server::extract::issues(&page)
+            ),
+            None => println!("Seite {n}: Aufbessern gescheitert"),
+        }
     }
     let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
     println!("Schnitte {:?}", uwudocs_recognize::pages::split_points(&texts));

@@ -281,7 +281,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   // "all", "none" (in no area) or an area id.
   const [area, setArea] = useState("all");
   const [editAreas, setEditAreas] = useState(false);
-  const [link, setLink] = useState<"pair" | "revoke" | null>(null);
+  const [link, setLink] = useState<"pair" | "revoke" | "immich" | null>(null);
+  const [immich, setImmich] = useState<api.Immich | null>(null);
   const [view, setView] = useState<"vehicles" | "due" | "trash" | null>(null);
   const [uploading, setUploading] = useState<{
     name: string;
@@ -317,6 +318,11 @@ function Documents({ onLogout }: { onLogout: () => void }) {
   useEffect(() => {
     loadRef.current = load;
   }, [load]);
+
+  const loadImmich = useCallback(() => {
+    api.immich().then(setImmich).catch(fail);
+  }, [fail]);
+  useEffect(loadImmich, [loadImmich]);
 
   const loadAreas = useCallback(() => {
     api.areas().then(setAreas).catch(fail);
@@ -477,6 +483,11 @@ function Documents({ onLogout }: { onLogout: () => void }) {
           trigger={(p) => <IconButton icon={ICONS.connect} label="Verbindungen" {...p} onClick={p.toggle} />}
           items={[
             { label: "Mit UwUMail verbinden", icon: ICONS.mail, onSelect: () => setLink("pair") },
+            {
+              label: immich?.connected ? "Immich-Verbindung" : "Mit Immich verbinden",
+              icon: ICONS.image,
+              onSelect: () => setLink("immich"),
+            },
             { label: "Verbindungen trennen", icon: ICONS.disconnect, danger: true, onSelect: () => setLink("revoke") },
           ]}
         />
@@ -612,6 +623,12 @@ function Documents({ onLogout }: { onLogout: () => void }) {
                               {d.quality.length > 0 && <Tag tone="warning">schlechte Qualität</Tag>}
                               {d.duplicate_of && <Tag tone="warning">doppelt</Tag>}
                               {d.merge_with && <Tag>zusammenführen?</Tag>}
+                              {d.photos && (
+                                <Tag tone={d.photos.error ? "warning" : "pink"}>
+                                  {d.photos.error ? "Foto: Fehler" : d.photos.count === 1 ? "Foto" : `${d.photos.count} Fotos`}
+                                </Tag>
+                              )}
+                              {d.enhanced && d.enhanced.length > 0 && <Tag>aufgebessert</Tag>}
                               {d.status === "done" && d.fields?.kind && d.fields.kind !== "other" && (
                                 <Tag tone="pink">{KINDS[d.fields.kind]}</Tag>
                               )}
@@ -632,6 +649,8 @@ function Documents({ onLogout }: { onLogout: () => void }) {
               doc={selected}
               areas={areas}
               find={(id) => docs?.find((d) => d.id === id)}
+              immich={immich}
+              onImmich={() => setLink("immich")}
               onOpen={setOpen}
               onClose={() => {
                 backTo.current = selected.id;
@@ -665,6 +684,18 @@ function Documents({ onLogout }: { onLogout: () => void }) {
       )}
       {link === "pair" && <PairDialog onClose={() => setLink(null)} onError={fail} />}
       {link === "revoke" && <RevokeDialog onClose={() => setLink(null)} onError={fail} />}
+      {link === "immich" && (
+        <ImmichDialog
+          current={immich}
+          onClose={() => setLink(null)}
+          onSaved={() => {
+            setLink(null);
+            loadImmich();
+            setTimeout(() => loadRef.current(), 3000);
+          }}
+          onError={fail}
+        />
+      )}
       {view === "trash" && (
         <TrashDialog
           onClose={() => setView(null)}
@@ -977,6 +1008,8 @@ function DocumentPanel({
   doc,
   areas,
   find,
+  immich,
+  onImmich,
   onOpen,
   onClose,
   onChanged,
@@ -985,6 +1018,8 @@ function DocumentPanel({
   doc: api.Doc;
   areas: api.Area[];
   find: (id: string) => api.Doc | undefined;
+  immich: api.Immich | null;
+  onImmich: () => void;
   onOpen: (doc: api.Doc) => void;
   onClose: () => void;
   onChanged: (deleted: boolean) => void;
@@ -1260,6 +1295,66 @@ function DocumentPanel({
                 Anderes öffnen
               </Button>
             )}
+          </Note>
+        </Hint>
+      )}
+      {doc.photos && !doc.photos.done && (
+        <Hint tone={doc.photos.error ? "warning" : "info"}>
+          <p>
+            {doc.photos.count === 1 ? "Ein Foto erkannt" : `${doc.photos.count} Fotos erkannt`}, zugeschnitten und
+            gedreht.{" "}
+            {doc.photos.error
+              ? `Nach Immich ging es nicht: ${doc.photos.error}`
+              : immich?.connected
+                ? `Es geht nach Immich ins Album „${immich.album}“, danach liegt der Scan im Papierkorb.`
+                : "Verbinde Immich, dann geht es dorthin und der Scan in den Papierkorb."}
+          </p>
+          {(doc.photos.note || doc.photos.date) && (
+            <p className="mt-1 text-meta">
+              Rückseite: {[doc.photos.note, doc.photos.date].filter(Boolean).join(" · ")}
+            </p>
+          )}
+          <Note>
+            {!immich?.connected ? (
+              <Button size="sm" variant="primary" onClick={onImmich}>
+                Mit Immich verbinden
+              </Button>
+            ) : (
+              doc.photos.error && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={noteBusy}
+                  onClick={() => void act(api.retryImmich, "Wird erneut gesendet.", false)}
+                >
+                  Erneut versuchen
+                </Button>
+              )
+            )}
+            <Button
+              size="sm"
+              disabled={noteBusy}
+              onClick={() => void act(() => api.dismiss(doc.id, "photo"), "Gemerkt: kein Foto.", false)}
+            >
+              Ist kein Foto
+            </Button>
+          </Note>
+        </Hint>
+      )}
+      {doc.enhanced && doc.enhanced.length > 0 && (
+        <Hint>
+          <p>
+            {doc.enhanced.length === 1 ? `Seite ${doc.enhanced[0]}` : `Seiten ${doc.enhanced.join(", ")}`} aufgebessert
+            (Hintergrund aufgehellt, Schrift dunkler und schärfer). Das Original liegt im Papierkorb.
+          </p>
+          <Note>
+            <Button
+              size="sm"
+              disabled={noteBusy}
+              onClick={() => void act(() => api.undo(doc.id), "Original wiederhergestellt.", false)}
+            >
+              Aufbessern rückgängig
+            </Button>
           </Note>
         </Hint>
       )}
@@ -1723,5 +1818,106 @@ function CarCard({
         )}
       </div>
     </section>
+  );
+}
+
+/** Immich address and API key; the server tries them before keeping them. */
+function ImmichDialog({
+  current,
+  onClose,
+  onSaved,
+  onError,
+}: {
+  current: api.Immich | null;
+  onClose: () => void;
+  onSaved: () => void;
+  onError: (e: unknown) => void;
+}) {
+  const [url, setUrl] = useState(current?.url ?? "");
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setProblem("");
+    try {
+      const r = await api.saveImmich(url.trim(), key.trim());
+      if (r.ok) {
+        toasts.show("Immich verbunden. Erkannte Fotos gehen jetzt dorthin.", { tone: "success" });
+        onSaved();
+      } else setProblem(r.error ?? "Immich lehnt ab.");
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function disconnect() {
+    try {
+      await api.removeImmich();
+      toasts.show("Immich getrennt.", { tone: "success" });
+      onSaved();
+    } catch (e) {
+      onError(e);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title="Mit Immich verbinden"
+      width="md"
+      padded
+      footer={
+        <div className="flex w-full flex-wrap justify-end gap-2">
+          {current?.connected && (
+            <Button variant="danger" onClick={() => void disconnect()}>
+              Trennen
+            </Button>
+          )}
+          <span className="flex-1" />
+          <Button onClick={onClose}>Abbrechen</Button>
+          <Button type="submit" form="immich-form" variant="primary" busy={busy}>
+            Prüfen und speichern
+          </Button>
+        </div>
+      }
+    >
+      <form id="immich-form" onSubmit={save} className="flex flex-col gap-4">
+        <p className="text-muted">
+          Gescannte Fotos (Abzüge auf dem Scanner) schneidet UwUDocs aus, dreht sie richtig herum und legt sie in deinem
+          Immich ins Album „{current?.album ?? "Gescannte Fotos"}“. Der Scan kommt danach in den Papierkorb.
+        </p>
+        <Field label="Adresse">
+          {(id) => (
+            <TextInput
+              id={id}
+              type="url"
+              required
+              placeholder="https://immich.example.com"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+            />
+          )}
+        </Field>
+        <Field label={current?.connected ? "API-Schlüssel (leer lassen: bleibt)" : "API-Schlüssel"}>
+          {(id) => (
+            <PasswordInput
+              id={id}
+              required={!current?.connected}
+              autoComplete="off"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          )}
+        </Field>
+        <Hint>
+          In Immich unter Kontoeinstellungen → API-Schlüssel anlegen, mit den Rechten asset.upload, asset.update,
+          album.read, album.create und albumAsset.create.
+        </Hint>
+        {problem && <Hint tone="danger">{problem}</Hint>}
+      </form>
+    </Dialog>
   );
 }

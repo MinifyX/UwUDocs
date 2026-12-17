@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fotos nach Immich: Liegen auf einem Scan nur Fotos (Abzüge auf dem Scanner), schneidet UwUDocs jedes Foto aus, auch mehrere je Seite, und dreht es richtig herum (Gesichter, sonst Himmel). Das Gesichtsmodell läuft lokal (SeetaFace, BSD-2). Die Fotos gehen per Immich-API ins Album „Gescannte Fotos“, danach kommt der Scan in den Papierkorb. Eine beschriftete Rückseite („Sommer 07/2009“) wird Beschreibung und Aufnahmedatum. Seiten mit Text (Flyer, Anleitungen, Karten) zählen nicht als Foto. „Mit Immich verbinden“ steht im Menü „Verbindungen“, Adresse und API-Schlüssel werden verschlüsselt gespeichert (Migration 9). Bisher als „nicht lesbar“ markierte Foto-Scans werden neu gelesen. API: `GET/PUT/DELETE /api/immich`, `POST /api/immich/retry`, Dokumente liefern `photos`, `dismiss` kennt `photo`.
+- Aufbessern ohne KI: Seiten mit Qualitätshinweis bekommen einen gleichmäßig weißen Hintergrund ohne Farbstich, dunklere Schrift und etwas Schärfe. Sie werden in der PDF ersetzt, wenn die Texterkennung sie danach mindestens so sicher liest. Das Original liegt im Papierkorb, „Aufbessern rückgängig“ holt es zurück. Dokumente liefern `enhanced` (Seitennummern).
+
 - „Nicht lesbar“ bei Scans, die eingingen, während viele Dokumente gelesen wurden: Ein Dokument ohne Text wird jetzt sofort ein zweites Mal gelesen, und alle bisher nicht lesbaren werden beim nächsten Anmelden noch einmal versucht (Migration 8). Das Log nennt jetzt, welches Programm warum scheiterte (Zeitlimit, Startfehler; Exit-Status auf Debug), nie den Inhalt.
 - Qualität: Fast leere Seiten gelten nicht mehr als „blass“ (Tinte am dunkelsten 0,1 % gemessen).
 

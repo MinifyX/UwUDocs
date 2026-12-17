@@ -5,8 +5,10 @@ pub mod areas;
 pub mod db;
 pub mod documents;
 pub mod extract;
+pub mod immich;
 pub mod intake;
 pub mod pdf;
+pub mod picture;
 pub mod related;
 pub mod review;
 pub mod sealed;
@@ -213,6 +215,14 @@ fn api(state: AppState) -> Router {
             post(documents::dismiss).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
         .route("/api/trash", get(documents::list_trash))
+        .route(
+            "/api/immich",
+            get(immich::get)
+                .put(immich::set)
+                .delete(immich::remove)
+                .layer(axum::extract::DefaultBodyLimit::max(immich::MAX_BODY)),
+        )
+        .route("/api/immich/retry", post(immich::retry))
         .route("/api/trash/{id}", axum::routing::delete(documents::purge))
         .route(
             "/api/vehicles",

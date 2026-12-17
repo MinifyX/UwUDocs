@@ -66,6 +66,19 @@ pub(crate) struct Extracted {
     pub(crate) merge_with: Option<String>,
     #[serde(default)]
     pub(crate) not_together: Vec<String>,
+    /// A scan of photos on their way to Immich (see `immich`); `not_photo`: the person said no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) photos: Option<crate::immich::Photos>,
+    #[serde(default)]
+    pub(crate) not_photo: bool,
+    /// Pages made readable (see `picture::enhance`); the original lies in the bin as this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enhanced_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) enhanced_pages: Vec<u32>,
+    /// The person undid the enhancing: never again.
+    #[serde(default)]
+    pub(crate) no_enhance: bool,
 }
 
 pub(crate) fn extracted_aad(id: &str) -> Vec<u8> {
@@ -195,13 +208,76 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             Err(e) => tracing::error!("storing turned pages of {id}: {e:?}"),
         }
     }
-    let Some(read) = read else {
+    let Some(mut read) = read else {
         tracing::warn!("document {id}: no text found, marking it unreadable");
         let ex =
             Extracted { sha256: sha256_hex(&file), version: uwudocs_recognize::VERSION, ..old.unwrap_or_default() };
         return save_processed(st, s, id, "unreadable", &ex, fresh, old_sealed.as_deref());
     };
     let old = old.unwrap_or_default();
+    let pdf = crate::extract::is_pdf(&file);
+    // Photos on the scanner: they go to Immich, the scan to the bin.
+    if pdf
+        && !old.edited
+        && !old.not_photo
+        && old.photos.is_none()
+        && let Some(photos) = crate::immich::photo_document(&read.pages)
+    {
+        let title = if photos.count == 1 { "Foto".to_owned() } else { format!("{} Fotos", photos.count) };
+        let ex = Extracted {
+            text: truncate(read.text(), MAX_TEXT),
+            fields: Fields { title: Some(title), ..Fields::default() },
+            version: uwudocs_recognize::VERSION,
+            pages: u32::try_from(read.pages.len()).unwrap_or(u32::MAX),
+            sha256: sha256_hex(&file),
+            photos: Some(photos),
+            ..old
+        };
+        save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+        crate::immich::start(st, s);
+        return;
+    }
+    // Faint or grey scans: their pages made readable, the original kept in the bin.
+    let mut old = old;
+    if pdf
+        && !old.edited
+        && !old.no_enhance
+        && old.enhanced_from.is_none()
+        && meta.split_from.is_none()
+        && meta.merged_from.is_empty()
+        && meta.original_of.is_none()
+        && let Some((better, pages)) = enhance(st, &file, &mut read.pages).await
+    {
+        let created_at: i64 = st
+            .db
+            .lock()
+            .expect("db lock")
+            .query_row("SELECT created_at FROM documents WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap_or_else(|_| crate::now());
+        let stem =
+            meta.filename.strip_suffix(".pdf").or_else(|| meta.filename.strip_suffix(".PDF")).unwrap_or(&meta.filename);
+        let original = Meta {
+            filename: format!("{stem} (Original vor dem Aufbessern).pdf"),
+            content_type: meta.content_type.clone(),
+            source: meta.source.clone(),
+            original_of: Some(id.to_owned()),
+            ..Meta::default()
+        };
+        match store(st, s, original, created_at, file.clone().into()).await {
+            Ok(orig) => {
+                let _ = trash(st, &[orig.as_str()]);
+                match replace_file(st, s, id, &better).await {
+                    Ok(()) => {
+                        file = better;
+                        old.enhanced_from = Some(orig);
+                        old.enhanced_pages = pages;
+                    }
+                    Err(e) => tracing::error!("storing the enhanced pages of {id}: {e:?}"),
+                }
+            }
+            Err(e) => tracing::error!("keeping the original of {id}: {e:?}"),
+        }
+    }
     // A pile scanned as one: its documents become documents of their own, the pile goes to the bin.
     if !old.edited && meta.split_from.is_none() && crate::extract::is_pdf(&file) && read.pages.len() > 1 {
         let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
@@ -236,6 +312,39 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         ..old
     };
     save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+}
+
+/// Pages with `extract::issues` made readable and read again; kept only where OCR reads them at
+/// least as surely. The new PDF and the page numbers, or `None` when nothing got better.
+async fn enhance(st: &AppState, pdf: &[u8], pages: &mut [crate::extract::Page]) -> Option<(Vec<u8>, Vec<u32>)> {
+    let mut better = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        if crate::extract::issues(p).is_empty() {
+            continue;
+        }
+        let n = u32::try_from(i + 1).ok()?;
+        if let Some((jpeg, w, h, page)) = st.extractor.enhance_page(pdf, n).await
+            && page.confidence.unwrap_or(0.0) + 1.0 >= p.confidence.unwrap_or(0.0)
+            && !page.text.trim().is_empty()
+        {
+            better.push((n, jpeg, w, h, page));
+        }
+    }
+    if better.is_empty() {
+        return None;
+    }
+    let spec: Vec<String> = better.iter().map(|(n, _, w, h, _)| format!("{n}:{w}:{h}")).collect();
+    let mut input = Vec::new();
+    for part in std::iter::once(pdf).chain(better.iter().map(|b| b.1.as_slice())) {
+        input.extend_from_slice(&u32::try_from(part.len()).ok()?.to_le_bytes());
+        input.extend_from_slice(part);
+    }
+    let out = st.extractor.pdf(&["images", &spec.join(",")], &input).await?;
+    let numbers = better.iter().map(|b| b.0).collect();
+    for (n, _, _, _, page) in better {
+        pages[n as usize - 1] = page;
+    }
+    Some((out, numbers))
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -533,6 +642,9 @@ pub(crate) struct Meta {
     /// Put together from these documents (see `merge`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_from: Vec<String>,
+    /// The original of this document before its pages were made readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_of: Option<String>,
 }
 
 pub(crate) fn meta_of(st: &AppState, s: &Session, id: &str) -> Option<Meta> {
@@ -663,6 +775,10 @@ fn summary(
         "merge_with": e.and_then(|e| e.merge_with.as_deref()),
         "split_from": m.split_from,
         "merged": !m.merged_from.is_empty(),
+        "photos": e.and_then(|e| e.photos.as_ref()).map(|p| json!({
+            "count": p.count, "note": p.note, "date": p.date, "done": p.done, "error": p.error,
+        })),
+        "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
         "trashed_at": trashed_at,
     });
     Ok((v, ex))
@@ -1035,6 +1151,11 @@ pub async fn undo(
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let meta = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    if let (_, Some(ex)) = owned_extracted(&st, &s, &id)?
+        && let Some(orig) = ex.enhanced_from.clone()
+    {
+        return undo_enhance(&st, &s, &id, ex, &orig).await;
+    }
     let (back, gone) = if let Some(pile) = meta.split_from {
         let parts = made_from(&st, &s, &pile);
         (vec![pile], parts)
@@ -1050,6 +1171,74 @@ pub async fn undo(
     untrash(&st, &back.iter().map(String::as_str).collect::<Vec<_>>())?;
     crate::review::start(&st, &s);
     Ok(Json(json!({ "restored": back })))
+}
+
+/// The original pages again: its file back in place, read anew, never enhanced again.
+async fn undo_enhance(
+    st: &AppState,
+    s: &Arc<Session>,
+    id: &str,
+    mut ex: Extracted,
+    orig: &str,
+) -> Result<Json<Value>, ApiError> {
+    owned_meta(st, s.user_id, orig).map_err(|_| ApiError::Conflict("the original is no longer in the bin"))?;
+    let plain = plaintext(st, s, orig).await?;
+    replace_file(st, s, id, &plain).await?;
+    ex.enhanced_from = None;
+    ex.enhanced_pages.clear();
+    ex.no_enhance = true;
+    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET extracted = ?1, prepared = 0 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    erase(st, orig).await?;
+    resume_pending(st, s);
+    Ok(Json(json!({ "restored": [id] })))
+}
+
+/// The owner's photo scans not yet in Immich: id, when filed, and their photos.
+pub(crate) fn waiting_photos(
+    st: &AppState,
+    s: &Session,
+) -> Result<Vec<(String, i64, crate::immich::Photos)>, ApiError> {
+    let ids: Vec<(String, i64)> = {
+        let db = st.db.lock().expect("db lock");
+        let mut q = db.prepare(
+            "SELECT id, created_at FROM documents WHERE owner = ?1 AND trashed_at IS NULL AND status = 'done' ORDER BY rowid",
+        )?;
+        q.query_map([s.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for (id, at) in ids {
+        if let (_, Some(ex)) = owned_extracted(st, s, &id)?
+            && let Some(p) = ex.photos
+            && !p.done
+        {
+            out.push((id, at, p));
+        }
+    }
+    Ok(out)
+}
+
+/// Stores how sending went; once in Immich, the scan goes to the bin.
+pub(crate) fn photos_sent(st: &AppState, s: &Session, id: &str, photos: crate::immich::Photos) -> Result<(), ApiError> {
+    let (_, Some(mut ex)) = owned_extracted(st, s, id)? else { return Ok(()) };
+    // The person said "no photo" meanwhile: leave it.
+    if ex.photos.is_none() {
+        return Ok(());
+    }
+    let done = photos.done;
+    ex.photos = Some(photos);
+    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    if done {
+        trash(st, &[id])?;
+    }
+    Ok(())
 }
 
 /// Deletes one document in the bin for good.
@@ -1119,7 +1308,11 @@ pub async fn dismiss(
                 ex.not_together.push(m);
             }
         }
-        _ => return Err(ApiError::BadRequest("what: quality, duplicate or merge")),
+        "photo" => {
+            ex.photos = None;
+            ex.not_photo = true;
+        }
+        _ => return Err(ApiError::BadRequest("what: quality, duplicate, merge or photo")),
     }
     let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&ex)?);
     st.db
@@ -1129,7 +1322,7 @@ pub async fn dismiss(
     Ok(Json(json!({})))
 }
 
-async fn plaintext(st: &AppState, s: &Arc<Session>, id: &str) -> Result<Vec<u8>, ApiError> {
+pub(crate) async fn plaintext(st: &AppState, s: &Arc<Session>, id: &str) -> Result<Vec<u8>, ApiError> {
     let blob = tokio::fs::read(blob_path(st, id)).await?;
     let (k, aad) = (s.clone(), id.to_owned());
     let plain = tokio::task::spawn_blocking(move || k.data_key.decrypt_chunked(aad.as_bytes(), &blob))

@@ -14,6 +14,8 @@ use tokio::sync::Semaphore;
 
 /// Programs running at the same time on the whole server.
 const AT_ONCE: usize = 2;
+/// At most this many sure words on a page that holds photos (flyers and manuals have dozens).
+pub const MAX_PHOTO_WORDS: u32 = 5;
 /// Only the first pages are read.
 pub const MAX_PAGES: u32 = 20;
 /// Output of a text program, and of a picture or PDF program.
@@ -83,7 +85,13 @@ pub struct Page {
     pub ocr: bool,
     /// Tesseract's mean word confidence, 0–100.
     pub confidence: Option<f32>,
+    /// Words OCR read with confidence (see `from_tsv`).
+    #[serde(default)]
+    pub words: u32,
     pub looks: Option<Looks>,
+    /// Photos lying on this page (cut out, upright, JPEG), found only where OCR read no words.
+    #[serde(skip)]
+    pub photos: Vec<Vec<u8>>,
     /// Degrees it lay turned clockwise; the PDF has it upright now, a picture only in the viewer.
     pub turned: i64,
 }
@@ -122,12 +130,12 @@ fn letters(text: &str) -> usize {
 
 /// Tesseract's TSV: words with their line and confidence, put back into lines and paragraphs.
 /// None when it is no TSV.
-fn from_tsv(tsv: &str) -> Option<(String, Option<f32>)> {
+fn from_tsv(tsv: &str) -> Option<(String, Option<f32>, u32)> {
     let mut rows = tsv.lines();
     if !rows.next()?.starts_with("level\t") {
         return None;
     }
-    let (mut text, mut line, mut weight, mut sum) = (String::new(), None, 0.0f32, 0.0f32);
+    let (mut text, mut line, mut weight, mut sum, mut words) = (String::new(), None, 0.0f32, 0.0f32, 0);
     for row in rows {
         let c: Vec<&str> = row.split('\t').collect();
         if c.len() < 12 || c[0] != "5" || c[11].trim().is_empty() {
@@ -148,40 +156,23 @@ fn from_tsv(tsv: &str) -> Option<(String, Option<f32>)> {
             let w = c[11].chars().count() as f32;
             weight += w;
             sum += conf * w;
+            // A real word: read with confidence, mostly letters. Photos give noise, not these.
+            let letters = c[11].chars().filter(|ch| ch.is_alphabetic()).count();
+            if conf >= 85.0 && letters >= 3 && letters * 4 >= c[11].chars().count() * 3 {
+                words += 1;
+            }
         }
     }
-    Some((text, (weight > 0.0).then(|| sum / weight)))
+    Some((text, (weight > 0.0).then(|| sum / weight), words))
 }
 
 /// Brightness, contrast and sharpness of a binary PGM (what `pdftoppm -gray` writes).
 fn looks(pgm: &[u8]) -> Option<Looks> {
-    // Header: "P5", width, height, maxval, each after whitespace (and maybe comments), then one byte.
-    let mut fields = Vec::new();
-    let mut i = 2;
-    if !pgm.starts_with(b"P5") {
+    let (w, h, channels, px) = crate::picture::pnm(pgm)?;
+    if channels != 1 {
         return None;
     }
-    while fields.len() < 3 {
-        while pgm.get(i)?.is_ascii_whitespace() {
-            i += 1;
-        }
-        if pgm[i] == b'#' {
-            while *pgm.get(i)? != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while pgm.get(i)?.is_ascii_digit() {
-            i += 1;
-        }
-        fields.push(std::str::from_utf8(&pgm[start..i]).ok()?.parse::<usize>().ok()?);
-    }
-    let (w, h, max) = (fields[0], fields[1], fields[2]);
-    let px = pgm.get(i + 1..i + 1 + w.checked_mul(h)?)?;
-    if max == 0 || max > 255 || w < 3 || h < 3 {
-        return None;
-    }
+    let max = 255;
     let n = px.len() as f64;
     let mean = px.iter().map(|&p| f64::from(p)).sum::<f64>() / n;
     let mut hist = [0u64; 256];
@@ -291,6 +282,9 @@ impl Extractor {
                 turns.push(format!("{n}:{}", page.turned));
             } else if scanned {
                 self.ocr_into(&pgm, &mut page).await;
+                if page.words <= MAX_PHOTO_WORDS {
+                    page.photos = self.photos_of(pdf, n).await;
+                }
             }
             pages.push(page);
         }
@@ -304,7 +298,7 @@ impl Extractor {
                 }
             }
         }
-        pages.iter().any(|p| !p.text.trim().is_empty()).then_some(Read { pages, upright })
+        pages.iter().any(|p| !p.text.trim().is_empty() || !p.photos.is_empty()).then_some(Read { pages, upright })
     }
 
     /// One page as a gray picture (PGM).
@@ -313,6 +307,37 @@ impl Extractor {
         // -scale-to bounds the picture however large the page claims to be.
         let args = ["-r", "200", "-scale-to", "3500", "-gray", "-f", &p, "-l", &p, "-singlefile", "-"];
         self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
+    }
+
+    /// One page in colour (PPM).
+    async fn render_colour(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
+        let p = n.to_string();
+        let args = ["-r", "200", "-scale-to", "3500", "-f", &p, "-l", &p, "-singlefile", "-"];
+        self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
+    }
+
+    /// The photos lying on page `n`, cut out and upright, as JPEGs.
+    pub async fn photos_of(&self, pdf: &[u8], n: u32) -> Vec<Vec<u8>> {
+        let Some(ppm) = self.render_colour(pdf, n).await else { return Vec::new() };
+        let Some(out) = self.run(&self.pdftool, &["picture", "photos"], &ppm, MAX_PICTURE).await else {
+            return Vec::new();
+        };
+        crate::picture::frames(&out).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect()
+    }
+
+    /// Page `n` made readable (see `picture::enhance`) and read again: the JPEG, its size in pixels,
+    /// and the page as read from it.
+    pub async fn enhance_page(&self, pdf: &[u8], n: u32) -> Option<(Vec<u8>, u32, u32, Page)> {
+        let ppm = self.render_colour(pdf, n).await?;
+        let out = self.run(&self.pdftool, &["picture", "enhance"], &ppm, MAX_PICTURE).await?;
+        let parts = crate::picture::frames(&out)?;
+        let (jpeg, pgm) = (parts.first()?, parts.get(1)?);
+        let (w, h, _, _) = crate::picture::pnm(pgm)?;
+        let mut page = Page::default();
+        if !self.ocr_into(pgm, &mut page).await {
+            return None;
+        }
+        Some((jpeg.to_vec(), u32::try_from(w).ok()?, u32::try_from(h).ok()?, page))
     }
 
     async fn orientation(&self, picture: &[u8]) -> Option<i64> {
@@ -326,9 +351,10 @@ impl Extractor {
         let args = ["stdin", "stdout", "--psm", "1", "-l", &self.languages, "tsv"];
         let Some(out) = self.run(&self.tesseract, &args, picture, MAX_OUTPUT).await else { return false };
         let out = String::from_utf8_lossy(&out);
-        let (text, confidence) = from_tsv(&out).unwrap_or_else(|| (out.into_owned(), None));
+        let (text, confidence, words) = from_tsv(&out).unwrap_or_else(|| (out.into_owned(), None, 0));
         page.text = text;
         page.confidence = confidence;
+        page.words = words;
         page.looks = looks(picture);
         page.ocr = true;
         true
@@ -395,33 +421,43 @@ impl Extractor {
     }
 }
 
-/// What makes a scan hard to read, per page, in words for the person. Empty when all is well.
-pub fn quality(pages: &[Page]) -> Vec<String> {
-    let mut out = Vec::new();
-    let several = pages.len() > 1;
-    for (i, p) in pages.iter().enumerate().filter(|(_, p)| p.ocr && !uwudocs_recognize::pages::blank(&p.text)) {
-        let mut why = Vec::new();
-        if let Some(c) = p.confidence
-            && c < 70.0
-        {
-            why.push(format!("Text schwer lesbar (OCR-Sicherheit {c:.0} %)"));
+/// What makes a scanned page hard to read, in words for the person. Empty when all is well.
+pub fn issues(p: &Page) -> Vec<String> {
+    let mut why = Vec::new();
+    if !p.ocr || uwudocs_recognize::pages::blank(&p.text) {
+        return why;
+    }
+    if let Some(c) = p.confidence
+        && c < 70.0
+    {
+        why.push(format!("Text schwer lesbar (OCR-Sicherheit {c:.0} %)"));
+    }
+    if let Some(l) = p.looks {
+        if l.brightness < 90.0 {
+            why.push("sehr dunkel".to_owned());
         }
-        if let Some(l) = p.looks {
-            if l.brightness < 90.0 {
-                why.push("sehr dunkel".to_owned());
-            }
-            if l.contrast < 100.0 {
-                why.push("blass, wenig Kontrast".to_owned());
-            }
-            if l.sharpness > 0.0 && l.sharpness < 18.0 {
-                why.push("unscharf".to_owned());
-            }
+        if l.contrast < 100.0 {
+            why.push("blass, wenig Kontrast".to_owned());
         }
-        if !why.is_empty() {
-            out.push(if several { format!("Seite {}: {}", i + 1, why.join(", ")) } else { why.join(", ") });
+        if l.sharpness > 0.0 && l.sharpness < 18.0 {
+            why.push("unscharf".to_owned());
         }
     }
-    out
+    why
+}
+
+/// `issues` of every page; with several pages each says which.
+pub fn quality(pages: &[Page]) -> Vec<String> {
+    let several = pages.len() > 1;
+    pages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let why = issues(p);
+            (!why.is_empty())
+                .then(|| if several { format!("Seite {}: {}", i + 1, why.join(", ")) } else { why.join(", ") })
+        })
+        .collect()
 }
 
 /// A mail's text for recognition and search: sender, recipients, date and subject as lines, then
@@ -480,7 +516,8 @@ mod tests {
         let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
                    5\t1\t1\t1\t1\t1\t0\t0\t9\t9\t90\tSehr\n5\t1\t1\t1\t1\t2\t0\t0\t9\t9\t50\tgeehrte\n\
                    5\t1\t1\t1\t2\t1\t0\t0\t9\t9\t-1\t \n5\t1\t2\t1\t1\t1\t0\t0\t9\t9\t80\tGruss\n";
-        let (text, conf) = from_tsv(tsv).unwrap();
+        let (text, conf, words) = from_tsv(tsv).unwrap();
+        assert_eq!(words, 1, "only Sehr is sure enough");
         assert_eq!(text, "Sehr geehrte\n\nGruss");
         assert!((conf.unwrap() - (90.0 * 4.0 + 50.0 * 7.0 + 80.0 * 5.0) / 16.0).abs() < 0.01);
         assert!(from_tsv("Praxis Dr. Muster").is_none());
