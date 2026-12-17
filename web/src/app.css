@@ -1,2 +1,12 @@
 @import "tailwindcss";
 @import "@uwusuite/design/tailwind.css";
+
+/* iOS zooms into any field under 16px on focus and stays there. shortcut: belongs in
+   UwUSuite-Design CONTROL_CLASS; drop this once the design ships it. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}

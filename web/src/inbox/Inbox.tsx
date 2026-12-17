@@ -90,7 +90,7 @@ function ItemCard({ item }: { item: InboxItem }) {
         <h2 id={`in-${item.key}`} className="min-w-0 flex-1 text-section font-bold">
           <button
             type="button"
-            className="max-w-full truncate text-left hover:text-pink-ink focus-visible:outline-2 focus-visible:outline-accent"
+            className="max-w-full truncate text-left hover:text-pink-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
             onClick={() => w.open(item.doc)}
           >
             {label(item.doc)}

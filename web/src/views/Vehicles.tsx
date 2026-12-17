@@ -188,9 +188,9 @@ function CarFile({
         </section>
       </div>
 
-      <details className="uwu-disclosure rounded-card border border-hairline bg-surface px-5 py-3">
-        <summary className="cursor-pointer font-semibold">Fahrzeug bearbeiten</summary>
-        <div className="mt-3 flex flex-col gap-3">
+      <details className="uwu-disclosure rounded-card border border-hairline bg-surface">
+        <summary className="min-h-11 cursor-pointer px-5 py-3 font-semibold">Fahrzeug bearbeiten</summary>
+        <div className="flex flex-col gap-3 px-5 pb-3">
           <p className="text-meta text-muted">
             Ein Auto erkennt UwUDocs an der FIN. Ein früheres Kennzeichen gehört dazu, sobald ein Dokument beide zeigt; sonst legst du zwei Einträge hier zusammen.
           </p>
@@ -239,7 +239,7 @@ function DocLines({ docs, dated = false }: { docs: api.Doc[]; dated?: boolean })
           <button
             type="button"
             onClick={() => w.open(d)}
-            className={`grid w-full items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-accent ${dated ? "grid-cols-[76px_minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}
+            className={`grid w-full items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid ${dated ? "grid-cols-[76px_minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}
           >
             {dated && <span className="text-meta text-muted tabular-nums">{d.fields?.date ? isoToDe(d.fields.date) : ""}</span>}
             <span className="min-w-0">

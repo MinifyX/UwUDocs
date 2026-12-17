@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Doc, Fields } from "./api";
-import { addDays, clickSelect, deadlines, inboxItems, rowMark } from "./model";
+import { addDays, clickSelect, deadlines, groupByMonth, inboxItems, markItems, rowMark } from "./model";
 
 const NOW = new Date("2026-12-17T10:00:00");
 const T = NOW.getTime() / 1000;
@@ -51,6 +51,17 @@ describe("deadlines", () => {
       ["a", "due", "2027-01-02"],
       ["c", "cancel", "2027-09-30"],
     ]);
+  });
+
+  it("keeps unpaid overdue bills of the last weeks until ticked off", () => {
+    const late = doc("l", {}, { due: "2026-12-10", cancel_by: "2026-12-01" });
+    const old = doc("o", {}, { due: "2025-01-10" });
+    const open = deadlines([late, old], "2026-12-17", new Set());
+    expect(open.map((d) => [d.doc.id, d.what, d.late])).toEqual([["l", "due", true]]);
+    expect(rowMark(late, "2026-12-17", undefined, new Set())?.text).toBe("überfällig seit 10.12.2026");
+    const items = inboxItems([late], { done: new Set(), now: NOW, immich: true });
+    expect(items.map((i) => i.key)).toEqual(["due:l:2026-12-10"]);
+    expect(deadlines([late], "2026-12-17", new Set(["due:l:2026-12-10"]))).toEqual([]);
   });
 
   it("adds days across months", () => {
@@ -109,10 +120,21 @@ describe("inboxItems", () => {
 
 describe("rowMark", () => {
   it("shows the next deadline, else the open question", () => {
-    expect(rowMark(doc("a", {}, { cancel_by: "2027-01-10" }), "2026-12-17", [])?.text).toBe("kündbar bis 10.01.2027");
+    expect(rowMark(doc("a", {}, { cancel_by: "2027-01-10" }), "2026-12-17", undefined)?.text).toBe("kündbar bis 10.01.2027");
     const d = doc("b", { duplicate_of: "x" });
-    expect(rowMark(d, "2026-12-17", inboxItems([d], { done: new Set(), now: NOW, immich: true }))?.text).toBe("doppelt");
-    expect(rowMark(doc("c"), "2026-12-17", [])).toBeNull();
+    const item = markItems(inboxItems([d], { done: new Set(), now: NOW, immich: true })).get("b");
+    expect(rowMark(d, "2026-12-17", item)?.text).toBe("doppelt");
+    expect(rowMark(doc("c"), "2026-12-17", undefined)).toBeNull();
+  });
+});
+
+describe("groupByMonth", () => {
+  it("keeps the order and groups by filing month", () => {
+    const g = groupByMonth([doc("a", { created_at: T }), doc("b", { created_at: T }), doc("c")]);
+    expect(g.map(([m, ds]) => [m, ds.map((d) => d.id)])).toEqual([
+      ["Dezember 2026", ["a", "b"]],
+      ["November 2026", ["c"]],
+    ]);
   });
 });
 

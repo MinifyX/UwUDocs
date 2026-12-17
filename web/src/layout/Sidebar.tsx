@@ -22,7 +22,7 @@ export interface Upload {
 }
 
 const ROW =
-  "flex min-h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[13.5px] hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-accent aria-[current=page]:bg-pink-tint aria-[current=page]:font-semibold aria-[current=page]:text-pink-ink";
+  "flex min-h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-[13.5px] max-md:min-h-11 max-md:text-body hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid aria-[current=page]:bg-pink-tint aria-[current=page]:font-semibold aria-[current=page]:text-pink-ink";
 
 function Row({
   icon,
@@ -88,7 +88,7 @@ export function Sidebar({
         fileName={upload.uploading?.name}
         progress={upload.uploading ? upload.uploading.done / upload.uploading.total : undefined}
         error={upload.error}
-        label="Hochladen oder scannen"
+        label="Hochladen"
         className="mb-3"
       />
       <ul className="flex flex-col gap-0.5">
@@ -146,7 +146,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={w.editAreas}
-            className="rounded-full border border-dashed border-control px-3 py-1 text-meta text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+            className="rounded-full border border-dashed border-control px-3 py-1 text-meta text-muted hover:text-ink max-md:min-h-11 max-md:px-3.5 max-md:py-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
           >
             {w.areas.length ? "Bearbeiten" : "+ Bereich"}
           </button>
@@ -176,7 +176,7 @@ function Link({ dot, onClick, children }: { dot?: string; onClick: () => void; c
     <button
       type="button"
       onClick={onClick}
-      className="flex items-center gap-2 rounded-lg px-1 py-1 text-left hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-accent"
+      className="flex items-center gap-2 rounded-lg px-1 py-1 text-left max-md:min-h-11 max-md:py-2.5 hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
     >
       <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${dot ?? "bg-transparent"}`} />
       {children}
@@ -203,7 +203,7 @@ function AreaChip({
         {...drop.props}
         aria-current={current ? "page" : undefined}
         onClick={onClick}
-        className="rounded-full border border-hairline bg-surface px-3 py-1 text-meta hover:border-pink focus-visible:outline-2 focus-visible:outline-accent aria-[current=page]:border-transparent aria-[current=page]:bg-pink-tint aria-[current=page]:font-semibold aria-[current=page]:text-pink-ink"
+        className="rounded-full border border-hairline bg-surface px-3 py-1 text-meta hover:border-pink max-md:min-h-11 max-md:px-3.5 max-md:py-2.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid aria-[current=page]:border-transparent aria-[current=page]:bg-pink-tint aria-[current=page]:font-semibold aria-[current=page]:text-pink-ink"
       >
         {area.name}
       </button>

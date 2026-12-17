@@ -56,7 +56,9 @@ export function groupByMonth(docs: Doc[]): [string, Doc[]][] {
   const groups = new Map<string, Doc[]>();
   for (const d of docs) {
     const m = MONTH.format(new Date(d.created_at * 1000));
-    groups.set(m, [...(groups.get(m) ?? []), d]);
+    const list = groups.get(m);
+    if (list) list.push(d);
+    else groups.set(m, [d]);
   }
   return [...groups];
 }
@@ -65,27 +67,50 @@ export interface Deadline {
   doc: Doc;
   what: "due" | "cancel";
   date: string;
+  /** A due date that passed without being ticked off. */
+  late?: boolean;
 }
 
-export const deadlineText = (d: Deadline) => `${d.what === "due" ? "fällig" : "kündbar bis"} ${isoToDe(d.date)}`;
+export const deadlineText = (d: Deadline) =>
+  d.late ? `überfällig seit ${isoToDe(d.date)}` : `${d.what === "due" ? "fällig" : "kündbar bis"} ${isoToDe(d.date)}`;
 
-/** Due dates and "cancel by" dates from `from` on, soonest first. */
-export function deadlines(docs: Doc[], from: string): Deadline[] {
+/** The key that ticks a deadline off in the inbox ("Als bezahlt abhaken"). */
+export const deadlineKey = (d: Pick<Deadline, "doc" | "what" | "date">) => `${d.what}:${d.doc.id}:${d.date}`;
+
+/** Overdue bills stay this long; older ones (e.g. an imported archive) count as settled. */
+const LATE_DAYS = 60;
+
+/**
+ * Due dates and "cancel by" dates from `from` on, soonest first. With `done` (the ticked-off
+ * keys), unpaid due dates of the last weeks stay as overdue; a passed "cancel by" is gone.
+ */
+export function deadlines(docs: Doc[], from: string, done?: ReadonlySet<string>): Deadline[] {
   const out: Deadline[] = [];
+  const oldest = done ? addDays(from, -LATE_DAYS) : from;
   for (const doc of docs) {
     const f = doc.fields;
     if (f?.due && f.due >= from) out.push({ doc, what: "due", date: f.due });
+    else if (f?.due && f.due >= oldest && !done!.has(deadlineKey({ doc, what: "due", date: f.due })))
+      out.push({ doc, what: "due", date: f.due, late: true });
     if (f?.cancel_by && f.cancel_by >= from) out.push({ doc, what: "cancel", date: f.cancel_by });
   }
   return out.sort((a, b) => a.date.localeCompare(b.date));
 }
 
-/** The one quiet mark a list row shows: the next deadline, else what the inbox wants. */
-export function rowMark(doc: Doc, from: string, open: InboxItem[]): { text: string; tone: "warn" | "ok" | "quiet" } | null {
+/**
+ * The one quiet mark a list row shows: the next deadline, else what the inbox wants. `item` is
+ * the document's first open inbox entry other than `new` and `due` (see `markItems`).
+ */
+export function rowMark(
+  doc: Doc,
+  from: string,
+  item: InboxItem | undefined,
+  done?: ReadonlySet<string>,
+  soon = addDays(from, 30),
+): { text: string; tone: "warn" | "ok" | "quiet" } | null {
   if (doc.status === "pending") return { text: "wird gelesen", tone: "quiet" };
-  const next = deadlines([doc], from)[0];
-  if (next && next.date <= addDays(from, 30)) return { text: deadlineText(next), tone: "warn" };
-  const item = open.find((i) => i.doc.id === doc.id && i.kind !== "new" && i.kind !== "due");
+  const next = deadlines([doc], from, done)[0];
+  if (next && next.date <= soon) return { text: deadlineText(next), tone: "warn" };
   if (item) return { text: INBOX_MARK[item.kind], tone: "warn" };
   if (doc.photos?.done) return { text: "in Immich", tone: "ok" };
   if (next) return { text: deadlineText(next), tone: "quiet" };
@@ -117,6 +142,13 @@ const INBOX_MARK: Record<InboxKind, string> = {
   new: "neu",
 };
 
+/** Per document, the inbox entry its row mark shows; one pass instead of a search per row. */
+export function markItems(items: InboxItem[]): Map<string, InboxItem> {
+  const out = new Map<string, InboxItem>();
+  for (const i of items) if (i.kind !== "new" && i.kind !== "due" && !out.has(i.doc.id)) out.set(i.doc.id, i);
+  return out;
+}
+
 const ORDER: InboxKind[] = ["split", "duplicate", "merge", "quality", "unreadable", "photo", "due", "check", "new"];
 /** New documents and unsure facts are asked about this long after filing. */
 const FRESH_DAYS = 14;
@@ -144,8 +176,8 @@ export function inboxItems(
     if (doc.quality.length) add("quality");
     if (doc.status === "unreadable") add("unreadable");
     if (doc.photos && !doc.photos.done && (doc.photos.error || !opts.immich)) add("photo");
-    for (const d of deadlines([doc], from))
-      if (d.date <= addDays(from, d.what === "due" ? 30 : 60)) add("due", { deadline: d }, `${d.what}:${doc.id}:${d.date}`);
+    for (const d of deadlines([doc], from, opts.done))
+      if (d.date <= addDays(from, d.what === "due" ? 30 : 60)) add("due", { deadline: d }, deadlineKey(d));
     if (doc.created_at >= fresh && doc.status === "done" && !doc.photos) {
       const f = doc.fields;
       const missing = [

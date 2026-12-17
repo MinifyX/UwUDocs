@@ -64,7 +64,7 @@ export function SplitDialog({
             <li key={n} className="flex shrink-0 items-center">
               <figure className="flex flex-col items-center gap-1.5">
                 {pics[n] ? (
-                  <img src={pics[n]} alt={`Seite ${n}`} className="h-28 w-21 rounded-[4px] border border-line bg-surface object-contain" />
+                  <img src={pics[n]} alt="" className="h-28 w-21 rounded-[4px] border border-line bg-surface object-contain" />
                 ) : (
                   <span className="grid h-28 w-21 place-items-center rounded-[4px] border border-line bg-elevated text-meta text-muted">
                     {n}
@@ -78,7 +78,7 @@ export function SplitDialog({
                   aria-pressed={cut}
                   aria-label={cut ? `Schnitt nach Seite ${n} entfernen` : `Nach Seite ${n} schneiden`}
                   onClick={() => toggle(n + 1)}
-                  className="group relative grid h-30 w-9 place-items-center rounded-full hover:bg-accent-tint focus-visible:outline-2 focus-visible:outline-accent"
+                  className="group relative grid h-30 w-9 place-items-center rounded-full hover:bg-accent-tint focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
                 >
                   <span
                     aria-hidden="true"

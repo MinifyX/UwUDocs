@@ -9,6 +9,9 @@
   - Dokument aufgeräumt: Kopf mit Art, Absender, Datum und Betrag, sichtbare Aktionen, Hinweise als ein Block, Felder gruppiert. Lange PDFs bekommen Seiten-Miniaturen, ein Suchtreffer springt zu seiner Seite.
   - Verträge zeigen „kündbar bis“, wichtige Papiere lassen sich markieren und als Notfallmappe (eine PDF) exportieren, Fahrzeugakte mit Fristen und Kosten nach Art.
   - UwUSuite Design 2.6.0. `pnpm dev:mock` zeigt die Oberfläche ohne Server mit erfundenen Daten.
+  - Überfällige Rechnungen (bis 60 Tage, nicht als bezahlt abgehakt) bleiben im Eingang, in den Fristen und in der Liste als „überfällig seit …“.
+  - Handy: PDFs als Seitenbilder untereinander mit „PDF öffnen“, Tippen auf eine Zeile wählt im Auswahlmodus aus, größere Tippflächen, kein Hineinzoomen in Eingabefelder, Querformat neben der Notch, Upload-Fehler als Meldung.
+  - Große Ablagen: die Liste rechnet und zeichnet nur noch, was sich geändert hat; solange Dokumente gelesen werden, fragt die Seite seltener nach und nicht im Hintergrund-Tab.
 
 - Verträge „kündbar bis“: Aus Laufzeit bzw. Vertragsende und Kündigungsfrist („Laufzeit bis 31.12.2027“, „Kündigungsfrist 3 Monate“, „zum Ende des Kalenderjahres“, „verlängert sich um 12 Monate“) berechnet UwUDocs den letzten Tag, an dem die Kündigung ankommen muss. Verlängert sich ein Vertrag, gilt die nächste Frist nach dem Briefdatum. Das Feld lässt sich wie das Fälligkeitsdatum von Hand ändern. Bestehende Dokumente werden beim nächsten Anmelden neu erkannt.
 - Wichtige Papiere: Urkunden, Zeugnisse, Ausweise und Pässe, Rentenbescheide, Testament und Vollmachten werden als „wichtig“ markiert. Die Markierung lässt sich von Hand an- und abschalten, die Handwahl bleibt. Gespeichert wird sie verschlüsselt im Dokument, ohne Migration.

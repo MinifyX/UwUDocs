@@ -1,5 +1,5 @@
 import { ICONS, IconButton, Menu, Pill, TextInput, startDrag } from "@uwusuite/design";
-import { useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type * as api from "../api";
 import { useWorkspace } from "../context";
 import { euro } from "../format";
@@ -74,12 +74,24 @@ export function DocList({
     const r = clickSelect(ids, selection.ids, selection.anchor, id, range);
     onSelection({ ids: r.selected, anchor: r.anchor });
   };
+  // In selection mode a tap on the row picks it: touch screens have no modifier keys.
   const rowClick = (e: MouseEvent, d: api.Doc) => {
-    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+    if (selecting || e.shiftKey || e.metaKey || e.ctrlKey) {
       e.preventDefault();
       pick(d.id, e.shiftKey);
     } else onOpen(d);
   };
+  // Rows get handlers that never change, so React.memo skips the rows that did not change.
+  const latest = useRef({ pick, rowClick, selection });
+  useEffect(() => {
+    latest.current = { pick, rowClick, selection };
+  });
+  const onRowCheck = useCallback((id: string, range: boolean) => latest.current.pick(id, range), []);
+  const onRowClick = useCallback((e: MouseEvent, d: api.Doc) => latest.current.rowClick(e, d), []);
+  const rowDragIds = useCallback((id: string) => {
+    const ids = latest.current.selection.ids;
+    return ids.has(id) ? [...ids] : [id];
+  }, []);
   const keys = (e: KeyboardEvent) => {
     if ((e.target as HTMLElement).closest("input[type=search], textarea")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
@@ -93,13 +105,13 @@ export function DocList({
 
   return (
     <section aria-label="Dokumente" className="flex min-h-0 flex-col gap-3" onKeyDown={keys}>
-      <div className="flex items-baseline gap-3 px-1">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-2 px-1">
         <h1 className="min-w-0 flex-1 truncate text-[34px] leading-tight font-bold tracking-tight md:text-title">{title}</h1>
         <span className="text-meta tabular-nums text-muted">
           {count}
           <span className="sr-only"> Dokumente</span>
         </span>
-        {actions}
+        {actions && <div className="max-md:order-last max-md:basis-full">{actions}</div>}
         <IconButton
           icon={ICONS.select}
           label={selecting ? "Auswahl beenden" : "Auswählen"}
@@ -136,7 +148,7 @@ export function DocList({
                 type="button"
                 onClick={() => onQuery(search.without(query, c.term))}
                 aria-label={`${c.label} entfernen`}
-                className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-3 py-1 text-meta font-semibold text-accent-ink hover:bg-accent-tint/70 focus-visible:outline-2 focus-visible:outline-accent"
+                className="inline-flex items-center gap-1 rounded-full bg-accent-tint px-3 py-1 text-meta font-semibold text-accent-ink hover:bg-accent-tint/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
               >
                 {c.label}
                 <span aria-hidden="true">×</span>
@@ -158,19 +170,23 @@ export function DocList({
           <section key={heading} aria-label={heading} className="flex flex-col gap-0.5">
             <h2 className="mx-1 mt-2 mb-1 text-caption font-bold tracking-wide text-muted uppercase">{heading}</h2>
             <ul className="flex flex-col gap-0.5 max-md:overflow-hidden max-md:rounded-[26px] max-md:bg-surface md:gap-0.5">
-              {docs.map((d) => (
-                <Row
-                  key={d.id}
-                  doc={d}
-                  mark={mark(d)}
-                  current={d.id === openId}
-                  checked={selection.ids.has(d.id)}
-                  selecting={selecting}
-                  onCheck={(range) => pick(d.id, range)}
-                  onClick={(e) => rowClick(e, d)}
-                  dragIds={() => (selection.ids.has(d.id) ? [...selection.ids] : [d.id])}
-                />
-              ))}
+              {docs.map((d) => {
+                const m = mark(d);
+                return (
+                  <Row
+                    key={d.id}
+                    doc={d}
+                    markText={m?.text}
+                    markTone={m?.tone}
+                    current={d.id === openId}
+                    checked={selection.ids.has(d.id)}
+                    selecting={selecting}
+                    onCheck={onRowCheck}
+                    onClick={onRowClick}
+                    dragIds={rowDragIds}
+                  />
+                );
+              })}
             </ul>
           </section>
         ))}
@@ -180,9 +196,10 @@ export function DocList({
   );
 }
 
-function Row({
+const Row = memo(function Row({
   doc,
-  mark,
+  markText,
+  markTone,
   current,
   checked,
   selecting,
@@ -191,40 +208,47 @@ function Row({
   dragIds,
 }: {
   doc: api.Doc;
-  mark: Mark | null;
+  markText?: string;
+  markTone?: Mark["tone"];
   current: boolean;
   checked: boolean;
   selecting: boolean;
-  onCheck: (range: boolean) => void;
-  onClick: (e: MouseEvent) => void;
-  dragIds: () => string[];
+  onCheck: (id: string, range: boolean) => void;
+  onClick: (e: MouseEvent, d: api.Doc) => void;
+  dragIds: (id: string) => string[];
 }) {
   const w = useWorkspace();
   const name = label(doc);
   const photo = !!doc.photos;
+  // onClick sees Shift, onChange toggles; no preventDefault, or the box and the state drift apart.
+  const shift = useRef(false);
   return (
     <li
-      className={`group flex items-center gap-1 rounded-xl pl-2 max-md:rounded-none max-md:border-b max-md:border-hairline max-md:last:border-0 ${current ? "md:bg-pink-tint" : checked ? "bg-pink-tint/60" : "hover:bg-pink-tint/30"}`}
+      className={`group flex items-center gap-1 rounded-xl pl-2 [contain-intrinsic-size:auto_60px] [content-visibility:auto] max-md:rounded-none max-md:border-b max-md:border-hairline max-md:last:border-0 ${current ? "md:bg-pink-tint" : checked ? "bg-pink-tint/60" : "hover:bg-pink-tint/30"}`}
     >
-      <input
-        type="checkbox"
-        aria-label={`Auswählen: ${name}`}
-        checked={checked}
-        // onClick sees Shift; onChange alone would not.
-        onClick={(e) => {
-          e.preventDefault();
-          onCheck(e.shiftKey);
-        }}
-        onChange={() => undefined}
-        className={`size-4.5 shrink-0 cursor-pointer transition-opacity ${checked || selecting ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:hidden"}`}
-      />
+      {/* The label is the touch target: 44px on phones around the small box. */}
+      <label
+        className={`grid shrink-0 cursor-pointer place-items-center transition-opacity max-md:-mx-2 max-md:size-11 ${checked || selecting ? "opacity-100" : "opacity-0 group-hover:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:hidden"}`}
+      >
+        <input
+          type="checkbox"
+          aria-label={`Auswählen: ${name}`}
+          checked={checked}
+          onClick={(e) => (shift.current = e.shiftKey)}
+          onChange={() => {
+            onCheck(doc.id, shift.current);
+            shift.current = false;
+          }}
+          className="size-4.5 cursor-pointer"
+        />
+      </label>
       <button
         type="button"
         id={`doc-${doc.id}`}
         aria-current={current || undefined}
         draggable
         onDragStart={(e) => {
-          const ids = dragIds();
+          const ids = dragIds(doc.id);
           const cards = ids
             .slice(0, 3)
             .map((id) => w.find(id))
@@ -232,8 +256,8 @@ function Row({
             .map((x) => ({ title: label(x), detail: subtitle(x) }));
           startDrag(e.nativeEvent, { data: ids, cards, count: ids.length });
         }}
-        onClick={onClick}
-        className="flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2 py-2 text-left focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-15"
+        onClick={(e) => onClick(e, doc)}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid max-md:min-h-15"
       >
         <span
           aria-hidden="true"
@@ -261,17 +285,18 @@ function Row({
           {doc.fields?.total_cents != null && (
             <span className="text-meta font-semibold tabular-nums">{euro(doc.fields.total_cents)}</span>
           )}
-          {mark && (
-            <span className={`inline-flex items-center gap-1 text-caption ${INK[mark.tone]}`}>
-              <span aria-hidden="true" className={`size-1.5 rounded-full ${DOT[mark.tone]}`} />
-              {mark.text}
+          {markText && markTone && (
+            // On the open row's pink the green ink is too faint: the text goes plain, the dot keeps the colour.
+            <span className={`inline-flex items-center gap-1 text-caption ${INK[markTone]} ${current ? "md:text-ink" : ""}`}>
+              <span aria-hidden="true" className={`size-1.5 rounded-full ${DOT[markTone]}`} />
+              {markText}
             </span>
           )}
         </span>
       </button>
     </li>
   );
-}
+});
 
 /** Filters and building blocks for the search text, so nobody has to know the syntax. */
 function SearchMenu({ onAdd }: { onAdd: (term: string, block?: boolean) => void }) {

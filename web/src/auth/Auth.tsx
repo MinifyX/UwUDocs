@@ -105,12 +105,12 @@ export function Auth({ onDone }: { onDone: () => void }) {
         </Hint>
       )}
       <Field label="Name">
-        {(id) => <TextInput id={id} required autoComplete="username" value={f.name} onChange={set("name")} />}
+        {(id) => <TextInput id={id} required autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} enterKeyHint="next" value={f.name} onChange={set("name")} />}
       </Field>
       {mode === "recover" && (
         <Field label="Wiederherstellungsschlüssel">
           {(id) => (
-            <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.key} onChange={set("key")} />
+            <TextInput id={id} required autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={f.key} onChange={set("key")} />
           )}
         </Field>
       )}
@@ -135,7 +135,7 @@ export function Auth({ onDone }: { onDone: () => void }) {
       {mode === "setup" && (
         <Field label="Einrichtungscode">
           {(id) => (
-            <TextInput id={id} required autoComplete="off" spellCheck={false} value={f.code} onChange={set("code")} />
+            <TextInput id={id} required autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={f.code} onChange={set("code")} />
           )}
         </Field>
       )}

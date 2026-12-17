@@ -21,6 +21,7 @@ import {
   KINDS,
   kindOf,
   label,
+  markItems,
   rowMark,
   today,
   type Deadline,
@@ -94,9 +95,11 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const loadAll = useCallback(() => {
     // A slower answer from before (a poll) must not bring back what was just deleted.
     const id = ++allId.current;
-    api
+    return api
       .documents("")
-      .then((d) => id === allId.current && setAll(d))
+      .then((d) => {
+        if (id === allId.current) setAll(d);
+      })
       .catch(fail);
   }, [fail]);
   const loadHits = useCallback(() => {
@@ -116,7 +119,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     };
   }, [loadAll, loadHits]);
 
-  useEffect(loadAll, [loadAll]);
+  useEffect(() => void loadAll(), [loadAll]);
   // Search as the person types, a moment after the last key.
   useEffect(() => {
     const t = setTimeout(loadHits, query ? 300 : 0);
@@ -132,13 +135,33 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   }, [fail]);
   useEffect(loadAreas, [loadAreas]);
 
-  // While the server still reads a document, ask again now and then.
+  // While the server still reads a document, ask again now and then: the next ask only after the
+  // answer, slower the longer it takes (a big pile can take hours), and not while the tab is hidden.
+  // Only the list; the search follows once reading is over.
   const pending = all?.some((d) => d.status === "pending");
+  const hitsRef = useRef(loadHits);
+  useEffect(() => {
+    hitsRef.current = loadHits;
+  }, [loadHits]);
   useEffect(() => {
     if (!pending) return;
-    const t = setInterval(() => reload.current(), 3000);
-    return () => clearInterval(t);
-  }, [pending]);
+    let live = true;
+    let wait = 3000;
+    let t: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      if (!document.hidden) {
+        await loadAll();
+        wait = Math.min(wait * 1.5, 30_000);
+      }
+      if (live) t = setTimeout(tick, wait);
+    };
+    t = setTimeout(tick, wait);
+    return () => {
+      live = false;
+      clearTimeout(t);
+      hitsRef.current();
+    };
+  }, [pending, loadAll]);
 
   async function uploadFiles(files: File[]) {
     if (uploadBusy.current) return toasts.show("Bitte warten, bis der Upload fertig ist.", { tone: "info" });
@@ -150,6 +173,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
         await api.upload(file);
       } catch (e) {
         setUploadError(`${file.name}: ${message(e)}`);
+        // The sidebar with the upload button is hidden on phones: tell it where everyone sees it.
+        toasts.show(`${file.name}: ${message(e)}`, { tone: "error" });
         break;
       }
     }
@@ -196,7 +221,15 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     });
   }, []);
 
-  const find = useCallback((id: string) => all?.find((d) => d.id === id) ?? hits?.find((d) => d.id === id), [all, hits]);
+  // Through a ref, so the context (and with it every list row) stays the same when the lists reload.
+  const lists = useRef({ all, hits });
+  useEffect(() => {
+    lists.current = { all, hits };
+  }, [all, hits]);
+  const find = useCallback(
+    (id: string) => lists.current.all?.find((d) => d.id === id) ?? lists.current.hits?.find((d) => d.id === id),
+    [],
+  );
   const openDoc = useCallback((doc: api.Doc, edit = false) => {
     setOpen({ doc, edit });
     scrollTo({ top: 0 });
@@ -241,14 +274,26 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     history.replaceState(null, "", location.pathname + location.search);
   }, [linked, all]);
 
-  const now = new Date();
-  const from = today(now);
+  const from = today();
   const items = useMemo(
     () => inboxItems(all ?? [], { done, now: new Date(), immich: !!immich?.connected }),
     [all, done, immich],
   );
   // The fresh copy if it is there (a search hit keeps its page), else the one that was opened.
-  const selected = open ? (hits?.find((d) => d.id === open.doc.id) ?? find(open.doc.id) ?? open.doc) : null;
+  const listed = open ? (all?.find((d) => d.id === open.doc.id) ?? null) : null;
+  const fresh = open ? (hits?.find((d) => d.id === open.doc.id) ?? listed) : null;
+  const selected = open ? (fresh ?? open.doc) : null;
+  // Listed once and now gone: the server put it in the bin (split it on its own, sent it to Immich).
+  const wasListed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    if (listed) wasListed.current = open.doc.id;
+    else if (all && wasListed.current === open.doc.id) {
+      wasListed.current = null;
+      setOpen(null);
+      toasts.show("Das Dokument wurde aufgeteilt oder liegt jetzt im Papierkorb.", { tone: "info" });
+    }
+  }, [open, listed, all]);
 
   useEffect(() => {
     if (selected || !backTo.current) return;
@@ -256,18 +301,22 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     backTo.current = null;
   }, [selected]);
 
-  const counts: Counts = (() => {
+  const soonest = addDays(from, 30);
+  // Every open deadline once; the counts, the "Fristen" view and the rows read from it.
+  const allDeadlines = useMemo(() => deadlines(all ?? [], from, done), [all, from, done]);
+  const withDeadline = useMemo(() => new Set(allDeadlines.map((d) => d.doc.id)), [allDeadlines]);
+  const counts: Counts = useMemo(() => {
     const kinds = new Map<api.Kind, number>();
     for (const d of all ?? []) kinds.set(kindOf(d), (kinds.get(kindOf(d)) ?? 0) + 1);
     return {
       inbox: items.length,
-      due: deadlines(all ?? [], from).filter((d) => d.date <= addDays(from, 30)).length,
+      due: allDeadlines.filter((d) => d.date <= soonest).length,
       all: all?.length ?? 0,
       important: all?.filter((d) => d.important).length ?? 0,
       photos: all?.filter((d) => d.photos).length ?? 0,
       kinds,
     };
-  })();
+  }, [all, items, allDeadlines, soonest]);
 
   function go(v: View) {
     setView(v);
@@ -276,28 +325,36 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     setQuick("all");
   }
 
-  // The list of the current view.
-  const base = (query.trim() ? hits : all) ?? [];
-  const year = now.getFullYear();
-  const inView = base.filter((d) => {
-    if (view === "important") return d.important;
-    if (view === "photos") return !!d.photos;
-    if (view === "due") return deadlines([d], from).length > 0;
-    if (view.startsWith("kind:")) return kindOf(d) === view.slice(5);
-    if (view.startsWith("area:")) return d.areas.includes(view.slice(5));
-    return true;
-  });
-  const shown = inView.filter((d) => {
-    if (quick === "open") return deadlines([d], from).length > 0;
-    if (quick === "amount") return d.fields?.total_cents != null;
-    if (quick === "year") return (d.fields?.date ? Number(d.fields.date.slice(0, 4)) : new Date(d.created_at * 1000).getFullYear()) === year;
-    return true;
-  });
-  const due = view === "due" ? firstDeadlines(shown, from) : null;
-  const groups: [string, api.Doc[]][] = due ? groupDeadlines(due, from) : groupByMonth(shown);
+  // The list of the current view; typing in the search box alone does not compute it again.
+  const searching = !!query.trim();
+  const base = useMemo(() => (searching ? hits : all) ?? [], [searching, hits, all]);
+  const inView = useMemo(
+    () =>
+      base.filter((d) => {
+        if (view === "important") return d.important;
+        if (view === "photos") return !!d.photos;
+        if (view === "due") return withDeadline.has(d.id);
+        if (view.startsWith("kind:")) return kindOf(d) === view.slice(5);
+        if (view.startsWith("area:")) return d.areas.includes(view.slice(5));
+        return true;
+      }),
+    [base, view, withDeadline],
+  );
+  const shown = useMemo(() => {
+    const year = Number(from.slice(0, 4));
+    return inView.filter((d) => {
+      if (quick === "open") return withDeadline.has(d.id);
+      if (quick === "amount") return d.fields?.total_cents != null;
+      if (quick === "year") return (d.fields?.date ? Number(d.fields.date.slice(0, 4)) : new Date(d.created_at * 1000).getFullYear()) === year;
+      return true;
+    });
+  }, [inView, quick, withDeadline, from]);
+  const due = useMemo(() => (view === "due" ? firstDeadlines(shown, allDeadlines) : null), [view, shown, allDeadlines]);
+  const groups = useMemo<[string, api.Doc[]][]>(() => (due ? groupDeadlines(due, from) : groupByMonth(shown)), [due, shown, from]);
+  const marked = useMemo(() => markItems(items), [items]);
   const mark = (d: api.Doc) => {
     const dl = due?.get(d.id);
-    return dl ? { text: deadlineText(dl), tone: dl.date <= addDays(from, 30) ? ("warn" as const) : ("quiet" as const) } : rowMark(d, from, items);
+    return dl ? { text: deadlineText(dl), tone: dl.date <= soonest ? ("warn" as const) : ("quiet" as const) } : rowMark(d, from, marked.get(d.id), done, soonest);
   };
   const title =
     view === "due"
@@ -383,7 +440,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     />
   );
   const tab = view === "inbox" ? "inbox" : view === "vehicles" ? "vehicles" : view === "all" ? "docs" : "more";
-  const soon = deadlines(all ?? [], from).slice(0, 2);
+  const soon = allDeadlines.slice(0, 2);
 
   let content;
   if (!all) content = <div className="grid flex-1 place-items-center"><Spinner /></div>;
@@ -408,7 +465,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     content = (
       <div className="flex min-w-0 flex-1 md:min-h-0">
         <div
-          className={`relative min-h-0 w-full flex-col gap-3 px-4 pt-5 pb-28 md:bg-surface md:pb-0 lg:w-[400px] lg:min-w-80 lg:shrink lg:border-r lg:border-hairline ${selected ? "hidden lg:flex" : "flex"}`}
+          className={`relative min-h-0 w-full flex-col gap-3 px-4 pt-5 ${picked.length ? "max-md:pb-80" : "pb-28"} md:bg-surface md:pb-0 lg:w-[400px] lg:min-w-80 lg:shrink lg:border-r lg:border-hairline ${selected ? "hidden lg:flex" : "flex"}`}
         >
           <DocList
             title={title}
@@ -431,7 +488,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
                   <ul className="flex gap-2.5">
                     {soon.map((d) => (
                       <li key={d.doc.id + d.what} className="min-w-0 flex-1">
-                        <button type="button" onClick={() => openDoc(d.doc)} className="flex w-full flex-col rounded-card bg-warning-tint p-3 text-left focus-visible:outline-2 focus-visible:outline-accent">
+                        <button type="button" onClick={() => openDoc(d.doc)} className="flex w-full flex-col rounded-card bg-warning-tint p-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid">
                           <b className="text-warning-ink">{deadlineText(d)}</b>
                           <span className="truncate">
                             {label(d.doc)}
@@ -457,7 +514,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
             empty={query ? "Kein Dokument passt zu allen Suchwörtern und Filtern." : all.length ? "Hier liegt nichts." : "Zieh eine PDF oder ein Foto hierher, oder lege es über „Hochladen“ ab."}
           />
           {picked.length > 0 && (
-            <div className="z-40 max-md:fixed max-md:inset-x-3 max-md:bottom-24 md:sticky md:bottom-3">
+            <div className="z-40 max-md:fixed max-md:right-[calc(env(safe-area-inset-right,0px)+0.75rem)] max-md:bottom-24 max-md:left-[calc(env(safe-area-inset-left,0px)+0.75rem)] md:sticky md:bottom-3">
               <BulkBar docs={picked} run={bulk} onClear={() => setSelection(NO_SELECTION)} />
             </div>
           )}
@@ -470,7 +527,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
 
   return (
     <WorkspaceContext.Provider value={ctx}>
-      <div className="flex min-h-dvh bg-canvas md:h-dvh">
+      {/* viewport-fit=cover: in landscape the notch sits beside the content. */}
+      <div className="flex min-h-dvh bg-canvas pr-[env(safe-area-inset-right,0px)] pl-[env(safe-area-inset-left,0px)] md:h-dvh">
         <Sidebar
           view={view}
           onView={go}
@@ -492,7 +550,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
         className="fixed! md:hidden"
         tabs={[
           { id: "inbox", label: "Eingang", icon: InboxIcon, badge: items.length },
-          { id: "docs", label: "Dokumente", icon: FileText },
+          { id: "docs", label: "Ablage", icon: FileText },
           { id: "scan", label: "Scannen", icon: ScanLine },
           { id: "vehicles", label: "Autos", icon: Car },
           { id: "more", label: "Mehr", icon: Ellipsis },
@@ -565,19 +623,27 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   );
 }
 
-/** Each document once, at its next deadline. */
-function firstDeadlines(docs: api.Doc[], from: string) {
+/** Each of these documents once, at its next deadline, in deadline order. */
+function firstDeadlines(docs: api.Doc[], all: Deadline[]) {
+  // The shown copy: a search hit carries its page.
+  const byId = new Map(docs.map((d) => [d.id, d]));
   const out = new Map<string, Deadline>();
-  for (const d of deadlines(docs, from)) if (!out.has(d.doc.id)) out.set(d.doc.id, d);
+  for (const d of all) {
+    const doc = byId.get(d.doc.id);
+    if (doc && !out.has(doc.id)) out.set(doc.id, { ...d, doc });
+  }
   return out;
 }
 
 function groupDeadlines(due: Map<string, Deadline>, from: string): [string, api.Doc[]][] {
   const groups: [string, api.Doc[]][] = [
+    ["Überfällig", []],
     ["Nächste 7 Tage", []],
     ["Nächste 30 Tage", []],
     ["Später", []],
   ];
-  for (const d of due.values()) groups[d.date <= addDays(from, 7) ? 0 : d.date <= addDays(from, 30) ? 1 : 2]![1].push(d.doc);
+  const week = addDays(from, 7);
+  const month = addDays(from, 30);
+  for (const d of due.values()) groups[d.late ? 0 : d.date <= week ? 1 : d.date <= month ? 2 : 3]![1].push(d.doc);
   return groups.filter(([, docs]) => docs.length);
 }

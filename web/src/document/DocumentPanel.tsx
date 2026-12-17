@@ -36,9 +36,10 @@ export function DocumentPanel({
   const [editing, setEditing] = useState(edit);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  // Shown at once; the list brings the server's answer later.
-  const [areaPick, setAreaPick] = useState<string[] | null>(null);
-  const [important, setImportant] = useState<boolean | null>(null);
+  // Shown at once; the list brings the server's answer later. Each holds the server value it was
+  // made on (`base`), so any newer server value, ours or from elsewhere, wins over it.
+  const [areaPick, setAreaPick] = useState<{ value: string[] | null; base: string } | null>(null);
+  const [important, setImportant] = useState<{ value: boolean; base: boolean } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const inline = INLINE_TYPES.includes(doc.content_type);
   const { fail } = w;
@@ -55,6 +56,9 @@ export function DocumentPanel({
     if (!document.activeElement || document.activeElement === document.body) heading.current?.focus();
   }, [noteCount]);
 
+  // Fields changed elsewhere (bulk "Art ändern", a background re-read, another tab): fetch again,
+  // so a later save does not write the old copy back. Facts keeps what the person is typing.
+  const fieldsVersion = JSON.stringify(doc.fields ?? null);
   useEffect(() => {
     let live = true;
     api
@@ -64,7 +68,7 @@ export function DocumentPanel({
     return () => {
       live = false;
     };
-  }, [doc.id, doc.status, fail]);
+  }, [doc.id, doc.status, fieldsVersion, fail]);
 
   // Undoing an enhancement keeps the id but changes the file.
   const version = doc.enhanced?.join() ?? "";
@@ -113,9 +117,11 @@ export function DocumentPanel({
     a.click();
   }
 
-  const shownAreas = areaPick ?? doc.areas ?? [];
+  const areasNow = (doc.areas ?? []).join();
+  const pick = areaPick?.base === areasNow ? areaPick : null;
+  const shownAreas = (pick ? pick.value : null) ?? doc.areas ?? [];
   async function moveTo(next: string[] | null) {
-    setAreaPick(next);
+    setAreaPick({ value: next, base: areasNow });
     try {
       await api.setAreas(doc.id, next);
       w.changed();
@@ -124,9 +130,9 @@ export function DocumentPanel({
       fail(e);
     }
   }
-  const star = important ?? !!doc.important;
+  const star = important?.base === !!doc.important ? important.value : !!doc.important;
   async function toggleImportant() {
-    setImportant(!star);
+    setImportant({ value: !star, base: !!doc.important });
     try {
       await api.setImportant(doc.id, !star);
       w.changed();
@@ -246,10 +252,10 @@ export function DocumentPanel({
               </div>
               {w.areas.length > 0 && (
                 <p className="text-meta text-muted">
-                  {areaPick !== null || doc.area_by_hand ? (
+                  {(pick ? pick.value !== null : doc.area_by_hand) ? (
                     <>
                       Von Hand zugewiesen ·{" "}
-                      <button type="button" onClick={() => void moveTo(null)} className="underline hover:text-ink focus-visible:outline-2 focus-visible:outline-accent">
+                      <button type="button" onClick={() => void moveTo(null)} className="underline hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid">
                         wieder automatisch
                       </button>
                     </>
@@ -271,7 +277,7 @@ export function DocumentPanel({
                     <button
                       type="button"
                       onClick={() => w.open(r)}
-                      className="flex w-full items-center gap-3 rounded-xl px-2 py-1.5 text-left hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-accent"
+                      className="flex w-full items-center gap-3 rounded-xl px-2 py-1.5 text-left hover:bg-pink-tint/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
                     >
                       <span className="flex min-w-0 flex-1 flex-col">
                         <span className="truncate font-semibold">{label(r)}</span>
@@ -294,16 +300,16 @@ export function DocumentPanel({
                 type="button"
                 disabled={busy}
                 onClick={() => void act(() => api.undo(doc.id), "Rückgängig gemacht.", h.gone)}
-                className="font-semibold text-pink-ink underline hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+                className="font-semibold text-pink-ink underline hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
               >
                 {h.undo}
               </button>
             </p>
           ))}
           {details?.text && (
-            <details className="uwu-disclosure rounded-card border border-hairline bg-surface px-5 py-3">
-              <summary className="cursor-pointer font-semibold">Erkannter Text</summary>
-              <pre className="mt-2 max-h-80 overflow-auto rounded-control bg-elevated p-3 text-meta whitespace-pre-wrap">{details.text}</pre>
+            <details className="uwu-disclosure rounded-card border border-hairline bg-surface">
+              <summary className="min-h-11 cursor-pointer px-5 py-3 font-semibold">Erkannter Text</summary>
+              <pre className="mx-5 mb-3 max-h-80 overflow-auto rounded-control bg-elevated p-3 text-meta whitespace-pre-wrap">{details.text}</pre>
             </details>
           )}
         </div>

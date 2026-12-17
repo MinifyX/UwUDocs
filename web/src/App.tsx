@@ -53,7 +53,7 @@ export function App() {
     );
   return (
     <>
-      {phase === "docs" ? body : <main className="flex min-h-dvh w-full flex-col gap-6 px-4 py-5 sm:px-6">{body}</main>}
+      {phase === "docs" ? body : <main className="flex min-h-dvh w-full flex-col gap-6 px-[max(1rem,env(safe-area-inset-left,0px))] py-5 sm:px-[max(1.5rem,env(safe-area-inset-left,0px))]">{body}</main>}
       <Toaster store={toasts} />
     </>
   );

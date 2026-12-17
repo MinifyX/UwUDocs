@@ -73,6 +73,7 @@ function doc(
 const VIN = "WVWZZZ1JZXW004711";
 const docs: (Doc & { text: string })[] = [
   doc("Jahresabrechnung Strom 2026", { sender: "Stadtwerke Beispielstadt", total_cents: 12840, due: iso(16), iban: "DE89 3704 0044 0532 0130 00", invoice_number: "4711-2026" }, { areas: ["privat", "wohnung"], age: 3, pages: 2 }),
+  doc("Rechnung Heizungswartung", { sender: "Heizungsbau Beispiel", total_cents: 18950, due: iso(-6) }, { age: 20 }),
   doc("Rechnung Zahnreinigung", { kind: "medical_invoice", sender: "Zahnarztpraxis Muster", doctor: "Dr. Beispiel", total_cents: 8612, due: iso(13) }, { age: 6 }),
   doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
   doc("Beitragsrechnung Kfz 2027", { kind: "insurance", sender: "Versicherung Beispiel AG", total_cents: 41200, due: iso(15), plate: "AB-CD 123", vin: VIN }, { age: 14 }),
