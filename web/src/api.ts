@@ -73,6 +73,8 @@ export interface Doc {
   photos?: Photos | null;
   /** Pages made readable; the original lies in the bin. */
   enhanced?: number[];
+  /** Pages (from 1) where another document may begin: a question to the person. */
+  split_at?: number[];
 }
 
 export interface Photos {
@@ -232,10 +234,16 @@ export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
 /** Undoes a split (from any part) or a merge. */
 export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
 /** The person says a note is wrong, for good. */
-export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo") =>
+export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo" | "split") =>
   json("POST", `/api/documents/${id}/dismiss`, { what });
 /** Appends this document to the one in its `merge_with`; returns the new document's id. */
 export const merge = (id: string) => json<{ id: string }>("POST", `/api/documents/${id}/merge`).then((r) => r.id);
+/** Splits a PDF where new documents begin (pages from 1; none: the suggested ones); the PDF goes to the bin. */
+export const split = (id: string, at?: number[]) =>
+  json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
+/** Page `n` of a PDF as a small JPEG, as an object URL the caller revokes. */
+export const pagePicture = async (id: string, n: number) =>
+  URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
 export interface Immich {
   url: string | null;
