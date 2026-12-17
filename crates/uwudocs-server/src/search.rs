@@ -328,6 +328,19 @@ impl Query {
         }
         Some(shown)
     }
+
+    /// The first page (from 1) whose text holds a word, phrase or pattern of the search; None
+    /// when only filters, the name or the title matched.
+    pub fn page<'a>(&self, mut pages: impl Iterator<Item = &'a str>) -> Option<u32> {
+        if self.words.is_empty() && self.patterns.is_empty() {
+            return None;
+        }
+        let n = pages.position(|p| {
+            let hay = squash(&fold(p));
+            self.words.iter().any(|w| hay.contains(w.as_str())) || self.patterns.iter().any(|r| r.is_match(p))
+        })?;
+        u32::try_from(n + 1).ok()
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +353,15 @@ mod tests {
 
     fn hit(q: &str, (text, fields): &(String, Fields)) -> Option<Option<String>> {
         parse(q).test(&Candidate { filename: "scan.pdf", text, fields, areas: &["Privat", "Twitch"], created_at: 0 })
+    }
+
+    #[test]
+    fn first_page_with_a_hit() {
+        let pages = ["Deckblatt", "Rechnung\nKundennummer 4711", "Kundennummer 4711"];
+        assert_eq!(parse("kundennummer").page(pages.into_iter()), Some(2));
+        assert_eq!(parse("\"Kundennummer {Zahl}\"").page(pages.into_iter()), Some(2));
+        assert_eq!(parse("art:rechnung").page(pages.into_iter()), None, "filters name no page");
+        assert_eq!(parse("fehlt").page(pages.into_iter()), None);
     }
 
     #[test]

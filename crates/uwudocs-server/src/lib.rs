@@ -248,6 +248,15 @@ fn api(state: AppState) -> Router {
             get(areas::list).put(areas::set).layer(axum::extract::DefaultBodyLimit::max(areas::MAX_AREAS_BODY)),
         )
         .route("/api/search", get(documents::search))
+        .route(
+            "/api/documents/{id}/important",
+            axum::routing::put(documents::set_important)
+                .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route(
+            "/api/export",
+            post(documents::export).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
         .route("/api/intake/pair", post(intake::pair))
         .route("/api/intake/revoke", post(intake::revoke))
         .route(
