@@ -67,6 +67,7 @@ impl Extractor {
 }
 
 /// How a scanned page looks: brightness and contrast (0–255) and sharpness (mean edge strength).
+/// Contrast is paper (median) minus ink (darkest 0.5 %), so a sparse white page is not "faint".
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Looks {
     pub brightness: f32,
@@ -183,7 +184,17 @@ fn looks(pgm: &[u8]) -> Option<Looks> {
     }
     let n = px.len() as f64;
     let mean = px.iter().map(|&p| f64::from(p)).sum::<f64>() / n;
-    let var = px.iter().map(|&p| (f64::from(p) - mean).powi(2)).sum::<f64>() / n;
+    let mut hist = [0u64; 256];
+    px.iter().for_each(|&p| hist[usize::from(p)] += 1);
+    let percentile = |q: f64| {
+        let mut seen = 0u64;
+        hist.iter().position(|&c| {
+            seen += c;
+            seen as f64 >= q * n
+        })
+        .unwrap_or(255) as f64
+    };
+    let spread = percentile(0.5) - percentile(0.005);
     // Sharpness: mean absolute Laplacian over pixels that are part of an edge (ink), so blank
     // paper does not count as blurred.
     let (mut edges, mut count) = (0.0f64, 0u64);
@@ -200,7 +211,7 @@ fn looks(pgm: &[u8]) -> Option<Looks> {
     let scale = 255.0 / max as f64;
     Some(Looks {
         brightness: (mean * scale) as f32,
-        contrast: (var.sqrt() * scale) as f32,
+        contrast: (spread * scale) as f32,
         sharpness: if count == 0 { 0.0 } else { (edges / count as f64 * scale) as f32 },
     })
 }
@@ -379,10 +390,10 @@ pub fn quality(pages: &[Page]) -> Vec<String> {
             if l.brightness < 90.0 {
                 why.push("sehr dunkel".to_owned());
             }
-            if l.contrast < 30.0 {
+            if l.contrast < 100.0 {
                 why.push("blass, wenig Kontrast".to_owned());
             }
-            if l.sharpness > 0.0 && l.sharpness < 25.0 {
+            if l.sharpness > 0.0 && l.sharpness < 18.0 {
                 why.push("unscharf".to_owned());
             }
         }

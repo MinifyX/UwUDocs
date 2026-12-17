@@ -25,16 +25,15 @@ COPY web/ ./
 COPY --from=build /wasm src/wasm
 RUN pnpm build
 
-# Tesseract (German + English) and Poppler's pdftotext/pdftoppm, with the libraries they need that
+# Tesseract (German + English, plus OSD for page orientation) and Poppler's pdftotext/pdftoppm, with the libraries they need that
 # distroless lacks, gathered under /tools at their real paths. Same approach as UwUMail Server.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng poppler-utils \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-osd poppler-utils \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /tools/usr/bin /tools/usr/share/tesseract-ocr \
  && cp /usr/bin/tesseract /usr/bin/pdftotext /usr/bin/pdftoppm /tools/usr/bin/ \
  && cp -r /usr/share/tesseract-ocr/5 /tools/usr/share/tesseract-ocr/ \
- && rm /tools/usr/share/tesseract-ocr/5/tessdata/osd.traineddata \
  && for bin in /usr/bin/tesseract /usr/bin/pdftotext /usr/bin/pdftoppm; do \
       ldd "$bin" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }'; \
     done | sort -u | while read -r lib; do \
