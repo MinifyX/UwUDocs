@@ -60,6 +60,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN vehicles BLOB;",
     // 8: scans that failed while many were read at once: try them again (they read fine alone).
     "UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
+    // 9: the person's Immich (address, API key, album), sealed with the data key; and scans with
+    // photos only (unreadable until now) read again.
+    "ALTER TABLE users ADD COLUMN immich BLOB;
+    UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
