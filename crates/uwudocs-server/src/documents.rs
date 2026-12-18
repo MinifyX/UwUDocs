@@ -432,6 +432,8 @@ async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -
     let tmp = blob_path(st, &format!("{id}.tmp"));
     tokio::fs::write(&tmp, &blob).await?;
     tokio::fs::rename(&tmp, blob_path(st, id)).await?;
+    // An Office file's PDF (view.rs) was made from the old file.
+    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
     st.db
         .lock()
         .expect("db lock")

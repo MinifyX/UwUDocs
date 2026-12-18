@@ -418,6 +418,8 @@ impl Extractor {
             .arg(&file)
             // Fontconfig's cache and the like go to the temporary directory, not the data volume.
             .env("HOME", &dir.0)
+            // Its own temporary files too: a killed run must not leave plaintext in /tmp.
+            .env("TMPDIR", &dir.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -428,14 +430,17 @@ impl Extractor {
             tracing::warn!("soffice: cannot start: {e}");
             "Umwandlung nicht verfügbar"
         })?;
+        // Killed on every way out but a finished run, also when the request is dropped (client gone):
+        // kill_on_drop alone reaches only the wrapper, not soffice.bin.
+        let mut group = Group(child.id().and_then(|p| i32::try_from(p).ok()));
         let status = match tokio::time::timeout(OFFICE_TIMEOUT, child.wait()).await {
             Ok(s) => s.map_err(|_| FAILED)?,
             Err(_) => {
                 tracing::warn!("soffice: took longer than {} s", OFFICE_TIMEOUT.as_secs());
-                kill_group(&child);
                 return Err(FAILED);
             }
         };
+        group.0 = None;
         let pdf = tokio::fs::read(dir.0.join("in.pdf")).await.unwrap_or_default();
         if !status.success() || !is_pdf(&pdf) || pdf.len() > crate::documents::MAX_UPLOAD {
             tracing::debug!("soffice: {status}, {} bytes", pdf.len());
@@ -577,14 +582,18 @@ impl Drop for TempDir {
     }
 }
 
-/// Kills a child's whole process group (see `process_group(0)`).
-fn kill_group(child: &tokio::process::Child) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
-        // SAFETY: plain syscall; the group id is the child's pid, which is still ours (not reaped).
-        unsafe { kill(-pid, 9) };
+/// A child's process group (see `process_group(0)`), killed whole when dropped while still set.
+struct Group(Option<i32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Some(pid) = self.0 {
+            // SAFETY: plain syscall; the group id is the child's pid, which is still ours (not reaped).
+            unsafe { kill(-pid, 9) };
+        }
     }
 }
 

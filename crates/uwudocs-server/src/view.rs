@@ -33,6 +33,8 @@ const OFFICE: &[(&str, &str)] = &[
 
 /// Inline pictures of a mail larger than this are left out of its HTML.
 const MAX_INLINE_PICTURE: usize = 5 * 1024 * 1024;
+/// All inlined pictures of one mail together: the HTML may name the same picture any number of times.
+const MAX_INLINE_TOTAL: usize = 25 * 1024 * 1024;
 
 /// The Office extension of a document, by its name or else its type; None: no Office file.
 pub(crate) fn office_ext(m: &Meta) -> Option<&'static str> {
@@ -149,6 +151,7 @@ fn mail_json(raw: &[u8]) -> Option<Value> {
     let text = m.text_part(0).filter(|p| !p.is_text_html()).and_then(|p| p.text_contents());
     let cid = regex::Regex::new(r#"(?i)cid:([^"'\s)>]+)"#).expect("valid regex");
     let mut used = HashSet::new();
+    let mut total = 0;
     let html = html.map(|h| {
         cid.replace_all(h, |c: &regex::Captures| {
             let want = &c[1];
@@ -159,8 +162,10 @@ fn mail_json(raw: &[u8]) -> Option<Value> {
             match found {
                 Some((i, p))
                     if matches!(mime(p).as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                        && p.len() <= MAX_INLINE_PICTURE =>
+                        && p.len() <= MAX_INLINE_PICTURE
+                        && total + p.len() <= MAX_INLINE_TOTAL =>
                 {
+                    total += p.len();
                     used.insert(i);
                     let b64 = base64::engine::general_purpose::STANDARD.encode(p.contents());
                     format!("data:{};base64,{b64}", mime(p))
@@ -187,4 +192,20 @@ fn mail_json(raw: &[u8]) -> Option<Value> {
         "text": text,
         "attachments": attachments,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn inline_pictures_are_capped_in_total() {
+        let pic = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0u8; 1024 * 1024]);
+        let refs = "<img src=\"cid:p\">".repeat(40);
+        let raw = format!(
+            "From: a@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n{refs}\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <p>\r\nContent-Transfer-Encoding: base64\r\n\r\n{pic}\r\n--b--\r\n"
+        );
+        let v = super::mail_json(raw.as_bytes()).expect("parses");
+        assert_eq!(v["html"].as_str().expect("html").matches("data:image/png").count(), 25);
+    }
 }
