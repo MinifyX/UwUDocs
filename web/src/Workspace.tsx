@@ -117,6 +117,10 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       .then((d) => id === loadId.current && setHits(d))
       .catch(fail);
   }, [query, fail]);
+  const queryNow = useRef(query);
+  useEffect(() => {
+    queryNow.current = query;
+  }, [query]);
   // After an await or a timer, reload with the query of now, not the one from when it started.
   const reload = useRef(() => {});
   useEffect(() => {
@@ -263,6 +267,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       ack,
       changed,
       fail,
+      query: () => queryNow.current,
       connectImmich: () => setLink("immich"),
       editAreas: () => setEditAreas(true),
     }),

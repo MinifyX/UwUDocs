@@ -432,6 +432,8 @@ async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -
     let tmp = blob_path(st, &format!("{id}.tmp"));
     tokio::fs::write(&tmp, &blob).await?;
     tokio::fs::rename(&tmp, blob_path(st, id)).await?;
+    // An Office file's PDF (view.rs) was made from the old file.
+    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
     st.db
         .lock()
         .expect("db lock")
@@ -730,11 +732,11 @@ pub(crate) fn meta_of(st: &AppState, s: &Session, id: &str) -> Option<Meta> {
 }
 
 /// Filed mails (`message/rfc822`, `.eml`) are read as mails, not as their raw source text.
-fn is_mail_meta(m: &Meta) -> bool {
+pub(crate) fn is_mail_meta(m: &Meta) -> bool {
     m.content_type.eq_ignore_ascii_case("message/rfc822") || m.filename.to_ascii_lowercase().ends_with(".eml")
 }
 
-fn blob_path(st: &AppState, id: &str) -> std::path::PathBuf {
+pub(crate) fn blob_path(st: &AppState, id: &str) -> std::path::PathBuf {
     st.data_dir.join("blobs").join(id)
 }
 
@@ -1322,6 +1324,7 @@ fn untrash(st: &AppState, ids: &[&str]) -> Result<(), ApiError> {
 async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
     st.db.lock().expect("db lock").execute("DELETE FROM documents WHERE id = ?1", [id])?;
     let _ = tokio::fs::remove_file(blob_path(st, id)).await;
+    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
     Ok(())
 }
 
@@ -1693,7 +1696,7 @@ pub struct PageSize {
     large: bool,
 }
 
-/// Page `n` of a PDF as a JPEG: small for choosing where to split, `?large=true` for reading.
+/// Page `n` of a PDF (or of an Office file's PDF) as a JPEG: small for choosing where to split, `?large=true` for reading.
 pub async fn page_picture(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1701,8 +1704,11 @@ pub async fn page_picture(
     axum::extract::Query(size): axum::extract::Query<PageSize>,
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
-    owned_meta(&st, s.user_id, &id)?;
-    let pdf = plaintext(&st, &s, &id).await?;
+    let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let pdf = match crate::view::office_ext(&m) {
+        Some(ext) => crate::view::office_pdf(&st, &s, &id, ext).await?,
+        None => plaintext(&st, &s, &id).await?,
+    };
     if !crate::extract::is_pdf(&pdf) || n == 0 {
         return Err(ApiError::NotFound);
     }

@@ -37,7 +37,33 @@ pub struct Extractor {
     pub languages: String,
     pub timeout: Duration,
     running: Semaphore,
+    /// LibreOffice, for showing Office files as PDF (UWUDOCS_SOFFICE).
+    pub soffice: String,
+    /// Office conversions at once, apart from `running`: one takes up to `OFFICE_TIMEOUT`.
+    converting: Semaphore,
 }
+
+/// Longest an Office conversion may take before LibreOffice is killed.
+const OFFICE_TIMEOUT: Duration = Duration::from_secs(90);
+/// LibreOffice settings for converting: no macros, links never updated, formulas not computed on
+/// load, every web request through a proxy that does not exist.
+const OFFICE_PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="OOXMLRecalcMode" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="ODFRecalcMode" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetProxyType" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyPort" oor:op="fuse"><value>9</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyPort" oor:op="fuse"><value>9</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetNoProxy" oor:op="fuse"><value></value></prop></item>
+</oor:items>
+"#;
 
 impl Default for Extractor {
     fn default() -> Self {
@@ -51,6 +77,8 @@ impl Default for Extractor {
             languages: env("UWUDOCS_OCR_LANGUAGES", "deu+eng"),
             timeout: Duration::from_secs(60),
             running: Semaphore::new(AT_ONCE),
+            soffice: env("UWUDOCS_SOFFICE", "soffice"),
+            converting: Semaphore::new(1),
         }
     }
 }
@@ -391,6 +419,63 @@ impl Extractor {
         self.run(&self.pdftool, &args, input, MAX_PICTURE).await.filter(|b| !b.is_empty())
     }
 
+    /// An Office file (`ext`: its extension, which LibreOffice needs for CSV) as PDF. LibreOffice
+    /// reads only files, so the plaintext lies in a private temporary directory while it runs.
+    pub async fn office_pdf(&self, input: &[u8], ext: &str) -> Result<Vec<u8>, &'static str> {
+        const FAILED: &str = "Umwandlung fehlgeschlagen";
+        let _turn = self.converting.acquire().await.map_err(|_| FAILED)?;
+        let dir = TempDir::new().map_err(|e| {
+            tracing::warn!("soffice: no temporary directory: {e}");
+            FAILED
+        })?;
+        // No fetching while converting: linked pictures, OLE links and Calc's WEBSERVICE could
+        // reach other hosts (or local files) from inside the server.
+        let user = dir.0.join("profile/user");
+        std::fs::create_dir_all(&user).map_err(|_| FAILED)?;
+        std::fs::write(user.join("registrymodifications.xcu"), OFFICE_PROFILE).map_err(|_| FAILED)?;
+        let file = dir.0.join(format!("in.{ext}"));
+        tokio::fs::write(&file, input).await.map_err(|_| FAILED)?;
+        let mut cmd = tokio::process::Command::new(&self.soffice);
+        cmd.arg(format!("-env:UserInstallation=file://{}/profile", dir.0.display()))
+            .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
+            .arg(&dir.0)
+            .arg(&file)
+            // Fontconfig's cache and the like go to the temporary directory, not the data volume.
+            .env("HOME", &dir.0)
+            // Its own temporary files too: a killed run must not leave plaintext in /tmp.
+            .env("TMPDIR", &dir.0)
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("no_proxy", "")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Its own process group: the wrapper starts soffice.bin, which must die with it.
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            tracing::warn!("soffice: cannot start: {e}");
+            "Umwandlung nicht verfügbar"
+        })?;
+        // Killed on every way out but a finished run, also when the request is dropped (client gone):
+        // kill_on_drop alone reaches only the wrapper, not soffice.bin.
+        let mut group = Group(child.id().and_then(|p| i32::try_from(p).ok()));
+        let status = match tokio::time::timeout(OFFICE_TIMEOUT, child.wait()).await {
+            Ok(s) => s.map_err(|_| FAILED)?,
+            Err(_) => {
+                tracing::warn!("soffice: took longer than {} s", OFFICE_TIMEOUT.as_secs());
+                return Err(FAILED);
+            }
+        };
+        group.0 = None;
+        let pdf = tokio::fs::read(dir.0.join("in.pdf")).await.unwrap_or_default();
+        if !status.success() || !is_pdf(&pdf) || pdf.len() > crate::documents::MAX_UPLOAD {
+            tracing::debug!("soffice: {status}, {} bytes", pdf.len());
+            return Err(FAILED);
+        }
+        Ok(pdf)
+    }
+
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
     async fn run(&self, program: &str, args: &[&str], input: &[u8], limit: u64) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
@@ -491,15 +576,7 @@ pub fn quality(pages: &[Page]) -> Vec<String> {
 /// the text bodies (HTML turned into text). Attachments are left out.
 pub fn mail_text(bytes: &[u8]) -> Option<String> {
     let m = mail_parser::MessageParser::default().parse(bytes)?;
-    let people = |a: Option<&mail_parser::Address>| {
-        let all = a.into_iter().flat_map(|a| a.iter());
-        all.map(|p| match (p.name(), p.address()) {
-            (Some(n), Some(a)) => format!("{n} <{a}>"),
-            (n, a) => n.or(a).unwrap_or_default().to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-    };
+    let people = |a| people(a).join(", ");
     let mut text = format!("Von: {}\nAn: {}\n", people(m.from()), people(m.to()));
     if let Some(d) = m.date() {
         text += &format!("Datum: {:02}.{:02}.{}\n", d.day, d.month, d.year);
@@ -510,6 +587,51 @@ pub fn mail_text(bytes: &[u8]) -> Option<String> {
         text += &body;
     }
     Some(text)
+}
+
+/// A private temporary directory (0700), removed with everything in it when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("uwudocs-{}", &crate::random_token()[..16]));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A child's process group (see `process_group(0)`), killed whole when dropped while still set.
+struct Group(Option<i32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Some(pid) = self.0 {
+            // SAFETY: plain syscall; the group id is the child's pid, which is still ours (not reaped).
+            unsafe { kill(-pid, 9) };
+        }
+    }
+}
+
+/// A mail's addresses as `Name <address>`, or whichever of the two is there.
+pub fn people(a: Option<&mail_parser::Address>) -> Vec<String> {
+    let all = a.into_iter().flat_map(|a| a.iter());
+    all.map(|p| match (p.name(), p.address()) {
+        (Some(n), Some(a)) => format!("{n} <{a}>"),
+        (n, a) => n.or(a).unwrap_or_default().to_owned(),
+    })
+    .collect()
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]

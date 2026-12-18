@@ -1,6 +1,6 @@
 {
   "name": "@uwudocs/web",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -21,6 +21,7 @@
     "@uwusuite/design": "https://github.com/MinifyX/UwUSuite-Design/releases/download/v2.6.0/uwusuite-design-2.6.0.tgz",
     "clsx": "^2.1.1",
     "lucide-react": "^1.47.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.0",
     "react-dom": "^19.3.0"
   },

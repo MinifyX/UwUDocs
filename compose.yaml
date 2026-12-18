@@ -10,6 +10,9 @@ services:
     container_name: uwudocs
     restart: unless-stopped
     read_only: true
+    # LibreOffice converts Office files for the viewer here, in memory: plaintext never hits the disk.
+    tmpfs:
+      - /tmp:size=512m,mode=1777
     mem_limit: 2g
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

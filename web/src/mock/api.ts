@@ -98,11 +98,17 @@ const docs: (Doc & { text: string })[] = [
   doc("Unbekannter Brief", { kind: "other", sender: null, title: "Brief" }, { age: 1, quality: ["sehr blass"] }),
   doc("Rechnung Webhosting Dezember", { sender: "Hosting Beispiel GmbH", total_cents: 4900, due: iso(9), invoice_number: "RE-2026-0042" }, { age: 2, paid: true }),
   doc("Zahlungsbeleg Webhosting", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
-  doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
+  doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1, content_type: "message/rfc822", filename: "ihre-rechnung.eml" }),
   doc("Zulassungsbescheinigung Teil I (Original)", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 30, pages: 1 }),
   doc("Bußgeldbescheid Geschwindigkeit", { kind: "vehicle", sender: "Bußgeldstelle Beispielkreis", total_cents: 3000, due: iso(5), plate: "AB-CD 123" }, { age: 4 }),
   doc("Mietvertrag Seiten 1–2", { kind: "contract", sender: "Beispiel Wohnbau GmbH" }, { age: 3, pages: 2 }),
   doc("Mietvertrag Seiten 3–4", { kind: "contract", sender: null }, { age: 3, pages: 2 }),
+  doc("Angebot Gartenpflege", { sender: "Garten Beispiel GmbH", total_cents: 45000 }, {
+    age: 1,
+    pages: 1,
+    filename: "angebot.docx",
+    content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  }),
 ];
 // The copy points at an older original; receipt and mail belong to the bill's purchase.
 const byTitle = (t: string) => docs.find((d) => d.fields?.title === t)!;
@@ -264,14 +270,28 @@ export const pairIntake = async () => ({ token: "mock-token", public_key: "b2".r
 export const revokeIntake = async () => undefined;
 export const pinnedKey = () => KEY;
 
-/** A real, tiny PDF with one line of text per page, so the viewer has something to show. */
+/** Latin-1 text as a PDF string literal (WinAnsi covers the umlauts). */
+const pdfText = (t: string) =>
+  `(${[...t].map((c) => (c === "(" || c === ")" || c === "\\" ? `\\${c}` : c.charCodeAt(0) < 128 ? c : c.charCodeAt(0) < 256 ? `\\${c.charCodeAt(0).toString(8)}` : "?")).join("")})`;
+
+/** Made-up lines for a page, so the viewer's text layer and search have something to find. */
+const BODY = [
+  "Sehr geehrte Damen und Herren,",
+  "vielen Dank für Ihren Auftrag. Kundennummer: 4711",
+  "Rechnungsbetrag: 128,40 EUR, zahlbar innerhalb von 14 Tagen.",
+  "Bitte überweisen Sie den Betrag auf das unten genannte Konto.",
+  "Mit freundlichen Grüßen",
+];
+
+/** A real, tiny PDF with a heading and some lines per page, so the viewer has something to show. */
 function pdf(title: string, pages: number) {
   const objs: string[] = ["<< /Type /Catalog /Pages 2 0 R >>", ""];
   const kids: string[] = [];
   for (let p = 1; p <= pages; p++) {
     const page = objs.length + 1;
-    const content = `BT /F1 18 Tf 60 760 Td (${title.replace(/[()\\]/g, "").replace(/[^\x20-\x7e]/g, "?")} - Seite ${p}) Tj ET`;
-    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${page + 1} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>`);
+    const lines = BODY.map((l, k) => `0 -22 Td ${pdfText(k === 1 && p === 3 ? `${l} (Seite 3)` : l)} Tj`).join(" ");
+    const content = `BT /F1 18 Tf 60 760 Td ${pdfText(`${title} - Seite ${p}`)} Tj /F1 11 Tf 0 -20 Td ${lines} ET`;
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${page + 1} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> >>`);
     objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
     kids.push(`${page} 0 R`);
   }
@@ -292,6 +312,32 @@ export const download = async (i: string) => {
   const d = find(i);
   return pdf(d.fields?.title ?? d.filename, d.pages);
 };
+export const officePdf = async (i: string) => {
+  const d = find(i);
+  await new Promise((r) => setTimeout(r, 600)); // the server's LibreOffice takes a moment
+  return pdf(d.fields?.title ?? d.filename, 3);
+};
+export const mail = async (i: string): Promise<real.Mail> => {
+  const d = find(i);
+  if (d.content_type !== "message/rfc822") throw new ApiError("Nicht gefunden.", 404);
+  return wait({
+    subject: d.fields?.title ?? null,
+    from: "Hosting Beispiel GmbH <rechnung@example.com>",
+    to: ["kunde@example.com"],
+    cc: ["buchhaltung@example.com"],
+    date: new Date((NOW - 2 * DAY) * 1000).toISOString(),
+    html:
+      '<div style="font-family:sans-serif"><img src="https://example.com/logo.png" alt="Logo"><h1 style="color:#b0306a">Ihre Rechnung RE-2026-0042</h1>' +
+      "<p>Guten Tag,</p><p>anbei Ihre Rechnung über <b>49,00 EUR</b>. Der Betrag wird am 20. eines Monats abgebucht.</p>" +
+      '<script>document.body.innerHTML="Skript lief"</script><p>Viele Grüße<br>Ihr Hosting-Team</p></div>',
+    text: "Guten Tag,\nanbei Ihre Rechnung über 49,00 EUR.",
+    attachments: [
+      { index: 0, name: "RE-2026-0042.pdf", content_type: "application/pdf", size: 48213 },
+      { index: 1, name: null, content_type: "text/plain", size: 120 },
+    ],
+  });
+};
+export const mailAttachment = async (_i: string, index: number) => (index === 0 ? pdf("RE-2026-0042", 1) : new TextEncoder().encode("Anhang"));
 export async function upload(file: File) {
   docs.push(doc(file.name, { kind: null, title: null }, { age: 0, filename: file.name, status: "pending" }));
 }
