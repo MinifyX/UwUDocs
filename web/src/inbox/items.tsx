@@ -97,9 +97,8 @@ export function FactChips({ doc }: { doc: api.Doc }) {
   );
 }
 
-/** The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so "Öffnen" is left out. */
-/** Only PDFs and pictures can be put into one PDF. */
-export const mergeable = (d: api.Doc) => d.content_type === "application/pdf" || d.content_type.startsWith("image/");
+/** Only PDFs and JPEG pictures can be put into one PDF (the server refuses the rest). */
+export const mergeable = (d: api.Doc) => d.content_type === "application/pdf" || d.content_type === "image/jpeg";
 
 /** Appends every side paper to the main paper, one after the other (each merge makes a new document). */
 export async function mergePurchase(main: api.Doc, others: api.Doc[]) {

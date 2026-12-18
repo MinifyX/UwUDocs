@@ -182,7 +182,7 @@ export function ImmichDialog({
         </Field>
         <Hint>
           In Immich unter Kontoeinstellungen → API-Schlüssel anlegen, mit den Rechten asset.upload, asset.update,
-          album.read, album.create und albumAsset.create. Zum Übernehmen von Dokumenten aus Immich zusätzlich asset.read,
+          album.read, album.create und albumAsset.create. Zum Übernehmen von Dokumenten aus Immich zusätzlich asset.read, asset.view,
           asset.download und asset.delete.
         </Hint>
         {problem && <Hint tone="danger">{problem}</Hint>}
