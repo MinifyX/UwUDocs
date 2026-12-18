@@ -146,7 +146,7 @@ fn truncate(mut s: String, max: usize) -> String {
 }
 
 /// A live session of the owner: a background job carries on with it after its own one ended.
-fn session_of(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
+pub(crate) fn session_of(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
     st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == user_id).cloned()
 }
 

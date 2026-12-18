@@ -64,6 +64,22 @@ const MIGRATIONS: &[&str] = &[
     // photos only (unreadable until now) read again.
     "ALTER TABLE users ADD COLUMN immich BLOB;
     UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
+    // 10: importer (see `imports`): its state sealed with the data key, what it has looked at as
+    // keyed hashes, and its suggestions (sealed, with a sealed preview picture).
+    "ALTER TABLE users ADD COLUMN imports BLOB;
+    CREATE TABLE import_seen (
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        hash BLOB NOT NULL,
+        PRIMARY KEY (owner, hash)
+    ) WITHOUT ROWID;
+    CREATE TABLE import_suggestions (
+        id TEXT PRIMARY KEY,
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sealed BLOB NOT NULL,
+        picture BLOB NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) STRICT;
+    CREATE INDEX import_suggestions_owner ON import_suggestions(owner, created_at);",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

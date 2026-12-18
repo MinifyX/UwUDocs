@@ -393,12 +393,7 @@ pub fn upright(img: &Rgb) -> u16 {
     if small.w.min(small.h) < 48 {
         return 0;
     }
-    let Ok(model) = rustface::read_model(std::io::Cursor::new(FACE_MODEL)) else { return 0 };
-    let mut detector = rustface::create_detector_with_model(model);
-    detector.set_min_face_size(24);
-    detector.set_score_thresh(2.0);
-    detector.set_pyramid_scale_factor(0.8);
-    detector.set_slide_window_step(4, 4);
+    let Some(mut detector) = face_detector() else { return 0 };
     let mut best = (0u16, 0f64);
     let mut upright_score = 0.0;
     for deg in [0u16, 90, 180, 270] {
@@ -417,6 +412,29 @@ pub fn upright(img: &Rgb) -> u16 {
         return best.0;
     }
     if upright_score > 0.0 { 0 } else { sky(&small) }
+}
+
+fn face_detector() -> Option<Box<dyn rustface::Detector>> {
+    let model = rustface::read_model(std::io::Cursor::new(FACE_MODEL)).ok()?;
+    let mut detector = rustface::create_detector_with_model(model);
+    detector.set_min_face_size(24);
+    detector.set_score_thresh(2.0);
+    detector.set_pyramid_scale_factor(0.8);
+    detector.set_slide_window_step(4, 4);
+    Some(detector)
+}
+
+/// The share of the picture (0–1) the largest upright face covers: a photo of a person, not a paper.
+pub fn largest_face(img: &Rgb) -> f32 {
+    let small = img.shrunk(640);
+    if small.w.min(small.h) < 48 {
+        return 0.0;
+    }
+    let Some(mut detector) = face_detector() else { return 0.0 };
+    let gray = small.luma();
+    let faces = detector.detect(&rustface::ImageData::new(&gray, small.w as u32, small.h as u32));
+    let biggest = faces.iter().map(|f| f.bbox().width() as f32 * f.bbox().height() as f32).fold(0.0, f32::max);
+    biggest / (small.w * small.h) as f32
 }
 
 /// The edge that looks like sky, as the turn that puts it on top.
@@ -457,8 +475,9 @@ pub fn frames(mut b: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
-/// `uwudocs-server picture enhance | photos`, a PNM on stdin.
+/// `uwudocs-server picture enhance | photos | faces`, a PNM on stdin.
 /// enhance: the page as JPEG, then as gray PGM (for OCR). photos: each photo as JPEG, upright.
+/// faces: the share of the largest face, as text.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -478,7 +497,8 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 frame(&mut out, &photo.jpeg()?);
             }
         }
-        _ => anyhow::bail!("picture enhance | photos"),
+        Some("faces") => out.extend(largest_face(&img).to_string().bytes()),
+        _ => anyhow::bail!("picture enhance | photos | faces"),
     }
     std::io::stdout().write_all(&out)?;
     Ok(())
@@ -561,5 +581,6 @@ mod tests {
         let plain = page(200, 120, |_, _| [90, 90, 90]);
         assert_eq!(upright(&plain), 0);
         assert_eq!(upright(&page(20, 30, |_, _| [9, 9, 9])), 0);
+        assert_eq!(largest_face(&img), 0.0, "no face in a landscape");
     }
 }

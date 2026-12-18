@@ -6,6 +6,7 @@ pub mod db;
 pub mod documents;
 pub mod extract;
 pub mod immich;
+pub mod imports;
 pub mod intake;
 pub mod pdf;
 pub mod picture;
@@ -76,6 +77,8 @@ pub struct AppState {
     pub taking_in: Arc<Mutex<std::collections::HashSet<i64>>>,
     /// Background jobs per (kind, owner) running now; true: run once more when done.
     pub jobs: Arc<Mutex<HashMap<(&'static str, i64), bool>>>,
+    /// Importer: NAS folders (UWUDOCS_IMPORT_FOLDERS) and its runs per owner.
+    pub imports: Arc<imports::Shared>,
 }
 
 impl AppState {
@@ -114,6 +117,7 @@ impl AppState {
             web_dir: std::env::var_os("UWUDOCS_WEB_DIR").map(PathBuf::from),
             taking_in: Arc::default(),
             jobs: Arc::default(),
+            imports: Arc::new(imports::Shared::new(&std::env::var("UWUDOCS_IMPORT_FOLDERS").unwrap_or_default())),
         })
     }
 
@@ -237,6 +241,16 @@ fn api(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(immich::MAX_BODY)),
         )
         .route("/api/immich/retry", post(immich::retry))
+        .route("/api/imports", get(imports::status))
+        .route(
+            "/api/imports/immich",
+            axum::routing::put(imports::set_immich).layer(axum::extract::DefaultBodyLimit::max(imports::MAX_BODY)),
+        )
+        .route("/api/imports/immich/library", post(imports::library))
+        .route("/api/imports/suggestions", get(imports::suggestions))
+        .route("/api/imports/suggestions/{id}/picture", get(imports::picture))
+        .route("/api/imports/suggestions/{id}/accept", post(imports::accept))
+        .route("/api/imports/suggestions/{id}/reject", post(imports::reject))
         .route("/api/trash/{id}", axum::routing::delete(documents::purge))
         .route(
             "/api/vehicles",
