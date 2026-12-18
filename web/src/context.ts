@@ -5,6 +5,8 @@ import type * as api from "./api";
 export interface Workspace {
   areas: api.Area[];
   immich: api.Immich | null;
+  /** UwUMail and scanners that can hand in files; null while loading. */
+  intake: number | null;
   /** A document from the full list, by id. */
   find: (id: string) => api.Doc | undefined;
   /** Opens a document; `edit` opens its facts for editing. */

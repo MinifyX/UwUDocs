@@ -285,6 +285,7 @@ export const saveVehicles = (vehicles: Vehicle[]) => json("PUT", "/api/vehicles"
 export const pairIntake = () => json<{ token: string; public_key: string }>("POST", "/api/intake/pair");
 /** Every agent token stops working. */
 export const revokeIntake = () => json("POST", "/api/intake/revoke");
+export const intakeStatus = () => json<{ connections: number }>("GET", "/api/intake/status");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);

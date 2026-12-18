@@ -265,6 +265,7 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/intake/pair", post(intake::pair))
         .route("/api/intake/revoke", post(intake::revoke))
+        .route("/api/intake/status", get(intake::status))
         .route(
             "/api/intake",
             post(intake::receive).layer(axum::extract::DefaultBodyLimit::max(intake::MAX_INTAKE_BODY)),

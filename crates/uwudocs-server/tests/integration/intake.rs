@@ -33,7 +33,9 @@ fn agent_files_arrive_sealed_and_are_taken_in() {
     let c = Client::connect(&url, None).unwrap();
     c.setup("mini", PW, &code).unwrap();
     c.login("mini", PW).unwrap();
+    assert_eq!(c.agents().unwrap(), 0);
     let (token, key) = c.pair_agent().unwrap();
+    assert_eq!(c.agents().unwrap(), 1);
     c.logout().unwrap();
 
     let agent = Client::connect(&url, Some(&c.server_key())).unwrap();
@@ -63,6 +65,7 @@ fn agent_files_arrive_sealed_and_are_taken_in() {
     assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
 
     c.revoke_agents().unwrap();
+    assert_eq!(c.agents().unwrap(), 0);
     assert_eq!(agent.send_to_inbox(&token, &key, &head("x.pdf"), b"x").err(), Some(Error::Unauthorized));
 }
 

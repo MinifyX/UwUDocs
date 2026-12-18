@@ -67,6 +67,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const [hits, setHits] = useState<api.Doc[] | null>(null);
   const [areas, setAreas] = useState<api.Area[]>([]);
   const [immich, setImmich] = useState<api.Immich | null>(null);
+  const [intake, setIntake] = useState<number | null>(null);
   // Kept apart from the list, so a search that leaves it out does not close it.
   const [open, setOpen] = useState<{ doc: api.Doc; edit: boolean } | null>(null);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
@@ -130,6 +131,10 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     api.immich().then(setImmich).catch(fail);
   }, [fail]);
   useEffect(loadImmich, [loadImmich]);
+  const loadIntake = useCallback(() => {
+    api.intakeStatus().then((s) => setIntake(s.connections)).catch(fail);
+  }, [fail]);
+  useEffect(loadIntake, [loadIntake]);
   const loadAreas = useCallback(() => {
     api.areas().then(setAreas).catch(fail);
   }, [fail]);
@@ -243,6 +248,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     () => ({
       areas,
       immich,
+      intake,
       find,
       open: openDoc,
       split: (doc, cuts) => setSplitting({ doc, cuts }),
@@ -252,7 +258,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       connectImmich: () => setLink("immich"),
       editAreas: () => setEditAreas(true),
     }),
-    [areas, immich, find, openDoc, ack, changed, fail],
+    [areas, immich, intake, find, openDoc, ack, changed, fail],
   );
 
   // Deep link `#/d/<id>` (e.g. from UwUMail) opens that document once it is in the list.
@@ -606,8 +612,24 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
           onError={fail}
         />
       )}
-      {link === "pair" && <PairDialog onClose={() => setLink(null)} onError={fail} />}
-      {link === "revoke" && <RevokeDialog onClose={() => setLink(null)} onError={fail} />}
+      {link === "pair" && (
+        <PairDialog
+          onClose={() => {
+            setLink(null);
+            loadIntake();
+          }}
+          onError={fail}
+        />
+      )}
+      {link === "revoke" && (
+        <RevokeDialog
+          onClose={() => {
+            setLink(null);
+            loadIntake();
+          }}
+          onError={fail}
+        />
+      )}
       {link === "immich" && (
         <ImmichDialog
           current={immich}

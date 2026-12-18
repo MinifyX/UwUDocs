@@ -179,6 +179,7 @@ export async function pagePicture(_i: string, n: number) {
 }
 
 export const immich = () => wait(immichState);
+export const intakeStatus = () => wait({ connections: 1 });
 export const saveImmich = async (url: string, _key: string) => {
   immichState = { ...immichState, url, connected: true };
   return { ok: true };

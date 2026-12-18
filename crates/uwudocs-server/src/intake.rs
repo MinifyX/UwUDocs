@@ -60,6 +60,17 @@ pub async fn pair(State(st): State<AppState>, headers: HeaderMap) -> Result<Json
     Ok(Json(json!({ "token": token, "public_key": hex(&public) })))
 }
 
+/// Logged in: how many agents (UwUMail, scanner) can currently hand in files.
+pub async fn status(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let n: i64 = st.db.lock().expect("db lock").query_row(
+        "SELECT count(*) FROM intake_tokens WHERE owner = ?1",
+        [s.user_id],
+        |r| r.get(0),
+    )?;
+    Ok(Json(json!({ "connections": n })))
+}
+
 /// Logged in: every agent token of the owner stops working.
 pub async fn revoke(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
