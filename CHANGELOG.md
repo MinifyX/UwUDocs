@@ -2,6 +2,8 @@
 
 ## 0.3.0 (18.12.2026)
 
+- Neues App-Icon im Sticker-Stil von UwUSuite App-Icons v2 (Dokument mit Eselsohr und Häkchen), mit runden, glatten Konturen: Web, iOS und Android.
+
 - Gleicher Kauf: Rechnung, Zahlungsbeleg, Bestellbestätigung und ausgedruckte Mail zu einem Kauf erkennt UwUDocs an der gemeinsamen Rechnungs-, Bestell- oder Belegnummer (auch im Anhang-Namen einer Mail) oder an gleichem Betrag, Datum (±3 Tage) und Absender. Die Rechnung bleibt Hauptbeleg, die anderen sind Nebenbelege und zählen in keiner Summe. Monatliche Rechnungen eines Abos (eigene Nummer, Datum einen Monat auseinander) werden nie zusammengefasst. Ein Zahlungsbeleg oder „Bezahlt am“, „Betrag dankend erhalten“, „bereits beglichen“ macht die Rechnung bezahlt.
 - Aufteilen: Jeder vorgeschlagene Schnitt nennt seine Gründe (z. B. „neuer Absender: …“, „Datum 6 Monate später“, „„Seite 1 von 2“ beginnt neu“, „neue Anrede“). Eine Kopie im selben Scan („Kopie zur Vorlage bei der Krankenkasse“, „Duplikat“, „Zweitschrift“, dieselbe Seite noch einmal) beginnt kein neues Dokument, ebenso die Rechnung hinter dem Anschreiben und Überweisungsträger einer Abrechnungsstelle.
 - Absender: Klein geschriebene Firmennamen werden nicht mehr abgeschnitten, „Firma - Inhaberin“ wird erkannt, bei ausgedruckten Mails gilt der Name aus „Von:“, Abrechnungsstellen werden erkannt. Bestehende Dokumente werden beim nächsten Anmelden neu erkannt.
