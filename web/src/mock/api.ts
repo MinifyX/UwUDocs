@@ -2,7 +2,7 @@
 // and screenshotted without a server. vite.config.ts swaps it in for ../api in mode "mock"; the
 // production build never imports it. Every name and number here is invented.
 import type * as real from "../api";
-import type { Area, Details, Doc, Fields, Immich, Vehicle } from "../api";
+import type { Area, Details, Doc, Fields, Immich, Imports, Suggestion, Vehicle } from "../api";
 
 export class ApiError extends Error {
   constructor(
@@ -78,7 +78,15 @@ const docs: (Doc & { text: string })[] = [
   doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
   doc("Beitragsrechnung Kfz 2027", { kind: "insurance", sender: "Versicherung Beispiel AG", total_cents: 41200, due: iso(15), plate: "AB-CD 123", vin: VIN }, { age: 14 }),
   doc("4 gescannte Fotos", { kind: "other", title: null }, { age: 0, filename: "scan-fotos.pdf", pages: 1, photos: { count: 4, note: "Urlaub", date: "2009", done: true, error: null } }),
-  doc("Mobilfunk-Rechnung und Bußgeld", { sender: "Telefonanbieter Beispiel", total_cents: 3999 }, { age: 0, pages: 5, split_at: [3, 5] }),
+  doc("Mobilfunk-Rechnung und Bußgeld", { sender: "Telefonanbieter Beispiel", total_cents: 3999 }, {
+    age: 0,
+    pages: 5,
+    split_at: [3, 5],
+    split_why: [
+      { at: 3, reasons: ["neuer Absender: Bußgeldstelle Beispielkreis", "Datum 6 Monate später"] },
+      { at: 5, reasons: ["„Seite 1 von 1“ beginnt neu", "neue Anrede"] },
+    ],
+  }),
   doc("Zulassungsbescheinigung Teil I", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 1, duplicate_of: "" }),
   doc("Leasingvertrag Fahrzeug", { kind: "contract", sender: "Leasing Beispiel GmbH", total_cents: 28900, cancel_by: iso(40), plate: "AB-CD 123", vin: VIN }, { age: 2, pages: 20 }),
   doc("Mietvertrag Wohnung", { kind: "contract", sender: "Hausverwaltung Muster", cancel_by: iso(250) }, { age: 45, areas: ["wohnung"], pages: 8 }),
@@ -88,10 +96,17 @@ const docs: (Doc & { text: string })[] = [
   doc("Abiturzeugnis", { kind: "certificate", sender: "Gymnasium Beispielstadt" }, { age: 61, important: true }),
   doc("Werkstattrechnung Inspektion", { kind: "vehicle", sender: "Autohaus Muster", total_cents: 61420, plate: "AB-CD 123" }, { age: 33 }),
   doc("Unbekannter Brief", { kind: "other", sender: null, title: "Brief" }, { age: 1, quality: ["sehr blass"] }),
+  doc("Rechnung Webhosting Dezember", { sender: "Hosting Beispiel GmbH", total_cents: 4900, due: iso(9), invoice_number: "RE-2026-0042" }, { age: 2, paid: true }),
+  doc("Zahlungsbeleg Webhosting", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
+  doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
+  doc("Zulassungsbescheinigung Teil I (Original)", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 30, pages: 1 }),
   doc("Bußgeldbescheid Geschwindigkeit", { kind: "vehicle", sender: "Bußgeldstelle Beispielkreis", total_cents: 3000, due: iso(5), plate: "AB-CD 123" }, { age: 4 }),
 ];
-// The copy points at an older original.
-docs[6]!.duplicate_of = docs[10]!.id;
+// The copy points at an older original; receipt and mail belong to the bill's purchase.
+const byTitle = (t: string) => docs.find((d) => d.fields?.title === t)!;
+byTitle("Zulassungsbescheinigung Teil I").duplicate_of = byTitle("Zulassungsbescheinigung Teil I (Original)").id;
+byTitle("Zahlungsbeleg Webhosting").same_purchase = byTitle("Rechnung Webhosting Dezember").id;
+byTitle("E-Mail: Ihre Rechnung RE-2026-0042").same_purchase = byTitle("Rechnung Webhosting Dezember").id;
 const bin: (Doc & { text: string })[] = [doc("Alter Werbebrief", { kind: "other", sender: "Beispiel Versand" }, { age: 40, trashed_at: NOW - DAY })];
 let cars: Vehicle[] = [];
 let immichState: Immich = { url: "https://immich.example.com", connected: true, album: "Gescannte Fotos" };
@@ -152,15 +167,24 @@ export const restore = (i: string) => {
 };
 export const purge = (i: string) => wait(bin.splice(bin.findIndex((x) => x.id === i), 1));
 export const undo = (_i: string) => wait({});
-export const dismiss = (i: string, what: "quality" | "duplicate" | "merge" | "photo" | "split") => {
+export const dismiss = (i: string, what: "quality" | "duplicate" | "merge" | "photo" | "split" | "purchase") => {
   const d = find(i);
+  if (what === "purchase") d.same_purchase = null;
   if (what === "quality") d.quality = [];
   if (what === "duplicate") d.duplicate_of = null;
   if (what === "merge") d.merge_with = null;
   if (what === "split") d.split_at = [];
   return wait({});
 };
-export const merge = async (_i: string) => id();
+export async function merge(i: string, withId?: string) {
+  const d = find(i);
+  const into = find(withId ?? d.merge_with ?? "");
+  for (const x of [d, into]) docs.splice(docs.indexOf(x), 1);
+  const merged = { ...into, id: id(), pages: into.pages + d.pages, merged: true, paid: into.paid || !!d.paid };
+  for (const x of docs) if (x.same_purchase === into.id) x.same_purchase = merged.id;
+  docs.push(merged);
+  return wait(merged.id);
+}
 export async function split(i: string, at?: number[]) {
   const d = find(i);
   const cuts = at ?? d.split_at ?? [];
@@ -179,6 +203,47 @@ export async function pagePicture(_i: string, n: number) {
 }
 
 export const immich = () => wait(immichState);
+
+const importState: Imports = {
+  immich: { enabled: true, scanning: false, checked: 0, total: null, imported: 0, last_error: null },
+  folders: [{ path: "/volume1/scans/handy", checked: 37, imported: 2, last_error: null }],
+};
+let sugs: Suggestion[] = [
+  { id: "s1", source: "immich", thumb: true, reason: "Sieht aus wie eine Rechnung: Betrag, Datum und IBAN erkannt.", taken_at: `${iso(-1)}T18:42:00Z` },
+  { id: "s2", source: "folder", thumb: true, reason: "Ein Brief mit Absender und Anrede.", taken_at: null },
+];
+export const imports = () => {
+  const im = importState.immich;
+  // Each look moves the pretend library search on.
+  if (im.scanning) {
+    im.checked = Math.min(im.total ?? 0, im.checked + 60);
+    im.imported = Math.floor(im.checked / 80);
+    im.scanning = im.checked < (im.total ?? 0);
+  }
+  return wait(structuredClone(importState));
+};
+export const scanImmichLibrary = async () => {
+  Object.assign(importState.immich, { scanning: true, checked: 0, total: 240, imported: 0 });
+};
+export const setImmichImport = async (enabled: boolean) => {
+  importState.immich.enabled = enabled;
+};
+export const suggestions = () => wait([...sugs]);
+/** A photo of a paper on a table: a slanted white sheet with lines. */
+export async function suggestionPicture(i: string) {
+  const lines = Array.from({ length: 10 }, (_, k) => `<rect x="70" y="${110 + k * 22}" width="${150 + ((k * 41) % 90)}" height="7" fill="#c9c2c8"/>`).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="520"><rect width="400" height="520" fill="${i === "s1" ? "#8a6a4f" : "#5d6b7a"}"/><g transform="rotate(-4 200 260)"><rect x="50" y="50" width="300" height="420" fill="#fbfaf7"/><rect x="70" y="72" width="140" height="14" fill="#716672"/>${lines}</g></svg>`;
+  return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+}
+export async function acceptSuggestion(i: string) {
+  sugs = sugs.filter((s) => s.id !== i);
+  const d = doc("Foto-Dokument", { kind: null, title: null }, { age: 0, filename: "foto.pdf", pages: 1, status: "pending" });
+  docs.push(d);
+  return d.id;
+}
+export const rejectSuggestion = async (i: string) => {
+  sugs = sugs.filter((s) => s.id !== i);
+};
 export const intakeStatus = () => wait({ connections: 1 });
 export const saveImmich = async (url: string, _key: string) => {
   immichState = { ...immichState, url, connected: true };

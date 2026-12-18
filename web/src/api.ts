@@ -81,6 +81,12 @@ export interface Doc {
   important?: boolean;
   /** In search results: the first page (from 1) with a hit. */
   page?: number | null;
+  /** A side paper (payment receipt, order mail, copy) of the same purchase: the id of the main paper. */
+  same_purchase?: string | null;
+  /** Paid: a receipt belongs to it, or it says so itself. No payment deadline is open then. */
+  paid?: boolean;
+  /** Why the server suggests each cut in `split_at`, in short German words. */
+  split_why?: { at: number; reasons: string[] }[];
 }
 
 export interface Photos {
@@ -250,10 +256,11 @@ export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
 /** Undoes a split (from any part) or a merge. */
 export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
 /** The person says a note is wrong, for good. */
-export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo" | "split") =>
+export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo" | "split" | "purchase") =>
   json("POST", `/api/documents/${id}/dismiss`, { what });
-/** Appends this document to the one in its `merge_with`; returns the new document's id. */
-export const merge = (id: string) => json<{ id: string }>("POST", `/api/documents/${id}/merge`).then((r) => r.id);
+/** Appends this document to the one in its `merge_with`, or to `withId`; returns the new document's id. */
+export const merge = (id: string, withId?: string) =>
+  json<{ id: string }>("POST", `/api/documents/${id}/merge`, withId ? { with: withId } : undefined).then((r) => r.id);
 /** Splits a PDF where new documents begin (pages from 1; none: the suggested ones); the PDF goes to the bin. */
 export const split = (id: string, at?: number[]) =>
   json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
@@ -285,6 +292,30 @@ export const saveVehicles = (vehicles: Vehicle[]) => json("PUT", "/api/vehicles"
 export const pairIntake = () => json<{ token: string; public_key: string }>("POST", "/api/intake/pair");
 /** Every agent token stops working. */
 export const revokeIntake = () => json("POST", "/api/intake/revoke");
+
+export interface Imports {
+  immich: { enabled: boolean; scanning: boolean; checked: number; total: number | null; imported: number; last_error: string | null };
+  /** NAS folders, set in the server's environment. */
+  folders: { path: string; checked: number; imported: number; last_error: string | null }[];
+}
+/** A photo from Immich or a NAS folder that looks like a document. */
+export interface Suggestion {
+  id: string;
+  source: "immich" | "folder";
+  thumb: boolean;
+  reason: string;
+  taken_at: string | null;
+}
+export const imports = () => json<Imports>("GET", "/api/imports");
+/** Looks through the whole Immich library once. */
+export const scanImmichLibrary = () => json("POST", "/api/imports/immich/library");
+export const setImmichImport = (enabled: boolean) => json("PUT", "/api/imports/immich", { enabled });
+export const suggestions = () => json<Suggestion[]>("GET", "/api/imports/suggestions");
+/** The suggestion's picture as an object URL the caller revokes. */
+export const suggestionPicture = async (id: string) =>
+  URL.createObjectURL(new Blob([(await call("GET", `/api/imports/suggestions/${id}/picture`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
+export const acceptSuggestion = (id: string) => json<{ id: string }>("POST", `/api/imports/suggestions/${id}/accept`).then((r) => r.id);
+export const rejectSuggestion = (id: string) => json("POST", `/api/imports/suggestions/${id}/reject`);
 export const intakeStatus = () => json<{ connections: number }>("GET", "/api/intake/status");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);

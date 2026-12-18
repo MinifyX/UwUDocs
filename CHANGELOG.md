@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (18.12.2026)
 
 - Gleicher Kauf: Rechnung, Zahlungsbeleg, Bestellbestätigung und ausgedruckte Mail zu einem Kauf erkennt UwUDocs an der gemeinsamen Rechnungs-, Bestell- oder Belegnummer (auch im Anhang-Namen einer Mail) oder an gleichem Betrag, Datum (±3 Tage) und Absender. Die Rechnung bleibt Hauptbeleg, die anderen sind Nebenbelege und zählen in keiner Summe. Monatliche Rechnungen eines Abos (eigene Nummer, Datum einen Monat auseinander) werden nie zusammengefasst. Ein Zahlungsbeleg oder „Bezahlt am“, „Betrag dankend erhalten“, „bereits beglichen“ macht die Rechnung bezahlt.
 - Aufteilen: Jeder vorgeschlagene Schnitt nennt seine Gründe (z. B. „neuer Absender: …“, „Datum 6 Monate später“, „„Seite 1 von 2“ beginnt neu“, „neue Anrede“). Eine Kopie im selben Scan („Kopie zur Vorlage bei der Krankenkasse“, „Duplikat“, „Zweitschrift“, dieselbe Seite noch einmal) beginnt kein neues Dokument, ebenso die Rechnung hinter dem Anschreiben und Überweisungsträger einer Abrechnungsstelle.
@@ -13,6 +13,10 @@
   - NAS-Ordner: `UWUDOCS_IMPORT_FOLDERS` (Pfade im Container mit `:` getrennt, `konto=/pfad` für ein bestimmtes Konto, sonst das erste) wird rekursiv nach JPEG und PNG durchsucht (`@eaDir`, `#recycle`, Punktordner und Links ausgenommen, HEIC wird übersprungen). Übernommene Dateien wandern nach `<ordner>/#recycle/UwUDocs/`, gelöscht wird nichts. Der Ordner muss für uid 10001 schreibbar sein.
   - Zustand und Vorschläge (mit Vorschaubild) liegen verschlüsselt in der Datenbank (Migration 10).
   - API: `GET /api/imports`, `PUT /api/imports/immich` (`{"enabled": bool}`), `POST /api/imports/immich/library`, `GET /api/imports/suggestions`, `GET /api/imports/suggestions/{id}/picture`, `POST /api/imports/suggestions/{id}/accept` (→ `{"id"}`) und `…/reject`. Dokumente aus dem Import haben `source` `immich:<assetId>` bzw. `folder:<pfad>`.
+- Oberfläche, Aufteilen: Die Karte im Eingang zeigt je Teil bis zu drei lesbar große Seitenbilder. Ein Klick öffnet die Seiten in Lesegröße (Pfeiltasten, Wischen, am Handy Vollbild) mit sichtbaren Schnitten und den Knöpfen „Aufteilen“, „Schnitt verschieben“ und „Ist ein Dokument“. „Warum“ nennt je Schnitt die echten Gründe des Servers.
+- Doppelte: Original und Kopie lassen sich vor dem Löschen groß nebeneinander vergleichen.
+- Gleicher Kauf: Rechnung, Zahlungsbeleg und Bestellmail eines Kaufs stehen im Eingang als ein Eintrag mit „Zu einem Dokument zusammenlegen“ und „Gehört nicht dazu“. Nebenbelege zeigen „gehört zu …“. Beträge und Fristen zählen nur beim Hauptbeleg, nie bei Nebenbelegen oder Kopien; bezahlte Rechnungen haben keine Zahlungsfrist mehr und tragen „Bezahlt“.
+- Fotos als Dokumente: Im Immich-Dialog lässt sich das Übernehmen aus Immich einschalten und die ganze Bibliothek einmal durchsuchen (mit Fortschritt), NAS-Ordner stehen als Statuszeile darunter. Vorschläge erscheinen im Eingang mit großem Bild, „Übernehmen“ oder „Kein Dokument“.
 
 ## 0.2.0 (18.12.2026)
 

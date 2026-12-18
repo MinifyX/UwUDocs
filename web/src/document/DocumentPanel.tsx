@@ -142,6 +142,7 @@ export function DocumentPanel({
     }
   }
 
+  const main = doc.same_purchase ? w.find(doc.same_purchase) : undefined;
   const canSplit = doc.status === "done" && doc.pages > 1 && doc.content_type === "application/pdf";
   const f = doc.fields;
   const head = [
@@ -176,6 +177,7 @@ export function DocumentPanel({
           <span className="flex flex-wrap gap-1.5">
             {f?.kind && <Tag tone="pink">{KINDS[f.kind]}</Tag>}
             {star && <Tag tone="warning">Wichtig</Tag>}
+            {doc.paid && <Tag tone="success">Bezahlt</Tag>}
             {w.areas
               .filter((a) => shownAreas.includes(a.id))
               .map((a) => (
@@ -186,6 +188,25 @@ export function DocumentPanel({
             {label(doc)}
           </h2>
           <span className="text-muted">{head.length ? head.join(" · ") : subtitle(doc)}</span>
+          {main && (
+            <p className="flex flex-wrap items-center gap-x-2 text-meta text-muted">
+              <span>
+                Gehört zu{" "}
+                <button type="button" onClick={() => w.open(main)} className="font-semibold text-pink-ink underline hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid">
+                  {label(main)}
+                </button>
+                , der Betrag zählt dort.
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void act(() => api.dismiss(doc.id, "purchase"), "Gemerkt: gehört nicht dazu.", false)}
+                className="min-h-11 underline hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid sm:min-h-0"
+              >
+                Gehört nicht dazu
+              </button>
+            </p>
+          )}
         </div>
         <div className="flex gap-2">
           {/* On phones the buttons keep one row: icons, the words for screen readers. */}

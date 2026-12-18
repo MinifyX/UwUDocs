@@ -77,6 +77,9 @@ export const deadlineText = (d: Deadline) =>
 /** The key that ticks a deadline off in the inbox ("Als bezahlt abhaken"). */
 export const deadlineKey = (d: Pick<Deadline, "doc" | "what" | "date">) => `${d.what}:${d.doc.id}:${d.date}`;
 
+/** Money and deadlines count once per purchase: at the main paper, never at a side paper or a copy. */
+export const countsMoney = (d: Doc) => !d.same_purchase && !d.duplicate_of;
+
 /** Overdue bills stay this long; older ones (e.g. an imported archive) count as settled. */
 const LATE_DAYS = 60;
 
@@ -88,7 +91,9 @@ export function deadlines(docs: Doc[], from: string, done?: ReadonlySet<string>)
   const out: Deadline[] = [];
   const oldest = done ? addDays(from, -LATE_DAYS) : from;
   for (const doc of docs) {
-    const f = doc.fields;
+    if (!countsMoney(doc)) continue;
+    // Paid: no payment deadline left, whatever the paper says.
+    const f = doc.paid && doc.fields ? { ...doc.fields, due: null } : doc.fields;
     if (f?.due && f.due >= from) out.push({ doc, what: "due", date: f.due });
     else if (f?.due && f.due >= oldest && !done!.has(deadlineKey({ doc, what: "due", date: f.due })))
       out.push({ doc, what: "due", date: f.due, late: true });
@@ -117,7 +122,7 @@ export function rowMark(
   return null;
 }
 
-export type InboxKind = "split" | "duplicate" | "merge" | "quality" | "unreadable" | "photo" | "due" | "check" | "new";
+export type InboxKind = "split" | "duplicate" | "purchase" | "merge" | "quality" | "unreadable" | "photo" | "due" | "check" | "new";
 
 export interface InboxItem {
   /** Stable while the reason stays; ticking it off remembers this. */
@@ -128,11 +133,14 @@ export interface InboxItem {
   deadline?: Deadline;
   /** For `check`: which facts are missing. */
   missing?: string[];
+  /** For `purchase`: the side papers of `doc`'s purchase (receipt, order mail …). */
+  others?: Doc[];
 }
 
 const INBOX_MARK: Record<InboxKind, string> = {
   split: "aufteilen?",
   duplicate: "doppelt",
+  purchase: "gleicher Kauf",
   merge: "zusammenführen?",
   quality: "schwer lesbar",
   unreadable: "nicht lesbar",
@@ -149,7 +157,7 @@ export function markItems(items: InboxItem[]): Map<string, InboxItem> {
   return out;
 }
 
-const ORDER: InboxKind[] = ["split", "duplicate", "merge", "quality", "unreadable", "photo", "due", "check", "new"];
+const ORDER: InboxKind[] = ["split", "duplicate", "purchase", "merge", "quality", "unreadable", "photo", "due", "check", "new"];
 /** New documents and unsure facts are asked about this long after filing. */
 const FRESH_DAYS = 14;
 
@@ -165,6 +173,9 @@ export function inboxItems(
   const from = today(opts.now);
   const fresh = opts.now.getTime() / 1000 - FRESH_DAYS * 86400;
   const out: InboxItem[] = [];
+  // Side papers by their main paper; one entry per purchase.
+  const sides = new Map<string, Doc[]>();
+  for (const d of docs) if (d.same_purchase && d.status !== "pending") sides.set(d.same_purchase, [...(sides.get(d.same_purchase) ?? []), d]);
   for (const doc of docs) {
     const mine: InboxItem[] = [];
     const add = (kind: InboxKind, extra: Partial<InboxItem> = {}, key = `${kind}:${doc.id}`) =>
@@ -172,6 +183,8 @@ export function inboxItems(
     if (doc.status === "pending") continue;
     if (doc.split_at?.length && doc.content_type === "application/pdf" && doc.pages > 1) add("split");
     if (doc.duplicate_of) add("duplicate");
+    const others = sides.get(doc.id);
+    if (others) add("purchase", { others }, `purchase:${doc.id}:${others.map((o) => o.id).join(",")}`);
     if (doc.merge_with) add("merge");
     if (doc.quality.length) add("quality");
     if (doc.status === "unreadable") add("unreadable");

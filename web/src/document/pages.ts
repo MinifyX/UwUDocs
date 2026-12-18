@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import * as api from "../api";
 
 /** Pictures of these pages of a PDF, loaded one after the other (each is a decrypt and a render on the server);
- * `large` at reading size for phones. */
-export function usePagePictures(id: string, pages: readonly number[], large = false) {
+ * `large` at reading size. A photo (`type` image/…) is its own one page. */
+export function usePagePictures(id: string, pages: readonly number[], large = false, type = "application/pdf") {
   const [pics, setPics] = useState<Record<number, string>>({});
   const key = pages.join(",");
   useEffect(() => {
@@ -12,7 +12,12 @@ export function usePagePictures(id: string, pages: readonly number[], large = fa
     void (async () => {
       for (const n of key.split(",").map(Number)) {
         if (!live || !n) break;
-        const url = await api.pagePicture(id, n, large).catch(() => null);
+        const url = await (type.startsWith("image/")
+          ? n === 1
+            ? api.download(id).then((b) => URL.createObjectURL(new Blob([b as Uint8Array<ArrayBuffer>], { type })))
+            : Promise.resolve(null)
+          : api.pagePicture(id, n, large)
+        ).catch(() => null);
         if (!url) continue;
         // Gone meanwhile: nobody will revoke it later.
         if (!live) {
@@ -27,7 +32,7 @@ export function usePagePictures(id: string, pages: readonly number[], large = fa
       live = false;
       urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [id, key, large]);
+  }, [id, key, large, type]);
   return pics;
 }
 

@@ -1,6 +1,7 @@
 // Which documents belong to one car. The FIN is the car; plates change over time, so a plate
 // joins a FIN wherever one document shows both, and the person joins what no paper connects.
 import type { Doc, Vehicle } from "./api";
+import { countsMoney } from "./model";
 
 export interface Car {
   /** Plates and FINs as written on the documents, first seen first. */
@@ -69,7 +70,7 @@ export function costs(docs: Doc[]): [number, number][] {
   const years = new Map<number, number>();
   for (const d of docs) {
     const cents = d.fields?.total_cents;
-    if (cents == null) continue;
+    if (cents == null || !countsMoney(d)) continue;
     const year = d.fields?.date ? Number(d.fields.date.slice(0, 4)) : new Date(d.created_at * 1000).getFullYear();
     years.set(year, (years.get(year) ?? 0) + cents);
   }
@@ -78,4 +79,4 @@ export function costs(docs: Doc[]): [number, number][] {
 
 /** Documents with a due date from `from` (YYYY-MM-DD) on, soonest first. */
 export const upcoming = (docs: Doc[], from: string) =>
-  docs.filter((d) => d.fields?.due && d.fields.due >= from).sort((a, b) => a.fields!.due!.localeCompare(b.fields!.due!));
+  docs.filter((d) => countsMoney(d) && !d.paid && d.fields?.due && d.fields.due >= from).sort((a, b) => a.fields!.due!.localeCompare(b.fields!.due!));

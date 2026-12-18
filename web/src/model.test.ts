@@ -64,6 +64,20 @@ describe("deadlines", () => {
     expect(deadlines([late], "2026-12-17", new Set(["due:l:2026-12-10"]))).toEqual([]);
   });
 
+  it("counts a purchase once: never at side papers or copies, and not at all once paid", () => {
+    const list = deadlines(
+      [
+        doc("bill", {}, { due: "2026-12-24", total_cents: 4900 }),
+        doc("receipt", { same_purchase: "bill" }, { due: "2026-12-24", total_cents: 4900 }),
+        doc("copy", { duplicate_of: "bill" }, { due: "2026-12-24", total_cents: 4900 }),
+        doc("paid", { paid: true }, { due: "2026-12-26", cancel_by: "2027-01-31" }),
+      ],
+      "2026-12-17",
+      new Set(),
+    );
+    expect(list.map((d) => `${d.what}:${d.doc.id}`)).toEqual(["due:bill", "cancel:paid"]);
+  });
+
   it("adds days across months", () => {
     expect(addDays("2026-12-25", 14)).toBe("2027-01-08");
   });
@@ -96,6 +110,21 @@ describe("inboxItems", () => {
       "new:fresh",
     ]);
     expect(items.find((i) => i.kind === "check")?.missing).toEqual(["Art", "Absender"]);
+  });
+
+  it("asks once per purchase, with all its side papers, and never for monthly bills", () => {
+    const items = inboxItems(
+      [
+        doc("bill", {}, { total_cents: 4900 }),
+        doc("receipt", { same_purchase: "bill" }, { total_cents: 4900 }),
+        doc("mail", { same_purchase: "bill" }, { total_cents: 4900 }),
+        doc("lost", { same_purchase: "gone" }),
+        doc("jan", {}, { total_cents: 999, date: "2026-10-01" }),
+        doc("feb", {}, { total_cents: 999, date: "2026-11-01" }),
+      ],
+      opts,
+    );
+    expect(items.map((i) => [i.kind, i.doc.id, i.others?.map((o) => o.id)])).toEqual([["purchase", "bill", ["receipt", "mail"]]]);
   });
 
   it("leaves out what was ticked off, until the reason changes", () => {
