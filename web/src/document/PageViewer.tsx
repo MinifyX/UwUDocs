@@ -20,6 +20,7 @@ export function PageViewer({
   docs,
   start = 1,
   cuts = [],
+  onCuts,
   footer,
   onClose,
 }: {
@@ -28,6 +29,8 @@ export function PageViewer({
   start?: number;
   /** Pages (from 1) where a new part begins. */
   cuts?: number[];
+  /** Given: the cuts can be set and removed here (button above the page, gaps in the strip). */
+  onCuts?: (cuts: number[]) => void;
   footer?: ReactNode;
   onClose: () => void;
 }) {
@@ -52,6 +55,7 @@ export function PageViewer({
   const part = parts.filter((p) => p <= page).length;
   const partEnd = (parts[part] ?? pages + 1) - 1;
   const cutHere = cuts.includes(page);
+  const toggle = onCuts && ((n: number) => onCuts(cuts.includes(n) ? cuts.filter((c) => c !== n) : [...cuts, n].sort((a, b) => a - b)));
   const why = docs.length === 1 ? cutWhy(docs[0]!, page) : [];
   const where = cuts.length
     ? `Teil ${part} von ${parts.length}${partEnd > parts[part - 1]! ? ` (Seite ${parts[part - 1]}–${partEnd})` : ""} · Seite ${page} von ${pages}`
@@ -75,6 +79,11 @@ export function PageViewer({
               Hier beginnt Teil {part}
               {why.length > 0 && `: ${why.join(", ")}`}
             </p>
+          )}
+          {toggle && page > 1 && (
+            <Button size="sm" icon={Scissors} aria-pressed={cutHere} className="ml-auto" onClick={() => toggle(page)}>
+              {cutHere ? "Schnitt hier entfernen" : "Hier neues Dokument beginnen"}
+            </Button>
           )}
         </div>
         <p role="status" className="sr-only">
@@ -109,7 +118,8 @@ export function PageViewer({
             Weiter
           </Button>
         </div>
-        {docs.length === 1 && pages > 1 && <Strip doc={docs[0]!} pages={pages} page={page} cuts={cuts} onPage={go} />}
+        {toggle && pages > 1 && <p className="-mb-1.5 text-meta text-muted">Klick zwischen zwei Seiten setzt oder entfernt einen Schnitt.</p>}
+        {docs.length === 1 && pages > 1 && <Strip doc={docs[0]!} pages={pages} page={page} cuts={cuts} onPage={go} onToggle={toggle} />}
       </div>
     </Dialog>
   );
@@ -136,14 +146,42 @@ function Page({ doc, page, start, caption }: { doc: api.Doc; page: number; start
   );
 }
 
-/** All pages small, with the cuts between them; a click jumps there. */
-function Strip({ doc, pages, page, cuts, onPage }: { doc: api.Doc; pages: number; page: number; cuts: number[]; onPage: (n: number) => void }) {
+/** All pages small, with the cuts between them; a click jumps there. With `onToggle` a click on a gap cuts there. */
+function Strip({
+  doc,
+  pages,
+  page,
+  cuts,
+  onPage,
+  onToggle,
+}: {
+  doc: api.Doc;
+  pages: number;
+  page: number;
+  cuts: number[];
+  onPage: (n: number) => void;
+  onToggle?: (n: number) => void;
+}) {
   const pics = usePagePictures(doc.id, range(pages), false, doc.content_type);
   return (
     <ol aria-label="Alle Seiten" className="uwu-scroller flex shrink-0 items-center gap-1.5 overflow-x-auto pb-1">
       {range(pages).map((n) => (
         <li key={n} className="flex shrink-0 items-center gap-1.5">
-          {cuts.includes(n) && (
+          {onToggle && n > 1 ? (
+            <button
+              type="button"
+              aria-pressed={cuts.includes(n)}
+              aria-label={`Schnitt vor Seite ${n}`}
+              title={cuts.includes(n) ? "Schnitt entfernen" : "Hier schneiden"}
+              onClick={() => onToggle(n)}
+              className="group flex h-14 w-3 justify-center rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
+            >
+              <span
+                aria-hidden="true"
+                className={`h-full border-l-2 border-dashed ${cuts.includes(n) ? "border-accent-solid" : "border-transparent group-hover:border-line"}`}
+              />
+            </button>
+          ) : cuts.includes(n) && (
             <span title="Schnitt" className="flex h-14 items-center text-accent">
               <span className="sr-only">Schnitt, neuer Teil:</span>
               <span aria-hidden="true" className="h-full border-l-2 border-dashed border-accent-solid" />

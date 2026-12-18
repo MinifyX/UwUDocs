@@ -311,7 +311,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
