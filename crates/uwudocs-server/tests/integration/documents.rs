@@ -8,15 +8,15 @@ use uwudocs_crypto::transport::{ResponseKey, seal_request};
 use uwudocs_server::sealed::{RequestHead, ResponseHead, frame, unframe};
 use uwudocs_server::{AppState, app};
 
-struct T {
-    app: Router,
-    code: String,
-    _dir: tempfile::TempDir,
-    data: std::path::PathBuf,
+pub(crate) struct T {
+    pub(crate) app: Router,
+    pub(crate) code: String,
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) data: std::path::PathBuf,
 }
 
 /// Stand-ins for the OCR programs: each swallows its input and prints a fixed text.
-fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
+pub(crate) fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{output}'\n")).unwrap();
@@ -49,7 +49,7 @@ fn setup_with(layer: &str) -> T {
 }
 
 /// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
-async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+pub(crate) async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
     let (wire, rk) = seal(t, req).await;
     let res = t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(wire)).unwrap()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK, "sealed door");
@@ -77,18 +77,18 @@ async fn seal(t: &T, req: Request<Body>) -> (Vec<u8>, ResponseKey) {
     seal_request(&pk, &frame(&serde_json::to_vec(&head).unwrap(), &body)).unwrap()
 }
 
-async fn post_json(t: &T, path: &str, body: Value) -> (StatusCode, Value) {
+pub(crate) async fn post_json(t: &T, path: &str, body: Value) -> (StatusCode, Value) {
     let req =
         Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
     let (s, b) = call(t, req).await;
     (s, serde_json::from_slice(&b).unwrap())
 }
 
-fn authed(method: &str, path: &str, token: &str) -> axum::http::request::Builder {
+pub(crate) fn authed(method: &str, path: &str, token: &str) -> axum::http::request::Builder {
     Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}"))
 }
 
-const PW: &str = "correct horse battery";
+pub(crate) const PW: &str = "correct horse battery";
 
 #[tokio::test]
 async fn upload_is_encrypted_on_disk_and_comes_back() {
@@ -451,7 +451,7 @@ async fn guessing_from_one_address_does_not_lock_out_the_owner() {
     assert_eq!(login_from(&t, "203.0.113.5", PW).await, 200, "the owner elsewhere is not");
 }
 
-async fn put_json(t: &T, path: &str, token: &str, body: Value) -> StatusCode {
+pub(crate) async fn put_json(t: &T, path: &str, token: &str, body: Value) -> StatusCode {
     let req = authed("PUT", path, token).header("content-type", "application/json").body(Body::from(body.to_string()));
     call(t, req.unwrap()).await.0
 }

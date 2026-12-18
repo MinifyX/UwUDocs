@@ -134,6 +134,7 @@ fn begin(st: &AppState, session: &Arc<Session>) {
     crate::documents::refresh_fields(st, session);
     crate::documents::purge_old(st, session);
     crate::immich::start(st, session);
+    crate::imports::start(st, session);
     crate::intake::take_in(st, session);
 }
 

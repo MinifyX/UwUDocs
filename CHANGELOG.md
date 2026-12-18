@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Import aus Immich und NAS-Ordnern: Fotos und Bildschirmfotos von Rechnungen, Bestellungen, Tickets und Briefen werden zu Dokumenten.
+  - Immich: Die Smart-Suche (CLIP: „receipt“, „invoice“, „document“ …) und Dateinamen („Screenshot…“, „Bildschirmfoto…“) finden Kandidaten, nur diese werden per Texterkennung gelesen. Viel Text mit erkannter Art, Betrag, Datum oder Absender wird übernommen, das Foto kommt danach in den Immich-Papierkorb (nie endgültig gelöscht, nichts, wenn das Übernehmen scheitert). Unsicheres wartet als Vorschlag im Eingang, der Rest bleibt unberührt. Ein großes Gesicht im Bild verhindert das automatische Übernehmen.
+  - Läuft, solange du angemeldet bist: beim Anmelden und alle 15 Minuten für neue Fotos, auf Knopfdruck einmal durch die ganze Bibliothek (abbrechbar durch Ausschalten). Gelesen wird über dieselben Plätze wie beim Dokumente-Lesen. Was schon angesehen wurde, merkt sich UwUDocs als Hash, nichts wird zweimal übernommen.
+  - Benötigt Immich ab 1.106 und im API-Schlüssel zusätzlich die Rechte `asset.read`, `asset.view`, `asset.download` und `asset.delete`.
+  - NAS-Ordner: `UWUDOCS_IMPORT_FOLDERS` (Pfade im Container mit `:` getrennt, `konto=/pfad` für ein bestimmtes Konto, sonst das erste) wird rekursiv nach JPEG und PNG durchsucht (`@eaDir`, `#recycle`, Punktordner und Links ausgenommen, HEIC wird übersprungen). Übernommene Dateien wandern nach `<ordner>/#recycle/UwUDocs/`, gelöscht wird nichts. Der Ordner muss für uid 10001 schreibbar sein.
+  - Zustand und Vorschläge (mit Vorschaubild) liegen verschlüsselt in der Datenbank (Migration 10).
+  - API: `GET /api/imports`, `PUT /api/imports/immich` (`{"enabled": bool}`), `POST /api/imports/immich/library`, `GET /api/imports/suggestions`, `GET /api/imports/suggestions/{id}/picture`, `POST /api/imports/suggestions/{id}/accept` (→ `{"id"}`) und `…/reject`. Dokumente aus dem Import haben `source` `immich:<assetId>` bzw. `folder:<pfad>`.
+
 ## 0.2.0 (18.12.2026)
 
 - Neue Oberfläche:

@@ -117,7 +117,7 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
-fn is_picture(bytes: &[u8]) -> bool {
+pub(crate) fn is_picture(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x89, b'P', b'N', b'G'])
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(b"II*\0")
@@ -335,6 +335,19 @@ impl Extractor {
             return Vec::new();
         };
         crate::picture::frames(&out).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect()
+    }
+
+    /// The JPEG as a one-page PDF.
+    pub async fn jpeg_pdf(&self, jpeg: &[u8]) -> Option<Vec<u8>> {
+        crate::pdf::jpeg_size(jpeg)?;
+        self.pdf(&["append", ""], jpeg).await
+    }
+
+    /// The share of a JPEG (0–1) the largest face covers; `None` when that cannot be told.
+    pub async fn face_share(&self, jpeg: &[u8]) -> Option<f32> {
+        let ppm = self.render_colour(&self.jpeg_pdf(jpeg).await?, 1).await?;
+        let out = self.run(&self.pdftool, &["picture", "faces"], &ppm, MAX_OUTPUT).await?;
+        String::from_utf8_lossy(&out).trim().parse().ok()
     }
 
     /// Page `n` made readable (see `picture::enhance`) and read again: the JPEG, its size in pixels,
