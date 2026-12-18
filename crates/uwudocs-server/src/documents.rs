@@ -311,8 +311,17 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             original_of: Some(id.to_owned()),
             ..Meta::default()
         };
-        let orig = match old.enhanced_from.clone() {
-            Some(orig) => Ok(orig),
+        // The earlier original only while it is still there (the bin empties after 30 days): its
+        // days in the bin start again. Otherwise the file as it is now becomes the original.
+        let kept = old.enhanced_from.clone().filter(|o| owned_meta(st, s.user_id, o).is_ok());
+        let orig = match kept {
+            Some(orig) => {
+                let _ = st.db.lock().expect("db lock").execute(
+                    "UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NOT NULL",
+                    rusqlite::params![crate::now(), orig],
+                );
+                Ok(orig)
+            }
             None => store(st, s, original, created_at, file.clone().into()).await.inspect(|orig| {
                 let _ = trash(st, &[orig.as_str()]);
             }),

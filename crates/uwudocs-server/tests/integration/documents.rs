@@ -901,3 +901,31 @@ async fn documents_read_before_are_looked_at_for_streaks_once() {
     let checked: i64 = db.query_row("SELECT streaks FROM documents WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
     assert_eq!(checked, uwudocs_server::documents::STREAKS);
 }
+
+#[tokio::test]
+async fn streaks_wiped_out_after_the_bin_was_emptied_keep_an_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.ppm");
+    std::fs::write(&page, scanned_letter(true)).unwrap();
+    let t = setup_drawing("x\x0c", Some(&page));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let login = || post_json(&t, "/api/login", json!({"name": "mini", "password": PW}));
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    let id = upload_file(&t, &token, "Brief.pdf", "application/pdf", pdf(&["Brief"])).await;
+    wait_for(&t, &token, &id, |_| true).await;
+    // The bin emptied after 30 days, then the document read again (as the backlog does).
+    let db = rusqlite::Connection::open(t.data.join("uwudocs.sqlite3")).unwrap();
+    db.execute("DELETE FROM documents WHERE trashed_at IS NOT NULL", []).unwrap();
+    db.execute("UPDATE documents SET prepared = 0", []).unwrap();
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    for _ in 0..3000 {
+        let read: i64 = db.query_row("SELECT prepared FROM documents WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+        if read > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 1, "the file before this cleaning");
+    let undo = authed("POST", &format!("/api/documents/{id}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+}

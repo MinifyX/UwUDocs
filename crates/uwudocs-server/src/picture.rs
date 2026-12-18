@@ -344,7 +344,8 @@ impl Plane {
                 && self.paper(x, y1 + off, paper, tint)
         };
         let mostly = |a: usize, b: usize| b > a && (a..b).filter(|&x| clean(x)).count() * 10 >= (b - a) * 8;
-        let (edge, strip, gap, least) = (w / 200, w * 5 / 200, w / 200, w * 3 / 200);
+        // The strip next to the edge: a line printed up to 2 mm before the paper's edge misses it.
+        let (edge, strip, gap, least) = (w / 200, w / 100, w / 200, w * 3 / 200);
         let (left, right) = content.map_or((w / 2, w / 2), |(a, b)| (a.saturating_sub(gap), (b + gap).min(w)));
         left >= edge + least
             && right + least + edge <= w
@@ -352,6 +353,23 @@ impl Plane {
             && mostly(w - edge - strip, w - edge)
             && mostly(edge, left)
             && mostly(right, w - edge)
+    }
+
+    /// Ink close above and below the band within `content`: it crosses text or runs between its
+    /// lines. A rule or bar in the letterhead or footer, or anything in a blank stretch, has
+    /// none on at least one side and stays (cleaning there gains little, losing a real line much).
+    fn amid_text(&self, (y0, y1): (usize, usize), content: Option<(usize, usize)>, paper: u8, tint: u8) -> bool {
+        let Some((a, b)) = content else { return false };
+        let (near, off) = ((self.w.max(self.h) * 3 / 200).max(8), self.reach / 2);
+        let inked = |ys: std::ops::Range<usize>| {
+            let n = ys
+                .flat_map(|y| (a..b).map(move |x| (x, y)))
+                .filter(|&(x, y)| self.ink(y * self.w + x, paper, tint))
+                .count();
+            n * 50 >= b - a
+        };
+        // Not the pixel or two the scan blurred the band into (see `through_margins`).
+        inked(y0.saturating_sub(off + 1 + near)..y0 - off) && inked(y1 + off..(y1 + off + near).min(self.h))
     }
 }
 
@@ -406,17 +424,17 @@ pub fn find_streaks(img: &Rgb) -> Vec<Streak> {
         }
     }
     let (wide, high) = (extent(&cols), extent(&rows));
-    let mut found: Vec<Streak> = across
-        .into_iter()
-        .filter(|&b| flat.through_margins(b, wide, paper, tint))
+    let across: Vec<_> = across.into_iter().filter(|&b| flat.through_margins(b, wide, paper, tint)).collect();
+    let down: Vec<_> = down.into_iter().filter(|&b| tall.through_margins(b, high, paper, tint)).collect();
+    if across.len() + down.len() > MAX_STREAKS {
+        return Vec::new();
+    }
+    let across = across.into_iter().filter(|&b| flat.amid_text(b, wide, paper, tint));
+    let down = down.into_iter().filter(|&b| tall.amid_text(b, high, paper, tint));
+    across
         .map(|(start, end)| Streak { vertical: false, start, end })
-        .collect();
-    found.extend(down.into_iter().filter(|&b| tall.through_margins(b, high, paper, tint)).map(|(start, end)| Streak {
-        vertical: true,
-        start,
-        end,
-    }));
-    if found.len() > MAX_STREAKS { Vec::new() } else { found }
+        .chain(down.map(|(start, end)| Streak { vertical: true, start, end }))
+        .collect()
 }
 
 /// The streaks wiped out, with the pixel or two beside them the scan blurred: each pixel in
@@ -889,7 +907,153 @@ mod tests {
     fn a_pattern_is_no_dirt() {
         // Lined paper: ten lines edge to edge are a pattern.
         none(&|_, y| (y % 100 == 50 && y < 1050).then_some([150, 170, 210]), "lined paper");
-        assert_eq!(find_streaks(&letter(|_, y| (y % 100 == 50 && y < 450).then_some([150, 170, 210]))).len(), 4);
+        assert_eq!(
+            find_streaks(&letter(|_, y| (y % 100 == 50 && y < 450).then_some([150, 170, 210]))).len(),
+            3,
+            "the one in the top margin stays"
+        );
+    }
+
+    /// Text in the box `x`×`y` on a page `w`×`h`, `extra` on top.
+    fn sheet(
+        (w, h): (usize, usize),
+        x: std::ops::Range<usize>,
+        y: std::ops::Range<usize>,
+        extra: impl Fn(usize, usize) -> Option<[u8; 3]>,
+    ) -> Rgb {
+        page(w, h, |px, py| {
+            if let Some(p) = extra(px, py) {
+                return p;
+            }
+            let (tx, ty) = (px.wrapping_sub(x.start), py.wrapping_sub(y.start));
+            let in_text = px < x.end && py < y.end && tx < x.len() && ty % 30 < 14;
+            let (cx, cy) = (tx % 11, ty % 30);
+            if in_text && (tx / 11) % 7 != 6 && (cx < 2 || cx == 7 || cy < 2 || cy == 13) && cx < 8 {
+                INK
+            } else {
+                PAPER
+            }
+        })
+    }
+
+    // Lines that belong on the page, as found on real ones (letter at 100 dpi: 827×1170).
+    #[test]
+    fn real_lines_near_the_edge_stay() {
+        // Table up to narrow margins of 5 %, rows and columns.
+        none(
+            &|x, y| {
+                let inside = (41..786).contains(&x) && (500..700).contains(&y);
+                (inside && (y % 25 == 0 || x % 105 == 41 || x == 785)).then_some(INK)
+            },
+            "table with 5 % margins",
+        );
+        // A form: lines up to 2 mm (8 px) before the paper's edge, with and without text crossing.
+        none(&row(600..601, 8..819, INK), "form line 2 mm before the edge");
+        none(&row(234..236, 8..819, [120, 120, 120]), "form line 2 mm before the edge through text");
+        // Invoice: rules between every row across the text's width.
+        none(
+            &|x, y| ((100..727).contains(&x) && (400..900).contains(&y) && y % 30 == 25).then_some(INK),
+            "invoice rows",
+        );
+        // A frame round the text, 4 % from the edge.
+        none(
+            &|x, y| {
+                let (a, b) = (x.abs_diff(413), y.abs_diff(585));
+                ((a == 380 && b <= 550) || (b == 550 && a <= 380)).then_some(INK)
+            },
+            "frame round the text",
+        );
+    }
+
+    #[test]
+    fn letterheads_fax_lines_and_shadows_stay() {
+        let red = [200, 30, 40];
+        // A coloured bar across the whole sheet in the letterhead, thin and thick, above and
+        // below a logo, and one in the footer.
+        none(&row(30..32, 0..827, red), "thin bar to the edge at the top");
+        none(&row(30..50, 0..827, red), "thick bar to the edge");
+        none(
+            &|x, y| {
+                row(110..112, 0..827, red)(x, y).or(((40..95).contains(&y) && (100..260).contains(&x)).then_some(red))
+            },
+            "thin bar under the logo",
+        );
+        none(&row(1100..1102, 0..827, [40, 90, 160]), "bar in the footer");
+        // Fax header: a line of small print right at the top, with a rule under it.
+        none(
+            &|x, y| {
+                ((8..14).contains(&y) && x % 7 < 4 && (6..820).contains(&x)).then_some(INK).or((y == 17).then_some(INK))
+            },
+            "fax header",
+        );
+        // A table tilted by a degree in the scan.
+        none(
+            &|x, y| {
+                let yy = y as f32 + (x as f32 - 413.0) * 0.0175;
+                ((90..740).contains(&x) && (500.0..700.0).contains(&yy) && (yy as usize) % 40 == 20).then_some(INK)
+            },
+            "tilted table",
+        );
+        // A soft dark shadow along the left and the bottom edge.
+        none(
+            &|x, y| {
+                let d = x.min(1169 - y);
+                (d < 30).then(|| {
+                    let v = (40 + d * 7) as u8;
+                    [v, v, v]
+                })
+            },
+            "shadow at the edge",
+        );
+    }
+
+    #[test]
+    fn landscape_tables_stay_and_streaks_go() {
+        let table = |x: usize, y: usize| {
+            ((58..1112).contains(&x) && (300..600).contains(&y) && y.is_multiple_of(30)).then_some(INK)
+        };
+        assert!(find_streaks(&sheet((1170, 827), 100..1070, 100..730, table)).is_empty(), "landscape table");
+        let streak = |x: usize, y: usize| table(x, y).or((y == 165).then_some([150, 150, 150]));
+        assert_eq!(
+            find_streaks(&sheet((1170, 827), 100..1070, 100..730, streak)),
+            [Streak { vertical: false, start: 165, end: 166 }]
+        );
+    }
+
+    /// Dust on the glass darkens what lies under it: ink stays ink.
+    fn dusted(mut img: Rgb, vertical: bool, at: std::ops::Range<usize>, c: [u8; 3]) -> Rgb {
+        for y in 0..img.h {
+            for x in 0..img.w {
+                if at.contains(if vertical { &x } else { &y }) {
+                    let i = (y * img.w + x) * 3;
+                    for k in 0..3 {
+                        img.px[i + k] = img.px[i + k].min(c[k]);
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn faint_and_feed_streaks_go() {
+        let clean = || letter(|_, _| None);
+        assert_eq!(
+            find_streaks(&dusted(clean(), false, 235..236, [218, 218, 218])),
+            [Streak { vertical: false, start: 235, end: 236 }],
+            "very light grey"
+        );
+        assert_eq!(
+            find_streaks(&dusted(clean(), true, 300..302, [120, 120, 120])),
+            [Streak { vertical: true, start: 300, end: 302 }],
+            "down the page, as the feeder draws it"
+        );
+        // Between two lines of a paragraph, crossing no letter.
+        assert_eq!(
+            find_streaks(&dusted(clean(), false, 250..252, [140, 140, 140])),
+            [Streak { vertical: false, start: 250, end: 252 }],
+            "between lines"
+        );
     }
 
     #[test]
