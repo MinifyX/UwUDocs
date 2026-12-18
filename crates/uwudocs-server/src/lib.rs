@@ -15,6 +15,7 @@ pub mod review;
 pub mod sealed;
 pub mod search;
 pub mod vehicles;
+pub mod view;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -228,6 +229,9 @@ fn api(state: AppState) -> Router {
             post(documents::split_document).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
         .route("/api/documents/{id}/pages/{n}", get(documents::page_picture))
+        .route("/api/documents/{id}/pdf", get(view::pdf))
+        .route("/api/documents/{id}/mail", get(view::mail))
+        .route("/api/documents/{id}/mail/{index}", get(view::attachment))
         .route(
             "/api/documents/{id}/dismiss",
             post(documents::dismiss).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
@@ -324,6 +328,8 @@ pub enum ApiError {
     NotFound,
     Conflict(&'static str),
     BadRequest(&'static str),
+    /// The file is there but cannot be shown this way, e.g. an Office file LibreOffice fails on.
+    Unprocessable(&'static str),
     Internal(anyhow::Error),
 }
 
@@ -342,6 +348,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found"),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, m),
             ApiError::Internal(e) => {
                 tracing::error!("{e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error")

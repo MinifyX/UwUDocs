@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 regex = "1.13"
 anyhow.workspace = true
+# Inline pictures of mails as data: URLs for the viewer.
+base64 = "0.22"
 getrandom = "0.4"
 # Text of filed mails (.eml), e.g. from UwUMail.
 mail-parser = "0.11"
