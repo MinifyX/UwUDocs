@@ -1,0 +1,18 @@
+import { describe, expect, it } from "vitest";
+import { viewKind } from "./kind";
+
+const k = (content_type: string, filename = "x.bin") => viewKind({ content_type, filename });
+
+describe("viewKind", () => {
+  it("reads the type first, then the name", () => {
+    expect(k("application/pdf")).toBe("pdf");
+    expect(k("image/heic")).toBe("image");
+    expect(k("message/rfc822")).toBe("mail");
+    expect(k("application/octet-stream", "Brief.EML")).toBe("mail");
+    expect(k("application/vnd.openxmlformats-officedocument.wordprocessingml.document")).toBe("office");
+    expect(k("application/octet-stream", "angebot.docx")).toBe("office");
+    expect(k("text/csv")).toBe("office");
+    expect(k("text/plain; charset=utf-8")).toBe("text");
+    expect(k("application/zip", "a.zip")).toBe("other");
+  });
+});

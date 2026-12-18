@@ -81,7 +81,7 @@ export function DocumentPanel({
         if (!live) return;
         // A blob URL has this page's origin: only types the browser shows without running anything.
         url = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: inline ? doc.content_type : "application/octet-stream" }));
-        setFile({ url, text: doc.content_type === "text/plain" ? new TextDecoder().decode(bytes) : undefined });
+        setFile({ url, bytes });
       })
       .catch(fail);
     // The decrypted copy goes away with the panel.

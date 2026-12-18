@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import * as api from "../api";
 import { INLINE_TYPES } from "../ui";
+import { viewKind } from "./kind";
 
-/** Whether the browser gets pictures of its pages: PDFs (rendered by the server) and the photos it shows itself. */
-export const pictured = (d: { content_type: string }) =>
-  d.content_type === "application/pdf" || (d.content_type.startsWith("image/") && INLINE_TYPES.includes(d.content_type));
+/** Whether the browser gets pictures of its pages: PDFs and office files (rendered by the server) and the photos it shows itself. */
+export const pictured = (d: { content_type: string; filename: string }) =>
+  ["pdf", "office"].includes(viewKind(d)) || (d.content_type.startsWith("image/") && INLINE_TYPES.includes(d.content_type));
 
 /** Pictures of these pages of a PDF, loaded one after the other (each is a decrypt and a render on the server);
  * `large` at reading size. A photo (`type` image/…) is its own one page. A page that has none is `""`. */

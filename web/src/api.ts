@@ -320,6 +320,24 @@ export const intakeStatus = () => json<{ connections: number }>("GET", "/api/int
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
+/** An office file turned into a PDF by the server (cached there); 422 when it cannot be turned. */
+export const officePdf = (id: string) => call("GET", `/api/documents/${id}/pdf`);
+
+export interface Mail {
+  subject: string | null;
+  from: string | null;
+  to: string[];
+  cc: string[];
+  /** RFC 3339. */
+  date: string | null;
+  /** Inline cid: pictures already data: URLs; not cleaned, so only ever shown in a sandboxed frame. */
+  html: string | null;
+  text: string | null;
+  attachments: { index: number; name: string | null; content_type: string; size: number }[];
+}
+/** A mail document read apart. */
+export const mail = (id: string) => json<Mail>("GET", `/api/documents/${id}/mail`);
+export const mailAttachment = (id: string, index: number) => call("GET", `/api/documents/${id}/mail/${index}`);
 
 const jsonBody = (body: unknown) => new TextEncoder().encode(JSON.stringify(body));
 

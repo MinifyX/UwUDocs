@@ -1,6 +1,8 @@
 /// <reference types="vitest/config" />
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 
@@ -19,6 +21,26 @@ const mockApi = (): Plugin => ({
   },
 });
 
+/** pdf.js loads CMaps, the standard fonts and its wasm decoders by file name from a folder: served
+ * from the package in dev and copied into dist/pdfjs/ in a build, never from a CDN. */
+const PDFJS = dirname(fileURLToPath(import.meta.resolve("pdfjs-dist/package.json")));
+const PDFJS_DIRS = ["cmaps", "standard_fonts", "wasm", "iccs"];
+const pdfjsAssets = (): Plugin => ({
+  name: "uwudocs-pdfjs-assets",
+  configureServer(server) {
+    server.middlewares.use("/pdfjs/", (req, res, next) => {
+      const [dir, file] = (req.url ?? "").split("?")[0]!.split("/").filter(Boolean);
+      if (!dir || !file || !PDFJS_DIRS.includes(dir) || !readdirSync(join(PDFJS, dir)).includes(file)) return next();
+      res.end(readFileSync(join(PDFJS, dir, file)));
+    });
+  },
+  generateBundle() {
+    for (const dir of PDFJS_DIRS)
+      for (const file of readdirSync(join(PDFJS, dir)).filter((f) => !f.startsWith("quickjs")))
+        this.emitFile({ type: "asset", fileName: `pdfjs/${dir}/${file}`, source: readFileSync(join(PDFJS, dir, file)) });
+  },
+});
+
 /**
  * Served by the UwUDocs server at `/`. `pnpm dev` passes `/api` to the server named in
  * UWUDOCS_DEV_SERVER (.env.local), e.g. http://127.0.0.1:8080. `pnpm dev:mock` runs without a server.
@@ -26,7 +48,7 @@ const mockApi = (): Plugin => ({
 export default defineConfig(({ mode }) => {
   const server = loadEnv(mode, process.cwd(), "").UWUDOCS_DEV_SERVER;
   return {
-    plugins: [react(), tailwindcss(), ...(mode === "mock" ? [mockApi()] : [])],
+    plugins: [react(), tailwindcss(), pdfjsAssets(), ...(mode === "mock" ? [mockApi()] : [])],
     server: { port: 1450, strictPort: true, proxy: server ? { "/api": server } : undefined },
     build: {
       target: "es2022",

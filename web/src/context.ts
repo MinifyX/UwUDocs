@@ -18,6 +18,8 @@ export interface Workspace {
   /** Something changed on the server: load again. `gone`: this document is no longer there. */
   changed: (gone?: string) => void;
   fail: (e: unknown) => void;
+  /** What is in the search box now (read when needed, so typing does not render everything again). */
+  query: () => string;
   connectImmich: () => void;
   editAreas: () => void;
 }
