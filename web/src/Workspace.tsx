@@ -24,6 +24,7 @@ import {
   markItems,
   rowMark,
   today,
+  withMains,
   type Deadline,
 } from "./model";
 import { message, saveBlob, toasts } from "./ui";
@@ -67,6 +68,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const [hits, setHits] = useState<api.Doc[] | null>(null);
   const [areas, setAreas] = useState<api.Area[]>([]);
   const [immich, setImmich] = useState<api.Immich | null>(null);
+  const [intake, setIntake] = useState<number | null>(null);
+  const [suggestions, setSuggestions] = useState<api.Suggestion[]>([]);
   // Kept apart from the list, so a search that leaves it out does not close it.
   const [open, setOpen] = useState<{ doc: api.Doc; edit: boolean } | null>(null);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
@@ -98,10 +101,14 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     return api
       .documents("")
       .then((d) => {
-        if (id === allId.current) setAll(d);
+        if (id === allId.current) setAll(withMains(d));
       })
       .catch(fail);
   }, [fail]);
+  // Photos from Immich or the NAS that look like papers. A server without importers answers 404: none.
+  const loadSuggestions = useCallback(() => {
+    api.suggestions().then(setSuggestions, () => setSuggestions([]));
+  }, []);
   const loadHits = useCallback(() => {
     const id = ++loadId.current;
     if (!query.trim()) return setHits(null);
@@ -116,10 +123,12 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     reload.current = () => {
       loadAll();
       loadHits();
+      loadSuggestions();
     };
-  }, [loadAll, loadHits]);
+  }, [loadAll, loadHits, loadSuggestions]);
 
   useEffect(() => void loadAll(), [loadAll]);
+  useEffect(loadSuggestions, [loadSuggestions]);
   // Search as the person types, a moment after the last key.
   useEffect(() => {
     const t = setTimeout(loadHits, query ? 300 : 0);
@@ -130,6 +139,10 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     api.immich().then(setImmich).catch(fail);
   }, [fail]);
   useEffect(loadImmich, [loadImmich]);
+  const loadIntake = useCallback(() => {
+    api.intakeStatus().then((s) => setIntake(s.connections)).catch(fail);
+  }, [fail]);
+  useEffect(loadIntake, [loadIntake]);
   const loadAreas = useCallback(() => {
     api.areas().then(setAreas).catch(fail);
   }, [fail]);
@@ -243,6 +256,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     () => ({
       areas,
       immich,
+      intake,
       find,
       open: openDoc,
       split: (doc, cuts) => setSplitting({ doc, cuts }),
@@ -252,7 +266,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       connectImmich: () => setLink("immich"),
       editAreas: () => setEditAreas(true),
     }),
-    [areas, immich, find, openDoc, ack, changed, fail],
+    [areas, immich, intake, find, openDoc, ack, changed, fail],
   );
 
   // Deep link `#/d/<id>` (e.g. from UwUMail) opens that document once it is in the list.
@@ -309,14 +323,14 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     const kinds = new Map<api.Kind, number>();
     for (const d of all ?? []) kinds.set(kindOf(d), (kinds.get(kindOf(d)) ?? 0) + 1);
     return {
-      inbox: items.length,
+      inbox: items.length + suggestions.length,
       due: allDeadlines.filter((d) => d.date <= soonest).length,
       all: all?.length ?? 0,
       important: all?.filter((d) => d.important).length ?? 0,
       photos: all?.filter((d) => d.photos).length ?? 0,
       kinds,
     };
-  }, [all, items, allDeadlines, soonest]);
+  }, [all, items, suggestions, allDeadlines, soonest]);
 
   function go(v: View) {
     setView(v);
@@ -354,6 +368,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const marked = useMemo(() => markItems(items), [items]);
   const mark = (d: api.Doc) => {
     const dl = due?.get(d.id);
+    const main = d.same_purchase ? find(d.same_purchase) : undefined;
+    if (main && !dl) return { text: `gehört zu ${label(main)}`, tone: "quiet" as const };
     return dl ? { text: deadlineText(dl), tone: dl.date <= soonest ? ("warn" as const) : ("quiet" as const) } : rowMark(d, from, marked.get(d.id), done, soonest);
   };
   const title =
@@ -446,7 +462,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   let content;
   if (!all) content = <div className="grid flex-1 place-items-center"><Spinner /></div>;
   else if (page && selected) content = <div className="min-w-0 flex-1 md:overflow-y-auto">{panel}</div>;
-  else if (view === "inbox") content = <div className="min-w-0 flex-1 md:overflow-y-auto"><Inbox items={items} docs={all} /></div>;
+  else if (view === "inbox") content = <div className="min-w-0 flex-1 md:overflow-y-auto"><Inbox items={items} docs={all} suggestions={suggestions} /></div>;
   else if (view === "vehicles") content = <div className="min-w-0 flex-1 md:overflow-y-auto"><Vehicles docs={all} /></div>;
   else if (view === "trash") content = <div className="min-w-0 flex-1 md:overflow-y-auto"><Trash /></div>;
   else if (view === "more")
@@ -550,7 +566,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
         label="Bereiche der App"
         className="fixed! md:hidden"
         tabs={[
-          { id: "inbox", label: "Eingang", icon: InboxIcon, badge: items.length },
+          { id: "inbox", label: "Eingang", icon: InboxIcon, badge: items.length + suggestions.length },
           { id: "docs", label: "Ablage", icon: FileText },
           { id: "scan", label: "Scannen", icon: ScanLine },
           { id: "vehicles", label: "Autos", icon: Car },
@@ -606,8 +622,24 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
           onError={fail}
         />
       )}
-      {link === "pair" && <PairDialog onClose={() => setLink(null)} onError={fail} />}
-      {link === "revoke" && <RevokeDialog onClose={() => setLink(null)} onError={fail} />}
+      {link === "pair" && (
+        <PairDialog
+          onClose={() => {
+            setLink(null);
+            loadIntake();
+          }}
+          onError={fail}
+        />
+      )}
+      {link === "revoke" && (
+        <RevokeDialog
+          onClose={() => {
+            setLink(null);
+            loadIntake();
+          }}
+          onError={fail}
+        />
+      )}
       {link === "immich" && (
         <ImmichDialog
           current={immich}

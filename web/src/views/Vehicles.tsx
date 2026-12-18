@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import * as api from "../api";
 import { useWorkspace } from "../context";
 import { euro, isoToDe } from "../format";
-import { addDays, deadlines, KINDS, kindOf, label, subtitle, today } from "../model";
+import { addDays, countsMoney, deadlines, KINDS, kindOf, label, subtitle, today } from "../model";
 import { cars, norm, type Car } from "../vehicles";
 
 const isVin = (k: string) => norm(k).length === 17;
@@ -103,7 +103,7 @@ function CarFile({
   const byKind = new Map<string, number>();
   for (const d of inYear) {
     const c = d.fields?.total_cents;
-    if (c != null) byKind.set(KINDS[kindOf(d)], (byKind.get(KINDS[kindOf(d)]) ?? 0) + c);
+    if (c != null && countsMoney(d)) byKind.set(KINDS[kindOf(d)], (byKind.get(KINDS[kindOf(d)]) ?? 0) + c);
   }
   const total = [...byKind.values()].reduce((a, b) => a + b, 0);
   const max = Math.max(1, ...byKind.values());

@@ -8,15 +8,15 @@ use uwudocs_crypto::transport::{ResponseKey, seal_request};
 use uwudocs_server::sealed::{RequestHead, ResponseHead, frame, unframe};
 use uwudocs_server::{AppState, app};
 
-struct T {
-    app: Router,
-    code: String,
-    _dir: tempfile::TempDir,
-    data: std::path::PathBuf,
+pub(crate) struct T {
+    pub(crate) app: Router,
+    pub(crate) code: String,
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) data: std::path::PathBuf,
 }
 
 /// Stand-ins for the OCR programs: each swallows its input and prints a fixed text.
-fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
+pub(crate) fn fake_program(dir: &std::path::Path, name: &str, output: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{output}'\n")).unwrap();
@@ -49,7 +49,7 @@ fn setup_with(layer: &str) -> T {
 }
 
 /// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
-async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+pub(crate) async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
     let (wire, rk) = seal(t, req).await;
     let res = t.app.clone().oneshot(Request::post("/api/sealed").body(Body::from(wire)).unwrap()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK, "sealed door");
@@ -77,18 +77,18 @@ async fn seal(t: &T, req: Request<Body>) -> (Vec<u8>, ResponseKey) {
     seal_request(&pk, &frame(&serde_json::to_vec(&head).unwrap(), &body)).unwrap()
 }
 
-async fn post_json(t: &T, path: &str, body: Value) -> (StatusCode, Value) {
+pub(crate) async fn post_json(t: &T, path: &str, body: Value) -> (StatusCode, Value) {
     let req =
         Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
     let (s, b) = call(t, req).await;
     (s, serde_json::from_slice(&b).unwrap())
 }
 
-fn authed(method: &str, path: &str, token: &str) -> axum::http::request::Builder {
+pub(crate) fn authed(method: &str, path: &str, token: &str) -> axum::http::request::Builder {
     Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}"))
 }
 
-const PW: &str = "correct horse battery";
+pub(crate) const PW: &str = "correct horse battery";
 
 #[tokio::test]
 async fn upload_is_encrypted_on_disk_and_comes_back() {
@@ -451,7 +451,7 @@ async fn guessing_from_one_address_does_not_lock_out_the_owner() {
     assert_eq!(login_from(&t, "203.0.113.5", PW).await, 200, "the owner elsewhere is not");
 }
 
-async fn put_json(t: &T, path: &str, token: &str, body: Value) -> StatusCode {
+pub(crate) async fn put_json(t: &T, path: &str, token: &str, body: Value) -> StatusCode {
     let req = authed("PUT", path, token).header("content-type", "application/json").body(Body::from(body.to_string()));
     call(t, req.unwrap()).await.0
 }
@@ -698,4 +698,112 @@ async fn the_list_reads_in_batches_and_misses_none() {
     let docs = list(&t, &token, "/api/documents").await;
     let ids: std::collections::HashSet<_> = docs.iter().map(|d| d["id"].as_str().unwrap().to_owned()).collect();
     assert_eq!((docs.len(), ids.len()), (70, 70));
+}
+
+#[tokio::test]
+async fn papers_of_one_purchase_count_once_and_can_be_put_together() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let bill = "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0007\nDatum: 03.11.2026\nPro-Abo November\nGesamtbetrag 12,00 €";
+    let receipt =
+        "Beispiel Software GmbH\nZahlungsbeleg\nRechnungsnummer AB12CD-0007\nBezahlt am 03.11.2026\nBetrag 12,00 €";
+    let next_month = "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0008\nDatum: 03.12.2026\nPro-Abo Dezember\nGesamtbetrag 12,00 €";
+    let mut ids = Vec::new();
+    for (name, text) in [("Rechnung.txt", bill), ("Beleg.txt", receipt), ("Dezember.txt", next_month)] {
+        let id = upload_file(&t, &token, name, "text/plain", text.as_bytes().to_vec()).await;
+        processed(&t, &token, &id).await;
+        ids.push(id);
+    }
+    let (b, r, n) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
+    let doc = |docs: &[Value], id: &str| docs.iter().find(|d| d["id"] == id).unwrap().clone();
+    // The check runs in the background: wait for it (at most 30 s).
+    let mut docs = Vec::new();
+    for _ in 0..3000 {
+        docs = list(&t, &token, "/api/documents").await;
+        if doc(&docs, r)["same_purchase"] == b {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(doc(&docs, r)["same_purchase"], b, "the receipt belongs to the bill");
+    assert_eq!(doc(&docs, b)["paid"], true);
+    assert_eq!(doc(&docs, b)["same_purchase"], Value::Null);
+    assert_eq!(doc(&docs, n)["same_purchase"], Value::Null, "next month's bill is its own purchase");
+    assert_eq!(doc(&docs, n)["paid"], false);
+
+    // "Not of this purchase": kept, and the bill is no longer paid.
+    let no = authed("POST", &format!("/api/documents/{r}/dismiss"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"what":"purchase"}"#))
+        .unwrap();
+    assert_eq!(call(&t, no).await.0, StatusCode::OK);
+    for _ in 0..3000 {
+        docs = list(&t, &token, "/api/documents").await;
+        if doc(&docs, b)["paid"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(doc(&docs, b)["paid"], false);
+    assert_eq!(doc(&docs, r)["same_purchase"], Value::Null);
+
+    // Putting a picture behind a PDF by hand; text files cannot be put together.
+    let a = upload_file(&t, &token, "Rechnung.pdf", "application/pdf", pdf(&["A", "B"])).await;
+    let jpeg = uwudocs_server::picture::Rgb { w: 4, h: 6, px: vec![200; 72] }.jpeg().unwrap();
+    let c = upload_file(&t, &token, "Beleg.jpg", "image/jpeg", jpeg).await;
+    processed(&t, &token, &a).await;
+    processed(&t, &token, &c).await;
+    let merge = |id: &str, with: &str| {
+        authed("POST", &format!("/api/documents/{id}/merge"), &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "with": with }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(call(&t, merge(&c, &c)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&t, merge(&c, b)).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&t, merge(&c, &"f".repeat(64))).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = call(&t, merge(&c, &a)).await;
+    assert_eq!(status, StatusCode::OK);
+    let both = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, file) =
+        call(&t, authed("GET", &format!("/api/documents/{both}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(lopdf::Document::load_mem(&file).unwrap().get_pages().len(), 3);
+    let trash: Vec<String> =
+        list(&t, &token, "/api/trash").await.iter().map(|d| d["id"].as_str().unwrap().to_owned()).collect();
+    assert!(trash.contains(&a) && trash.contains(&c));
+    let undo = authed("POST", &format!("/api/documents/{both}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+    let docs = list(&t, &token, "/api/documents").await;
+    assert!(docs.iter().any(|d| d["id"] == a.as_str()) && docs.iter().any(|d| d["id"] == c.as_str()));
+    // Nothing from the bin is put together.
+    let del = |id: &str| authed("DELETE", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, del(&a)).await.0, StatusCode::OK);
+    assert_eq!(call(&t, merge(&c, &a)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&t, merge(&a, &c)).await.0, StatusCode::NOT_FOUND);
+
+    // The bill goes to the bin: its receipt is no side paper of it any more.
+    let bill2 = bill.replace("AB12CD-0007", "AB12CD-0042").replace("12,00", "18,00");
+    let receipt2 = receipt.replace("AB12CD-0007", "AB12CD-0042").replace("12,00", "18,00");
+    let b2 = upload_file(&t, &token, "Rechnung2.txt", "text/plain", bill2.into_bytes()).await;
+    let r2 = upload_file(&t, &token, "Beleg2.txt", "text/plain", receipt2.into_bytes()).await;
+    processed(&t, &token, &b2).await;
+    processed(&t, &token, &r2).await;
+    let wait = |want: Value| {
+        let (t, token, r2) = (&t, &token, &r2);
+        async move {
+            for _ in 0..3000 {
+                let docs = list(t, token, "/api/documents").await;
+                if docs.iter().find(|d| d["id"] == r2.as_str()).unwrap()["same_purchase"] == want {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    assert!(wait(json!(b2)).await);
+    assert_eq!(call(&t, del(&b2)).await.0, StatusCode::OK);
+    assert!(wait(Value::Null).await, "the receipt counts again once its bill is gone");
 }

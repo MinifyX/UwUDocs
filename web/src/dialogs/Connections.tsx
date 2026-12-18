@@ -1,5 +1,5 @@
-import { Button, Dialog, Field, Hint, PasswordInput, SecretField, Spinner, TextInput } from "@uwusuite/design";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Button, Dialog, Field, Hint, PasswordInput, ProgressBar, SecretField, Spinner, TextInput, Toggle } from "@uwusuite/design";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import * as api from "../api";
 import { pairingCode } from "../format";
 import { toasts } from "../ui";
@@ -182,10 +182,93 @@ export function ImmichDialog({
         </Field>
         <Hint>
           In Immich unter Kontoeinstellungen → API-Schlüssel anlegen, mit den Rechten asset.upload, asset.update,
-          album.read, album.create und albumAsset.create.
+          album.read, album.create und albumAsset.create. Zum Übernehmen von Dokumenten aus Immich zusätzlich asset.read, asset.view,
+          asset.download und asset.delete.
         </Hint>
         {problem && <Hint tone="danger">{problem}</Hint>}
       </form>
+      {current?.connected && <Importers onError={onError} />}
     </Dialog>
+  );
+}
+
+/** Papers photographed with the phone: from Immich (switch, one search through the library) and NAS folders (status only). */
+function Importers({ onError }: { onError: (e: unknown) => void }) {
+  const [state, setState] = useState<api.Imports | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    // A server without importers answers 404: the section stays away.
+    api.imports().then(setState, () => setState(null));
+  }, []);
+  useEffect(load, [load]);
+  const scanning = !!state?.immich.scanning;
+  // While the library is searched, the progress every few seconds.
+  useEffect(() => {
+    if (!scanning) return;
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [scanning, load]);
+  if (!state) return null;
+  const im = state.immich;
+  async function run(call: () => Promise<unknown>) {
+    setBusy(true);
+    try {
+      await call();
+      load();
+    } catch (e) {
+      onError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section aria-labelledby="imports-h" className="mt-6 flex flex-col gap-3 border-t border-hairline pt-5">
+      <h3 id="imports-h" className="font-bold">
+        Dokumente aus Fotos
+      </h3>
+      <Toggle
+        label="Dokumente aus Immich übernehmen"
+        description="Klar erkannte Dokumente werden übernommen (das Foto kommt in den Immich-Papierkorb), unsichere erscheinen im Eingang als Vorschlag."
+        checked={im.enabled}
+        disabled={busy}
+        onChange={(on) => void run(() => api.setImmichImport(on))}
+      />
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <Button size="sm" busy={busy} disabled={scanning || !im.enabled} onClick={() => void run(api.scanImmichLibrary)}>
+            Ganze Bibliothek einmal durchsuchen
+          </Button>
+          {/* Live only for the result: the progress bar carries the counting while it runs. */}
+          <span role={scanning ? undefined : "status"} className="text-meta text-muted">
+            {scanning
+              ? `Durchsucht: ${im.checked}${im.total != null ? ` von ${im.total}` : ""} Fotos, ${im.imported} gefunden`
+              : im.checked
+                ? `${im.checked} Fotos durchsucht, ${im.imported} übernommen`
+                : ""}
+          </span>
+        </div>
+        {scanning && <ProgressBar share={im.total ? im.checked / im.total : null} label="Bibliothek durchsuchen" />}
+        {im.last_error && <Hint tone="danger">{im.last_error}</Hint>}
+      </div>
+      <Hint>Übernommene Fotos wandern in Immich in den Papierkorb, dort holst du sie 30 Tage lang zurück.</Hint>
+      {state.folders.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <h4 className="text-caption font-bold tracking-wide text-muted uppercase">NAS-Ordner</h4>
+          <ul className="flex flex-col gap-1 text-meta">
+            {state.folders.map((f) => (
+              <li key={f.path} className="flex flex-wrap items-center gap-x-2">
+                <span aria-hidden="true" className={`size-2 rounded-full ${f.last_error ? "bg-danger" : "bg-success"}`} />
+                <code className="break-all">{f.path}</code>
+                <span className="text-muted">
+                  · {f.checked} geprüft, {f.imported} übernommen
+                  {f.last_error && ` · Fehler: ${f.last_error}`}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-meta text-muted">Welche Ordner das sind, legt die Server-Umgebung fest.</p>
+        </div>
+      )}
+    </section>
   );
 }

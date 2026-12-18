@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod contract;
 pub mod pages;
+pub mod purchase;
 mod vehicle;
 
 pub use contract::important;
@@ -310,7 +311,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -692,9 +693,25 @@ static COMPANY: LazyLock<Regex> = LazyLock::new(|| {
 /// place followed by its name ("Finanzamt Musterstadt", "Praxis Dr. Muster").
 static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i:\b(Deutsche Rentenversicherung(?:[ \t]+[\p{Lu}][\w-]*)?|Bundeszentralamt für Steuern|Agentur für Arbeit|Industrie- und Handelskammer|Handwerkskammer|Knappschaft|Techniker Krankenkasse|Sparkasse(?:[ \t]+[\p{Lu}][\w-]*){0,2})\b)|\b((?:\p{Lu}[\w.]*-)+(?:Gymnasium|Realschule|Gesamtschule|Grundschule|Klinik|Klinikum|Krankenhaus))\b|\b((?i:Finanzamt|Volksbank|Raiffeisenbank|Krankenkasse|Jobcenter|Stadtverwaltung|Landratsamt|Zahnarztpraxis|Arztpraxis|Praxis|Klinik|Krankenhaus|Gymnasium|Berufskolleg|Realschule|Gesamtschule|Universität|Hochschule|Amtsgericht)(?:[ \t]+(?:(?:am|im|an der|zum|zur|für)[ \t]+)?(?:Dr\.[ \t]+(?:med\.[ \t]+)?)?[\p{Lu}][\w.-]*){1,3})",
+        r"(?i:\b(Deutsche Rentenversicherung(?:[ \t]+[\p{Lu}][\w-]*)?|Bundeszentralamt für Steuern|Agentur für Arbeit|Industrie- und Handelskammer|Handwerkskammer|Knappschaft|Techniker Krankenkasse|Sparkasse(?:[ \t]+[\p{Lu}][\w-]*){0,2}|(?:Privat|Zahn)?ärztliche[ \t]+(?:Verrechnungsstelle|Abrechnungsstelle)(?:[ \t]+[\p{Lu}][\w-]*)?)\b)|\b((?:\p{Lu}[\w.]*-)+(?:Gymnasium|Realschule|Gesamtschule|Grundschule|Klinik|Klinikum|Krankenhaus))\b|\b((?i:Finanzamt|Volksbank|Raiffeisenbank|Krankenkasse|Jobcenter|Stadtverwaltung|Landratsamt|Zahnarztpraxis|Arztpraxis|Praxis|Klinik|Krankenhaus|Gymnasium|Berufskolleg|Realschule|Gesamtschule|Universität|Hochschule|Amtsgericht)(?:[ \t]+(?:(?:am|im|an der|zum|zur|für)[ \t]+)?(?:Dr\.[ \t]+(?:med\.[ \t]+)?)?[\p{Lu}][\w.-]*){1,3})",
     )
 });
+/// A shop run by a person: "Muster Büroservice - Erika Muster".
+static SHOP_OF_PERSON: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"^(\p{Lu}[\p{L}.&'+]*(?:[ \t]+\p{L}[\p{L}.&'+]*){1,4})[ \t]+[-–][ \t]+(\p{Lu}\p{Ll}+(?:[ \t]+\p{Lu}\p{Ll}+){1,2})$",
+    )
+});
+/// A printed mail's "Von: Name <adresse>": the name.
+static MAIL_FROM_NAME: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?im)^\s*(?:von|from)\s*:\s*"?([^"<>@\n]*\p{L}[^"<>@\n]*?)"?\s*(?:<|\[|$)"#));
+static NO_REPLY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(no-?reply|do-?not-?reply|mailer|notification|benachrichtigung)"));
+/// Small words before a company name that are not part of it ("an Beispiel GmbH").
+const NOT_A_NAME: &[&str] = &[
+    "an", "am", "auf", "bei", "beim", "das", "der", "des", "die", "durch", "für", "im", "in", "mit", "oder", "und",
+    "von", "vom", "zum", "zur", "über", "and", "by", "for", "from", "of", "the", "to", "via", "bitte", "sowie",
+];
 static MAIL_FROM: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?im)^\s*(?:from|von|absender)\s*:.*?@([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})"));
 /// Lines read for the letterhead.
@@ -704,6 +721,13 @@ const SENDER_LINES: usize = 60;
 /// lines read together, for names broken over lines); else the domain of a mail's sender. None
 /// rather than a guess: a wrong sender is worse than none.
 fn sender(text: &str) -> Option<String> {
+    if purchase::is_mail(text)
+        && let Some(name) = MAIL_FROM_NAME.captures(text).map(|c| c[1].trim().to_owned())
+        && name.chars().filter(|c| c.is_alphabetic()).count() >= 2
+        && !NO_REPLY.is_match(&name)
+    {
+        return Some(name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
+    }
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(SENDER_LINES).collect();
     let tidy = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
     // Letterheads put address parts after a separator: "Beispiel GmbH · Straße 1 · 12345 Ort".
@@ -722,10 +746,19 @@ fn sender(text: &str) -> Option<String> {
                 .captures(part)
                 .map(|c| {
                     // "RECHNUNG. Beispiel GmbH": a heading run into the name.
-                    let name = c[1]
+                    let mut name = c[1]
                         .split_whitespace()
                         .skip_while(|w| w.len() > 3 && w.ends_with(['.', ':']))
                         .collect::<Vec<_>>();
+                    // A name written small ("mediserv Bank GmbH") that begins the part.
+                    let before = part[..c.get(1).map_or(0, |m| m.start())].trim_end();
+                    if before.chars().count() >= 3
+                        && before.chars().all(|ch| ch.is_lowercase())
+                        && !NOT_A_NAME.contains(&before)
+                        && name.len() == c[1].split_whitespace().count()
+                    {
+                        name.insert(0, before);
+                    }
                     tidy(&format!("{} {}", name.join(" "), &c[2]))
                 })
                 .or_else(|| {
@@ -747,7 +780,12 @@ fn sender(text: &str) -> Option<String> {
             return Some(found);
         }
     }
-    MAIL_FROM.captures(text).map(|c| c[1].to_lowercase())
+    lines
+        .iter()
+        .take(15)
+        .flat_map(|l| parts(l))
+        .find_map(|p| SHOP_OF_PERSON.is_match(&p).then(|| tidy(&p)).filter(|_| !DOC_NOUN.is_match(&p)))
+        .or_else(|| MAIL_FROM.captures(text).map(|c| c[1].to_lowercase()))
 }
 
 /// Whether `s` is a real calendar date written YYYY-MM-DD.
@@ -1034,6 +1072,24 @@ IBAN DE89 3704 0044 0532 0130 00";
             Some("payouts.example.com")
         );
         assert_eq!(sender("Jahreszeugnis\nNoten"), None);
+        // A name written small, but not a small word in front of the name.
+        assert_eq!(sender("musterpay Bank GmbH, 12345 Musterstadt\nRechnung").as_deref(), Some("musterpay Bank GmbH"));
+        assert_eq!(sender("Bitte zahlen an\nan Beispiel GmbH").as_deref(), Some("Beispiel GmbH"));
+        // A shop run by a person, next to the recipient column.
+        assert_eq!(
+            sender("Rechnung\nRechnungsnummer 1234-5678\nMuster Büroservice - Erika Muster      Rechnungsempfänger\nMax Muster")
+                .as_deref(),
+            Some("Muster Büroservice - Erika Muster")
+        );
+        // A printed mail: the name in "Von:", not the address.
+        let mail = "Betreff: Ihre Rechnung\nVon: \"Beispiel Shop\" <rechnung@example.com>\nGesendet: 03.11.2026\nAn: erika@example.org\nMuster Handel AG";
+        assert_eq!(sender(mail).as_deref(), Some("Beispiel Shop"));
+        let robot = "Betreff: Ihre Rechnung\nVon: no-reply <no-reply@shop.example.com>\nGesendet: 03.11.2026\nAn: erika@example.org\nMuster Handel AG";
+        assert_eq!(sender(robot).as_deref(), Some("Muster Handel AG"));
+        assert_eq!(
+            sender("Privatärztliche Verrechnungsstelle Musterland\nRechnung").as_deref(),
+            Some("Privatärztliche Verrechnungsstelle Musterland")
+        );
     }
 
     #[test]

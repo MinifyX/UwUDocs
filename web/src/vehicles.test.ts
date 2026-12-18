@@ -37,4 +37,15 @@ describe("cars", () => {
     ]);
     expect(upcoming(docs, "2026-12-17").map((d) => d.id)).toEqual(["b"]);
   });
+
+  it("counts side papers of a purchase and copies never, paid bills are not upcoming", () => {
+    const docs = [
+      doc("bill", { date: "2026-03-01", total_cents: 100, due: "2027-01-31" }),
+      { ...doc("receipt", { date: "2026-03-02", total_cents: 100, due: "2027-01-31" }), same_purchase: "bill" },
+      { ...doc("copy", { date: "2026-03-01", total_cents: 100, due: "2027-01-31" }), duplicate_of: "bill" },
+      { ...doc("paid", { date: "2026-04-01", total_cents: 30, due: "2027-02-28" }), paid: true },
+    ];
+    expect(costs(docs)).toEqual([[2026, 130]]);
+    expect(upcoming(docs, "2026-12-17").map((d) => d.id)).toEqual(["bill"]);
+  });
 });

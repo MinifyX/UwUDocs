@@ -1,15 +1,19 @@
-import { Button, EmptyState } from "@uwusuite/design";
+import { Button, Dialog, EmptyState, Tag } from "@uwusuite/design";
 import { useEffect, useRef, useState } from "react";
-import type * as api from "../api";
+import * as api from "../api";
 import { useWorkspace } from "../context";
-import { usePagePictures } from "../document/pages";
+import { PageViewer, cutWhy } from "../document/PageViewer";
+import { range, usePagePictures } from "../document/pages";
+import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
+import { toasts } from "../ui";
 import { FactChips, ITEM_BADGE, ItemActions, partRanges, useItemText } from "./items";
 
 /** Everything that wants a look, at one place, each with its action and a way to tick it off. */
-export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) {
+export function Inbox({ items, docs, suggestions }: { items: InboxItem[]; docs: api.Doc[]; suggestions: api.Suggestion[] }) {
   const w = useWorkspace();
   const fresh = items.filter((i) => i.kind === "new");
+  const open = items.length + suggestions.length;
   const newCount = new Set(items.filter((i) => i.kind === "new" || i.kind === "check").map((i) => i.doc.id)).size;
   // A ticked-off card takes its focused button with it: on to the card now in its place, or the heading.
   const heading = useRef<HTMLHeadingElement>(null);
@@ -31,11 +35,11 @@ export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) 
               Eingang
             </h1>
             <p className="text-muted">
-              {items.length === 0
+              {open === 0
                 ? "Nichts offen."
                 : newCount
                   ? `${newCount} ${newCount === 1 ? "neues Dokument" : "neue Dokumente"}. UwUDocs hat vorsortiert, du schaust nur noch drüber.`
-                  : `${items.length} ${items.length === 1 ? "Sache" : "Sachen"} zum Abhaken.`}
+                  : `${open} ${open === 1 ? "Sache" : "Sachen"} zum Abhaken.`}
             </p>
           </div>
           {fresh.length > 0 && (
@@ -44,7 +48,7 @@ export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) 
             </Button>
           )}
         </div>
-        {items.length === 0 ? (
+        {open === 0 ? (
           <EmptyState title="Alles abgehakt" body="Neue Dokumente und Fragen landen hier." />
         ) : (
           <ul
@@ -52,12 +56,20 @@ export function Inbox({ items, docs }: { items: InboxItem[]; docs: api.Doc[] }) 
             className="flex flex-col gap-3"
             aria-label="Offen"
             onFocus={(e) => {
-              const li = (e.target as HTMLElement).closest("ul > li");
-              focusedAt.current = li ? [...e.currentTarget.children].indexOf(li) : null;
+              // The list's own entry, not one of a list inside a card.
+              const at = [...e.currentTarget.children].findIndex((c) => c.contains(e.target as Node));
+              focusedAt.current = at >= 0 ? at : null;
             }}
           >
             {items.map((i) => (
-              <li key={i.key}>{i.kind === "split" ? <SplitCard item={i} /> : <ItemCard item={i} />}</li>
+              <li key={i.key}>
+                {i.kind === "split" ? <SplitCard item={i} /> : i.kind === "purchase" ? <PurchaseCard item={i} /> : <ItemCard item={i} />}
+              </li>
+            ))}
+            {suggestions.map((s) => (
+              <li key={s.id}>
+                <SuggestionCard s={s} />
+              </li>
             ))}
           </ul>
         )}
@@ -83,6 +95,12 @@ function Badge({ item }: { item: InboxItem }) {
 function ItemCard({ item }: { item: InboxItem }) {
   const w = useWorkspace();
   const text = useItemText(item);
+  // Copy or continuation: both shown, to decide without leaving the inbox.
+  const merge = item.kind === "merge";
+  const otherId = merge ? item.doc.merge_with : item.kind === "duplicate" ? item.doc.duplicate_of : undefined;
+  const original = otherId ? w.find(otherId) : undefined;
+  const names = merge ? ["Vorher", "Geht weiter"] : ["Original", "Diese Kopie"];
+  const [compare, setCompare] = useState(false);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -100,18 +118,66 @@ function ItemCard({ item }: { item: InboxItem }) {
       </div>
       <p className="text-muted">{text}</p>
       {(item.kind === "new" || item.kind === "check") && <FactChips doc={item.doc} />}
-      <ItemActions item={item} />
+      {original && (
+        <ul className="flex flex-wrap gap-3" aria-label={merge ? "Beide Teile" : "Beide Fassungen"}>
+          {[
+            [original, names[0]],
+            [item.doc, names[1]],
+          ].map(([d, what]) => (
+            <li key={(d as api.Doc).id} className="flex flex-col gap-1">
+              <Thumb doc={d as api.Doc} page={1} onOpen={() => setCompare(true)} />
+              <span className="text-caption text-muted">{what as string}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {original && (
+          <Button size="sm" onClick={() => setCompare(true)}>
+            Nebeneinander ansehen
+          </Button>
+        )}
+        <ItemActions item={item} />
+      </div>
+      {compare && original && (
+        <PageViewer
+          title={merge ? "Beide Teile ansehen" : "Original und Kopie vergleichen"}
+          docs={[original, item.doc]}
+          footer={<ItemActions item={item} onDone={() => setCompare(false)} />}
+          onClose={() => setCompare(false)}
+        />
+      )}
     </article>
   );
 }
 
-/** "Ein Scan, zwei Dokumente": the first page of each part, side by side. */
+/** A page picture big enough to recognise the paper; a click opens it at reading size. */
+function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number; onOpen: () => void; size?: "md" | "lg" }) {
+  const pics = usePagePictures(doc.id, [page], false, doc.content_type);
+  const box = size === "lg" ? "h-44 w-31 sm:h-52 sm:w-37" : "h-36 w-26";
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Seite ${page} von „${label(doc)}“ groß ansehen`}
+      className={`${box} shrink-0 overflow-hidden rounded-md border border-hairline bg-white shadow-sm transition hover:border-accent hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid`}
+    >
+      {pics[page] ? <img src={pics[page]} alt="" className="size-full object-cover object-top" /> : <span className="block size-full bg-elevated" />}
+    </button>
+  );
+}
+
+/** Pages per part shown in the card; the viewer has them all. */
+const SHOWN = 3;
+
+/** "Ein Scan, zwei Dokumente": the first pages of each part, big enough to see what they are. */
 function SplitCard({ item }: { item: InboxItem }) {
   const d = item.doc;
   const cuts = d.split_at ?? [];
   const starts = [1, ...cuts];
-  const pics = usePagePictures(d.id, starts);
   const ranges = partRanges(d.pages, cuts);
+  const [viewAt, setViewAt] = useState<number | null>(null);
+  const why = cuts.map((at) => [at, cutWhy(d, at)] as const).filter(([, r]) => r.length);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -123,23 +189,227 @@ function SplitCard({ item }: { item: InboxItem }) {
           {label(d)} · {d.pages} Seiten
         </span>
       </div>
-      <ol className="flex flex-wrap items-stretch gap-3" aria-label="Teile">
-        {starts.map((p, i) => (
-          <li key={p} className="flex min-w-40 flex-1 items-center gap-3 rounded-xl bg-elevated p-3">
-            {pics[p] ? (
-              <img src={pics[p]} alt="" className="h-14 w-10 shrink-0 rounded-sm border border-hairline bg-surface object-cover" />
-            ) : (
-              <span aria-hidden="true" className="h-14 w-10 shrink-0 rounded-sm border border-hairline bg-surface" />
-            )}
-            <span className="flex min-w-0 flex-col">
-              <span className="text-caption text-muted">Teil {i + 1}</span>
-              <b>Seite {ranges[i]}</b>
-            </span>
+      <ol className="uwu-scroller flex items-stretch gap-3 max-sm:-mx-4 max-sm:overflow-x-auto max-sm:px-4 max-sm:pb-1 sm:flex-wrap" aria-label="Teile">
+        {starts.map((p, i) => {
+          const end = (starts[i + 1] ?? d.pages + 1) - 1;
+          const pages = range(end - p + 1).map((k) => p + k - 1);
+          return (
+            <li key={p} className="flex shrink-0 flex-col gap-2 rounded-xl bg-elevated p-3">
+              <span className="flex items-baseline gap-2">
+                <b className="text-pink-ink">Teil {i + 1}</b>
+                <span className="text-meta text-muted">Seite {ranges[i]}</span>
+              </span>
+              <span className="flex gap-2">
+                {pages.slice(0, SHOWN).map((n) => (
+                  <Thumb key={n} doc={d} page={n} onOpen={() => setViewAt(n)} />
+                ))}
+                {pages.length > SHOWN && (
+                  <button
+                    type="button"
+                    onClick={() => setViewAt(pages[SHOWN]!)}
+                    className="grid h-36 w-16 place-items-center rounded-md border border-dashed border-line text-meta text-muted hover:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
+                  >
+                    +{pages.length - SHOWN}
+                    <span className="sr-only"> weitere Seiten ansehen</span>
+                  </button>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+      {why.length ? (
+        <div className="text-meta">
+          <p className="font-semibold">Warum:</p>
+          <ul className="mt-0.5 flex flex-col gap-0.5 text-muted">
+            {why.map(([at, reasons]) => (
+              <li key={at}>
+                Ab Seite {at}: {reasons.join(", ")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="text-meta text-muted">Warum: anderer Absender, anderes Datum oder „Seite 1 von …“ beginnt neu.</p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" onClick={() => setViewAt(1)}>
+          Seiten groß ansehen
+        </Button>
+        <ItemActions item={item} />
+      </div>
+      {viewAt !== null && (
+        <PageViewer
+          title={`Ein Scan, ${cuts.length + 1} Dokumente`}
+          docs={[d]}
+          start={viewAt}
+          cuts={cuts}
+          footer={<ItemActions item={item} onDone={() => setViewAt(null)} />}
+          onClose={() => setViewAt(null)}
+        />
+      )}
+    </article>
+  );
+}
+
+/** Bill, payment receipt, order mail …: the papers of one purchase, side by side. */
+function PurchaseCard({ item }: { item: InboxItem }) {
+  const w = useWorkspace();
+  const [viewing, setViewing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const all = [item.doc, ...(item.others ?? [])];
+  const text = useItemText(item);
+  async function notPart(d: api.Doc) {
+    setBusy(true);
+    try {
+      await api.dismiss(d.id, "purchase");
+      toasts.show("Gemerkt: gehört nicht dazu.", { tone: "success" });
+      w.changed();
+    } catch (e) {
+      w.fail(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <article className={CARD} aria-labelledby={`in-${item.key}`}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <Badge item={item} />
+        <h2 id={`in-${item.key}`} className="min-w-0 flex-1 text-section font-bold">
+          Gehört zum selben Kauf
+        </h2>
+      </div>
+      <p className="text-muted">{text}</p>
+      <ul className="flex flex-col gap-2" aria-label="Belege">
+        {all.map((d, i) => (
+          <li key={d.id} className="flex items-center gap-3 rounded-xl bg-elevated p-2.5">
+            <Thumb doc={d} page={1} onOpen={() => setViewing(true)} />
+            <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+              {i === 0 && <Tag tone="success">Betrag zählt hier</Tag>}
+              <button
+                type="button"
+                onClick={() => w.open(d)}
+                className="min-h-11 max-w-full truncate text-left font-semibold sm:min-h-0 hover:text-pink-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
+              >
+                {label(d)}
+              </button>
+              <span className="text-meta text-muted">
+                {[subtitle(d), d.fields?.total_cents != null ? euro(d.fields.total_cents) : null].filter(Boolean).join(" · ")}
+              </span>
+              {i > 0 && all.length > 2 && (
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void notPart(d)} className="-ml-2">
+                  Gehört nicht dazu
+                </Button>
+              )}
+            </div>
           </li>
         ))}
-      </ol>
-      <p className="text-meta text-muted">Warum: anderer Absender, anderes Datum oder „Seite 1 von …“ beginnt neu.</p>
-      <ItemActions item={item} />
+      </ul>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" onClick={() => setViewing(true)}>
+          Nebeneinander ansehen
+        </Button>
+        <ItemActions item={item} />
+      </div>
+      {viewing && (
+        <PageViewer
+          title="Belege desselben Kaufs"
+          docs={all}
+          footer={<ItemActions item={item} onDone={() => setViewing(false)} />}
+          onClose={() => setViewing(false)}
+        />
+      )}
+    </article>
+  );
+}
+
+/** A photo from Immich or the NAS that looks like a paper: take it as a document or not. */
+function SuggestionCard({ s }: { s: api.Suggestion }) {
+  const w = useWorkspace();
+  const [pic, setPic] = useState("");
+  const [big, setBig] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let url = "";
+    let live = true;
+    api
+      .suggestionPicture(s.id)
+      .then((u) => (live ? setPic((url = u)) : URL.revokeObjectURL(u)))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [s.id]);
+  const from = s.source === "immich" ? "Immich" : "dem NAS-Ordner";
+  async function act(accept: boolean) {
+    setBusy(true);
+    try {
+      if (accept) await api.acceptSuggestion(s.id);
+      else await api.rejectSuggestion(s.id);
+      toasts.show(accept ? "Als Dokument übernommen. Es wird jetzt gelesen." : "Gemerkt: kein Dokument.", { tone: "success" });
+      w.changed();
+    } catch (e) {
+      w.fail(e);
+      setBusy(false);
+    }
+  }
+  const alt = `Foto aus ${from}${s.taken_at ? ` vom ${isoToDe(s.taken_at.slice(0, 10))}` : ""}`;
+  return (
+    <article className={CARD} aria-labelledby={`sug-${s.id}`}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="shrink-0 rounded-full bg-pink-tint px-2.5 py-0.5 text-caption font-bold text-pink-ink">Vorschlag</span>
+        <h2 id={`sug-${s.id}`} className="min-w-0 flex-1 text-section font-bold">
+          Aus {from} übernehmen?
+        </h2>
+        {s.taken_at && <span className="text-meta text-muted max-sm:basis-full">Aufgenommen {isoToDe(s.taken_at.slice(0, 10))}</span>}
+      </div>
+      <div className="flex flex-wrap items-start gap-4">
+        <button
+          type="button"
+          onClick={() => setBig(true)}
+          aria-label={`${alt} groß ansehen`}
+          className="h-56 w-full max-w-60 shrink-0 overflow-hidden rounded-xl border border-hairline bg-elevated hover:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid sm:w-44"
+        >
+          {pic && <img src={pic} alt="" className="size-full object-cover" />}
+        </button>
+        <div className="flex min-w-56 flex-1 flex-col gap-3">
+          <p className="text-muted">{s.reason}</p>
+          <p className="text-meta text-muted">
+            {s.source === "immich" ? "Übernommen wandert das Foto in Immich in den Papierkorb." : "Übernommen wandert die Datei im NAS-Ordner nach #recycle."}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(true)}>
+              Übernehmen
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(false)}>
+              Kein Dokument
+            </Button>
+          </div>
+        </div>
+      </div>
+      <Dialog
+        open={big}
+        onClose={() => setBig(false)}
+        title={`Aus ${from} übernehmen?`}
+        width="viewer"
+        className="max-sm:m-0 max-sm:h-dvh max-sm:max-h-none max-sm:w-screen max-sm:max-w-none max-sm:rounded-none"
+        footer={
+          // data-secondary: opening starts on the dialog, an Enter right away decides nothing.
+          <div data-secondary className="flex w-full flex-wrap justify-end gap-2">
+            <Button variant="ghost" disabled={busy} onClick={() => void act(false)}>
+              Kein Dokument
+            </Button>
+            <Button variant="primary" disabled={busy} onClick={() => void act(true)}>
+              Übernehmen
+            </Button>
+          </div>
+        }
+      >
+        <div className="grid h-full min-h-0 place-items-center overflow-auto p-3">
+          {pic && <img src={pic} alt={alt} className="max-h-full max-w-full rounded-md object-contain" />}
+        </div>
+      </Dialog>
     </article>
   );
 }

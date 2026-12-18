@@ -29,6 +29,20 @@ sperren alle aus. Ein ungültiger Wert verhindert den Start.
 Steht vor Caddy noch ein Proxy (z. B. Cloudflare), setzt `header_up X-Forwarded-For {client_ip}` im
 `reverse_proxy`-Block die echte Adresse, die Caddy selbst ermittelt hat.
 
+## Import aus Immich und NAS-Ordnern
+
+Unter „Verbindungen“ sucht UwUDocs in Immich nach Fotos und Bildschirmfotos von Papieren (Smart-Suche
+plus Dateinamen) und liest nur diese. Sichere werden Dokumente, das Foto kommt in den Immich-Papierkorb;
+unsichere warten als Vorschlag im Eingang. Das läuft nur, solange du angemeldet bist (beim Anmelden
+und alle 15 Minuten), die ganze Bibliothek auf Knopfdruck. Der API-Schlüssel braucht dafür zusätzlich
+`asset.read`, `asset.view`, `asset.download` und `asset.delete` (Immich ab 1.106).
+
+NAS-Ordner kommen über `UWUDOCS_IMPORT_FOLDERS` dazu: Pfade im Container, mit `:` getrennt,
+`konto=/pfad` für ein bestimmtes Konto (ohne Namen gehört der Ordner dem ersten Konto). Gelesen werden
+JPEG und PNG in allen Unterordnern außer `@eaDir`, `#recycle` und Punktordnern; Links werden nicht
+verfolgt. Übernommene Dateien verschiebt UwUDocs nach `<ordner>/#recycle/UwUDocs/` (Synology-Papierkorb),
+der Ordner muss also für uid 10001 schreibbar eingehängt sein.
+
 ## Aus Papra umziehen
 
 `uwudocs-papra-import` liest Papras Datenbank und Dokumentordner direkt (nur lesend, Papra muss

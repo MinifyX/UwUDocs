@@ -1,0 +1,165 @@
+import { Button, Dialog, ICONS, IconButton, Spinner } from "@uwusuite/design";
+import { ChevronLeft, ChevronRight, Scissors } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type * as api from "../api";
+import { label } from "../model";
+import { range, usePagePictures } from "./pages";
+
+/** The pages starting at `start`, then the ones before: the page asked for loads first. */
+const fromStart = (pages: number, start: number) => [...range(pages).slice(start - 1), ...range(start - 1)];
+
+/** Why the cut before page `at` is suggested, in words. */
+export const cutWhy = (doc: api.Doc, at: number) => doc.split_why?.find((w) => w.at === at)?.reasons ?? [];
+
+/**
+ * Pages at reading size, one at a time: arrow keys, swipe or the buttons turn them. One document
+ * (with its cuts marked) or several side by side to compare. Full screen on phones.
+ */
+export function PageViewer({
+  title,
+  docs,
+  start = 1,
+  cuts = [],
+  footer,
+  onClose,
+}: {
+  title: string;
+  docs: api.Doc[];
+  start?: number;
+  /** Pages (from 1) where a new part begins. */
+  cuts?: number[];
+  footer?: ReactNode;
+  onClose: () => void;
+}) {
+  const pages = Math.max(1, ...docs.map((d) => (d.content_type.startsWith("image/") ? 1 : d.pages)));
+  const [page, setPage] = useState(Math.min(Math.max(1, start), pages));
+  const go = (n: number) => setPage(Math.min(Math.max(1, n), pages));
+  // Arrow keys turn pages wherever focus is in the dialog, except in fields.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || (e.target as HTMLElement).closest("input, textarea, select, [role=menu]")) return;
+      const by = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+      if (!by) return;
+      e.preventDefault();
+      setPage((p) => Math.min(Math.max(1, p + by), pages));
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [pages]);
+  const swipe = useRef<{ x: number; y: number } | null>(null);
+
+  const parts = [1, ...cuts];
+  const part = parts.filter((p) => p <= page).length;
+  const partEnd = (parts[part] ?? pages + 1) - 1;
+  const cutHere = cuts.includes(page);
+  const why = docs.length === 1 ? cutWhy(docs[0]!, page) : [];
+  const where = cuts.length
+    ? `Teil ${part} von ${parts.length}${partEnd > parts[part - 1]! ? ` (Seite ${parts[part - 1]}–${partEnd})` : ""} · Seite ${page} von ${pages}`
+    : `Seite ${page} von ${pages}`;
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={title}
+      width="viewer"
+      className="max-sm:m-0 max-sm:h-dvh max-sm:max-h-none max-sm:w-screen max-sm:max-w-none max-sm:rounded-none max-sm:pb-[env(safe-area-inset-bottom,0px)]"
+      footer={footer && <div className="flex w-full flex-wrap justify-end gap-2">{footer}</div>}
+    >
+      <div className="flex h-full min-h-0 flex-col gap-3 px-3 pt-1 pb-3 sm:px-6">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <p className="font-semibold">{where}</p>
+          {cutHere && (
+            <p className="flex items-center gap-1.5 rounded-full bg-accent-tint px-3 py-0.5 text-meta text-accent-ink">
+              <Scissors size={14} aria-hidden="true" />
+              Hier beginnt Teil {part}
+              {why.length > 0 && `: ${why.join(", ")}`}
+            </p>
+          )}
+        </div>
+        <p role="status" className="sr-only">
+          {where}
+        </p>
+        <div className="flex min-h-0 flex-1 items-center gap-2">
+          <IconButton icon={ChevronLeft} label="Vorige Seite" aria-disabled={page <= 1} onClick={() => go(page - 1)} className="aria-disabled:opacity-40 max-sm:hidden" />
+          <div
+            className={`grid h-full min-h-0 flex-1 touch-pan-y touch-pinch-zoom gap-3 ${docs.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}
+            onPointerDown={(e) => (swipe.current = { x: e.clientX, y: e.clientY })}
+            onPointerUp={(e) => {
+              const s = swipe.current;
+              swipe.current = null;
+              if (!s) return;
+              const dx = e.clientX - s.x;
+              if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(e.clientY - s.y)) go(page + (dx < 0 ? 1 : -1));
+            }}
+          >
+            {docs.map((d) => (
+              <Page key={d.id} doc={d} page={page} start={start} caption={docs.length > 1 ? label(d) : undefined} />
+            ))}
+          </div>
+          <IconButton icon={ChevronRight} label="Nächste Seite" aria-disabled={page >= pages} onClick={() => go(page + 1)} className="aria-disabled:opacity-40 max-sm:hidden" />
+        </div>
+        {/* Phones: the buttons under the page, in thumb reach; swiping works too. */}
+        <div className="flex items-center justify-between gap-2 sm:hidden">
+          {/* aria-disabled, not disabled: focus stays on the button at the first and last page. */}
+          <Button icon={ICONS.back} aria-disabled={page <= 1} className="aria-disabled:opacity-40" onClick={() => go(page - 1)}>
+            Zurück
+          </Button>
+          <Button aria-disabled={page >= pages} className="aria-disabled:opacity-40" onClick={() => go(page + 1)}>
+            Weiter
+          </Button>
+        </div>
+        {docs.length === 1 && pages > 1 && <Strip doc={docs[0]!} pages={pages} page={page} cuts={cuts} onPage={go} />}
+      </div>
+    </Dialog>
+  );
+}
+
+function Page({ doc, page, start, caption }: { doc: api.Doc; page: number; start: number; caption?: string }) {
+  const n = doc.content_type.startsWith("image/") ? 1 : doc.pages;
+  const [order] = useState(() => fromStart(n, Math.min(start, n)));
+  const pics = usePagePictures(doc.id, order, true, doc.content_type);
+  const src = pics[page];
+  return (
+    <figure className="flex min-h-0 min-w-0 flex-col items-center gap-1.5">
+      <div className="relative grid min-h-0 w-full flex-1 place-items-center rounded-xl bg-elevated">
+        {page > n ? (
+          <p className="text-muted">Keine Seite {page}</p>
+        ) : src ? (
+          <img src={src} alt={`Seite ${page} von „${label(doc)}“`} draggable={false} className="absolute inset-0 size-full object-contain p-2 drop-shadow-sm" />
+        ) : (
+          <Spinner />
+        )}
+      </div>
+      {caption && <figcaption className="max-w-full truncate text-meta text-muted">{caption}</figcaption>}
+    </figure>
+  );
+}
+
+/** All pages small, with the cuts between them; a click jumps there. */
+function Strip({ doc, pages, page, cuts, onPage }: { doc: api.Doc; pages: number; page: number; cuts: number[]; onPage: (n: number) => void }) {
+  const pics = usePagePictures(doc.id, range(pages), false, doc.content_type);
+  return (
+    <ol aria-label="Alle Seiten" className="uwu-scroller flex shrink-0 items-center gap-1.5 overflow-x-auto pb-1">
+      {range(pages).map((n) => (
+        <li key={n} className="flex shrink-0 items-center gap-1.5">
+          {cuts.includes(n) && (
+            <span title="Schnitt" className="flex h-14 items-center text-accent">
+              <span className="sr-only">Schnitt, neuer Teil:</span>
+              <span aria-hidden="true" className="h-full border-l-2 border-dashed border-accent-solid" />
+            </span>
+          )}
+          <button
+            type="button"
+            aria-current={n === page ? "page" : undefined}
+            aria-label={`Seite ${n}`}
+            onClick={() => onPage(n)}
+            className={`grid h-14 w-11 place-items-center overflow-hidden rounded-[4px] border bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid ${n === page ? "border-2 border-accent-solid" : "border-hairline"}`}
+          >
+            {pics[n] ? <img src={pics[n]} alt="" className="size-full object-cover" /> : <span className="text-caption text-muted">{n}</span>}
+          </button>
+        </li>
+      ))}
+    </ol>
+  );
+}

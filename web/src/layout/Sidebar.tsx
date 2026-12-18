@@ -161,8 +161,8 @@ export function Sidebar({
         <Link dot={w.immich?.connected ? "bg-success" : "bg-faint"} onClick={() => onLink("immich")}>
           Immich · {w.immich?.connected ? "verbunden" : "nicht verbunden"}
         </Link>
-        <Link dot="bg-faint" onClick={() => onLink("pair")}>
-          UwUMail oder Scanner verbinden
+        <Link dot={w.intake ? "bg-success" : "bg-faint"} onClick={() => onLink("pair")}>
+          {w.intake ? `UwUMail/Scanner · ${w.intake === 1 ? "1 verbunden" : `${w.intake} verbunden`}` : "UwUMail oder Scanner verbinden"}
         </Link>
         <Link onClick={() => onLink("revoke")}>Verbindungen trennen</Link>
         <Link onClick={onLogout}>Abmelden</Link>

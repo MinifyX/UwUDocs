@@ -268,6 +268,13 @@ impl Client {
         }
     }
 
+    /// Logged in: how many agents can hand in files.
+    pub fn agents(&self) -> Result<u64, Error> {
+        let body = self.call("GET", "/api/intake/status", &[], &[])?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|_| Error::Protocol("Status unlesbar"))?;
+        v["connections"].as_u64().ok_or(Error::Protocol("Status unlesbar"))
+    }
+
     /// Logged in: every agent token stops working.
     pub fn revoke_agents(&self) -> Result<(), Error> {
         self.json("/api/intake/revoke", json!({})).map(drop)

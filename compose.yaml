@@ -20,8 +20,13 @@ services:
       # proxy's address, and 5 wrong logins by anyone lock everybody out. The client address is
       # the last X-Forwarded-For entry, which Caddy sets by default. Addresses or CIDR ranges.
       UWUDOCS_TRUSTED_PROXY: ${UWUDOCS_TRUSTED_PROXY:-172.16.0.0/12}
+      # Import aus NAS-Ordnern (optional): Pfade im Container, mit ":" getrennt, "konto=/pfad" für ein
+      # bestimmtes Konto (sonst das erste). Bilder werden gelesen, übernommene nach
+      # <ordner>/#recycle/UwUDocs/ verschoben: der Ordner muss für uid 10001 schreibbar sein.
+      # UWUDOCS_IMPORT_FOLDERS: /import/scans
     volumes:
       - ./data:/data
+      # - /volume1/scans:/import/scans
 
   # Eingangs-Agent (optional): schickt neue Dateien aus einem Ordner (NAS, Scanner) verschlüsselt an
   # dein Konto. Einmal koppeln (fragt dein Passwort, speichert nur ein Upload-Token):

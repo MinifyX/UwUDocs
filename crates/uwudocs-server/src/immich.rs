@@ -103,7 +103,7 @@ fn date_time(date: &str) -> String {
 }
 
 /// Unix seconds as an ISO time (UTC).
-fn iso(secs: i64) -> String {
+pub(crate) fn iso(secs: i64) -> String {
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
@@ -119,7 +119,7 @@ fn iso(secs: i64) -> String {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Settings {
+pub(crate) struct Settings {
     url: String,
     key: String,
     /// The album's id, once found or made.
@@ -127,7 +127,7 @@ struct Settings {
     album: Option<String>,
 }
 
-fn load(st: &AppState, s: &Session) -> Result<Option<Settings>, ApiError> {
+pub(crate) fn load(st: &AppState, s: &Session) -> Result<Option<Settings>, ApiError> {
     let sealed: Option<Vec<u8>> =
         st.db
             .lock()
@@ -149,14 +149,14 @@ fn save(st: &AppState, s: &Session, cfg: Option<&Settings>) -> Result<(), ApiErr
 }
 
 /// The Immich API, blocking (run it off the runtime).
-struct Client {
+pub(crate) struct Client {
     agent: ureq::Agent,
     url: String,
     key: String,
 }
 
 impl Client {
-    fn new(cfg: &Settings) -> Client {
+    pub(crate) fn new(cfg: &Settings) -> Client {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -164,7 +164,7 @@ impl Client {
         Client { agent, url: cfg.url.trim_end_matches('/').to_owned(), key: cfg.key.clone() }
     }
 
-    fn call(&self, method: &str, path: &str, kind: &str, body: &[u8]) -> Result<Value, String> {
+    pub(crate) fn call(&self, method: &str, path: &str, kind: &str, body: &[u8]) -> Result<Value, String> {
         let req = self
             .agent
             .request(method, &format!("{}{path}", self.url))
@@ -175,20 +175,23 @@ impl Client {
         } else {
             req.set("content-type", kind).send_bytes(body)
         };
-        match res {
-            Ok(r) => {
-                let text = r.into_string().map_err(|e| format!("Antwort von Immich unlesbar: {e}"))?;
-                Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
-            }
-            Err(ureq::Error::Status(401 | 403, _)) => {
-                Err("Immich lehnt den API-Schlüssel ab (Rechte: asset.upload, asset.update, album.read, album.create, albumAsset.create).".into())
-            }
-            Err(ureq::Error::Status(code, _)) => Err(format!("Immich antwortet mit Fehler {code}.")),
-            Err(e) => Err(format!("Immich nicht erreichbar: {}", e.kind())),
-        }
+        let text = res.map_err(why)?.into_string().map_err(|e| format!("Antwort von Immich unlesbar: {e}"))?;
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
-    fn json(&self, method: &str, path: &str, body: &Value) -> Result<Value, String> {
+    /// A picture (thumbnail, original), at most `max` bytes.
+    pub(crate) fn bytes(&self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let res = self.agent.get(&format!("{}{path}", self.url)).set("x-api-key", &self.key).call().map_err(why)?;
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(res.into_reader(), max as u64 + 1), &mut out)
+            .map_err(|e| format!("Bild von Immich unvollständig: {e}"))?;
+        if out.len() > max {
+            return Err("Bild in Immich zu groß.".into());
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn json(&self, method: &str, path: &str, body: &Value) -> Result<Value, String> {
         self.call(method, path, "application/json", body.to_string().as_bytes())
     }
 
@@ -226,6 +229,16 @@ impl Client {
         body.extend(format!("\r\n--{boundary}--\r\n").bytes());
         let res = self.call("POST", "/api/assets", &format!("multipart/form-data; boundary={boundary}"), &body)?;
         res["id"].as_str().map(str::to_owned).ok_or_else(|| "Immich nimmt das Foto nicht an.".into())
+    }
+}
+
+fn why(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(401 | 403, _) => "Immich lehnt den API-Schlüssel ab (Rechte: asset.upload, asset.update, album.read, \
+             album.create, albumAsset.create; für den Import zusätzlich asset.read, asset.view, asset.download, asset.delete)."
+            .into(),
+        ureq::Error::Status(code, _) => format!("Immich antwortet mit Fehler {code}."),
+        e => format!("Immich nicht erreichbar: {}", e.kind()),
     }
 }
 
