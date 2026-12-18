@@ -3,7 +3,8 @@ import { ChevronLeft, ChevronRight, Scissors } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type * as api from "../api";
 import { label } from "../model";
-import { range, usePagePictures } from "./pages";
+import { pictured, range, usePagePictures } from "./pages";
+import { TextPage } from "./TextPage";
 
 /** The pages starting at `start`, then the ones before: the page asked for loads first. */
 const fromStart = (pages: number, start: number) => [...range(pages).slice(start - 1), ...range(start - 1)];
@@ -34,7 +35,7 @@ export function PageViewer({
   footer?: ReactNode;
   onClose: () => void;
 }) {
-  const pages = Math.max(1, ...docs.map((d) => (d.content_type.startsWith("image/") ? 1 : d.pages)));
+  const pages = Math.max(1, ...docs.map((d) => (d.content_type === "application/pdf" ? d.pages : 1)));
   const [page, setPage] = useState(Math.min(Math.max(1, start), pages));
   const go = (n: number) => setPage(Math.min(Math.max(1, n), pages));
   // Arrow keys turn pages wherever focus is in the dialog, except in fields.
@@ -126,8 +127,8 @@ export function PageViewer({
 }
 
 function Page({ doc, page, start, caption }: { doc: api.Doc; page: number; start: number; caption?: string }) {
-  const n = doc.content_type.startsWith("image/") ? 1 : doc.pages;
-  const [order] = useState(() => fromStart(n, Math.min(start, n)));
+  const n = doc.content_type === "application/pdf" ? Math.max(1, doc.pages) : 1;
+  const [order] = useState(() => (pictured(doc) ? fromStart(n, Math.min(start, n)) : []));
   const pics = usePagePictures(doc.id, order, true, doc.content_type);
   const src = pics[page];
   return (
@@ -137,6 +138,10 @@ function Page({ doc, page, start, caption }: { doc: api.Doc; page: number; start
           <p className="text-muted">Keine Seite {page}</p>
         ) : src ? (
           <img src={src} alt={`Seite ${page} von „${label(doc)}“`} draggable={false} className="absolute inset-0 size-full object-contain p-2 drop-shadow-sm" />
+        ) : !pictured(doc) || src === "" ? (
+          <div className="absolute inset-2 overflow-hidden rounded-md">
+            <TextPage doc={doc} />
+          </div>
         ) : (
           <Spinner />
         )}

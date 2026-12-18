@@ -3,6 +3,7 @@ import { useRef, useState, useSyncExternalStore } from "react";
 import type * as api from "../api";
 import { INLINE_TYPES } from "../ui";
 import { range, usePagePictures } from "./pages";
+import { TextPage } from "./TextPage";
 
 export interface Decrypted {
   url: string;
@@ -57,9 +58,10 @@ export function Preview({ doc, file }: { doc: api.Doc; file: Decrypted | null })
       </div>
     );
   if (file.text !== undefined) return <pre className={`${BOX} overflow-auto p-3 text-meta whitespace-pre-wrap`}>{file.text}</pre>;
+  // Mails, office files: the text read from them.
   return (
-    <div className={`${BOX} grid place-items-center p-4 text-center text-muted`}>
-      Für diesen Dateityp gibt es keine Vorschau. Lade ihn herunter, um ihn zu öffnen.
+    <div className={`${BOX} grid place-items-center overflow-hidden`}>
+      <TextPage doc={doc} />
     </div>
   );
 }
@@ -127,8 +129,8 @@ function PagePictures({ doc, url }: { doc: api.Doc; url: string }) {
                 className={`w-full rounded-card border bg-surface ${n === doc.page ? "border-2 border-accent-solid" : "border-hairline"}`}
               />
             ) : (
-              <div className="grid aspect-[1/1.414] w-full place-items-center rounded-card border border-hairline bg-elevated">
-                <Spinner />
+              <div className="grid aspect-[1/1.414] w-full place-items-center rounded-card border border-hairline bg-elevated text-muted">
+                {pics[n] === "" ? `Seite ${n} lässt sich nicht als Bild zeigen.` : <Spinner />}
               </div>
             )}
           </li>

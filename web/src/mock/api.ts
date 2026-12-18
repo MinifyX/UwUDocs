@@ -98,7 +98,7 @@ const docs: (Doc & { text: string })[] = [
   doc("Unbekannter Brief", { kind: "other", sender: null, title: "Brief" }, { age: 1, quality: ["sehr blass"] }),
   doc("Rechnung Webhosting Dezember", { sender: "Hosting Beispiel GmbH", total_cents: 4900, due: iso(9), invoice_number: "RE-2026-0042" }, { age: 2, paid: true }),
   doc("Zahlungsbeleg Webhosting", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
-  doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
+  doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1, content_type: "message/rfc822", filename: "ihre-rechnung.eml" }),
   doc("Zulassungsbescheinigung Teil I (Original)", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 30, pages: 1 }),
   doc("Bußgeldbescheid Geschwindigkeit", { kind: "vehicle", sender: "Bußgeldstelle Beispielkreis", total_cents: 3000, due: iso(5), plate: "AB-CD 123" }, { age: 4 }),
   doc("Mietvertrag Seiten 1–2", { kind: "contract", sender: "Beispiel Wohnbau GmbH" }, { age: 3, pages: 2 }),

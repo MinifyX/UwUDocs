@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
 import { useWorkspace } from "../context";
 import { PageViewer, cutWhy } from "../document/PageViewer";
-import { range, usePagePictures } from "../document/pages";
+import { pictured, range, usePagePictures } from "../document/pages";
+import { TextPage } from "../document/TextPage";
 import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
 import { toasts } from "../ui";
@@ -153,7 +154,7 @@ function ItemCard({ item }: { item: InboxItem }) {
 
 /** A page picture big enough to recognise the paper; a click opens it at reading size. */
 function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number; onOpen: () => void; size?: "md" | "lg" }) {
-  const pics = usePagePictures(doc.id, [page], false, doc.content_type);
+  const pics = usePagePictures(doc.id, pictured(doc) ? [page] : [], false, doc.content_type);
   const box = size === "lg" ? "h-44 w-31 sm:h-52 sm:w-37" : "h-36 w-26";
   return (
     <button
@@ -162,7 +163,13 @@ function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number;
       aria-label={`Seite ${page} von „${label(doc)}“ groß ansehen`}
       className={`${box} shrink-0 overflow-hidden rounded-md border border-hairline bg-white shadow-sm transition hover:border-accent hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid`}
     >
-      {pics[page] ? <img src={pics[page]} alt="" className="size-full object-cover object-top" /> : <span className="block size-full bg-elevated" />}
+      {pics[page] ? (
+        <img src={pics[page]} alt="" className="size-full object-cover object-top" />
+      ) : !pictured(doc) || pics[page] === "" ? (
+        <TextPage doc={doc} small />
+      ) : (
+        <span className="block size-full bg-elevated" />
+      )}
     </button>
   );
 }
