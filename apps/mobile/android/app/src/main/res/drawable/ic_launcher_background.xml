@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The dark tile of the app icon (web/public/icon-512.png). -->
+<!-- The pale pink tile of the app icon (web/public/icon-512.png). -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#1A1620" />
+    <solid android:color="#FFE6F0" />
 </shape>
