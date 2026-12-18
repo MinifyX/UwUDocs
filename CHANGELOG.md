@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Oberfläche, Aufteilen: Die Karte im Eingang zeigt je Teil bis zu drei lesbar große Seitenbilder. Ein Klick öffnet die Seiten in Lesegröße (Pfeiltasten, Wischen, am Handy Vollbild) mit sichtbaren Schnitten und den Knöpfen „Aufteilen“, „Schnitt verschieben“ und „Ist ein Dokument“. „Warum“ nennt je Schnitt die echten Gründe des Servers.
+- Doppelte: Original und Kopie lassen sich vor dem Löschen groß nebeneinander vergleichen.
+- Gleicher Kauf: Rechnung, Zahlungsbeleg und Bestellmail eines Kaufs stehen im Eingang als ein Eintrag mit „Zu einem Dokument zusammenlegen“ und „Gehört nicht dazu“. Nebenbelege zeigen „gehört zu …“. Beträge und Fristen zählen nur beim Hauptbeleg, nie bei Nebenbelegen oder Kopien; bezahlte Rechnungen haben keine Zahlungsfrist mehr und tragen „Bezahlt“.
+- Fotos als Dokumente: Im Immich-Dialog lässt sich das Übernehmen aus Immich einschalten und die ganze Bibliothek einmal durchsuchen (mit Fortschritt), NAS-Ordner stehen als Statuszeile darunter. Vorschläge erscheinen im Eingang mit großem Bild, „Übernehmen“ oder „Kein Dokument“.
+- API (Web): Dokumente `same_purchase`, `paid`, `split_why`; `POST /api/documents/{id}/dismiss` mit `"purchase"`; `POST /api/documents/{id}/merge` mit `{"with": id}`; `GET /api/imports`, `PUT /api/imports/immich`, `POST /api/imports/immich/library`, `GET /api/imports/suggestions` (+ `/{id}/picture`, `/{id}/accept`, `/{id}/reject`).
+
 ## 0.2.0 (18.12.2026)
 
 - Neue Oberfläche:

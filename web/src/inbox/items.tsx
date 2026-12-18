@@ -10,6 +10,7 @@ import { toasts } from "../ui";
 export const ITEM_BADGE: Record<InboxItem["kind"], string> = {
   split: "Aufteilen?",
   duplicate: "Doppelt",
+  purchase: "Gleicher Kauf",
   merge: "Zusammenführen?",
   quality: "Schwer lesbar",
   unreadable: "Nicht lesbar",
@@ -40,6 +41,11 @@ export function useItemText(item: InboxItem): string {
     case "duplicate": {
       const o = d.duplicate_of ? w.find(d.duplicate_of) : undefined;
       return `Gleicher Inhalt wie „${o ? label(o) : "ein anderes Dokument"}“. Die besser lesbare Fassung bleibt.`;
+    }
+    case "purchase": {
+      const n = (item.others?.length ?? 0) + 1;
+      const money = d.fields?.total_cents != null ? ` über ${euro(d.fields.total_cents)}` : "";
+      return `${n} Belege gehören wohl zum selben Kauf${money}${d.paid ? ", schon bezahlt" : ""}. Der Betrag zählt nur einmal, bei „${label(d)}“.`;
     }
     case "merge": {
       const o = d.merge_with ? w.find(d.merge_with) : undefined;
@@ -92,7 +98,21 @@ export function FactChips({ doc }: { doc: api.Doc }) {
 }
 
 /** The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so "Öffnen" is left out. */
-export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => void }) {
+/** Only PDFs and pictures can be put into one PDF. */
+export const mergeable = (d: api.Doc) => d.content_type === "application/pdf" || d.content_type.startsWith("image/");
+
+/** Appends every side paper to the main paper, one after the other (each merge makes a new document). */
+export async function mergePurchase(main: api.Doc, others: api.Doc[]) {
+  let into = main.id;
+  for (const o of others) into = await api.merge(o.id, into);
+  return into;
+}
+
+/**
+ * The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so
+ * "Öffnen" is left out. `onDone`: after an action went through (a viewer around it closes).
+ */
+export function ItemActions({ item, onEdit, onDone }: { item: InboxItem; onEdit?: () => void; onDone?: () => void }) {
   const inDoc = !!onEdit;
   const w = useWorkspace();
   const [busy, setBusy] = useState(false);
@@ -102,6 +122,7 @@ export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => 
     try {
       await call();
       toasts.show(done, { tone: "success" });
+      onDone?.();
       w.changed(gone ? d.id : undefined);
     } catch (e) {
       w.fail(e);
@@ -115,7 +136,13 @@ export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => 
     </Button>
   );
   const open = !inDoc && (
-    <Button size="sm" onClick={() => w.open(d)}>
+    <Button
+      size="sm"
+      onClick={() => {
+        onDone?.();
+        w.open(d);
+      }}
+    >
       Öffnen
     </Button>
   );
@@ -123,7 +150,14 @@ export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => 
     const o = id ? w.find(id) : undefined;
     return (
       o && (
-        <Button size="sm" variant="ghost" onClick={() => w.open(o)}>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            onDone?.();
+            w.open(o);
+          }}
+        >
           {text}
         </Button>
       )
@@ -138,7 +172,14 @@ export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => 
           <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(() => api.split(d.id), `In ${cuts.length + 1} Dokumente aufgeteilt. Das Original liegt im Papierkorb.`, true)}>
             In {cuts.length + 1} Dokumente aufteilen
           </Button>
-          <Button size="sm" disabled={busy} onClick={() => w.split(d, cuts)}>
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              onDone?.();
+              w.split(d, cuts);
+            }}
+          >
             Schnitt verschieben
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api.dismiss(d.id, "split"), "Gemerkt: ist ein Dokument.")}>
@@ -161,6 +202,30 @@ export function ItemActions({ item, onEdit }: { item: InboxItem; onEdit?: () => 
         </>
       );
       break;
+    case "purchase": {
+      const others = item.others ?? [];
+      buttons = (
+        <>
+          {[d, ...others].every(mergeable) && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => void act(() => mergePurchase(d, others), "Zu einem Dokument zusammengelegt. Die Einzelteile liegen im Papierkorb.", true)}
+            >
+              Zu einem Dokument zusammenlegen
+            </Button>
+          )}
+          {others.length === 1 && (
+            <Button size="sm" disabled={busy} onClick={() => void act(() => api.dismiss(others[0]!.id, "purchase"), "Gemerkt: gehört nicht dazu.")}>
+              Gehört nicht dazu
+            </Button>
+          )}
+          {open}
+        </>
+      );
+      break;
+    }
     case "merge":
       buttons = (
         <>
