@@ -56,8 +56,9 @@ export function Inbox({ items, docs, suggestions }: { items: InboxItem[]; docs: 
             className="flex flex-col gap-3"
             aria-label="Offen"
             onFocus={(e) => {
-              const li = (e.target as HTMLElement).closest("ul > li");
-              focusedAt.current = li ? [...e.currentTarget.children].indexOf(li) : null;
+              // The list's own entry, not one of a list inside a card.
+              const at = [...e.currentTarget.children].findIndex((c) => c.contains(e.target as Node));
+              focusedAt.current = at >= 0 ? at : null;
             }}
           >
             {items.map((i) => (
@@ -94,7 +95,11 @@ function Badge({ item }: { item: InboxItem }) {
 function ItemCard({ item }: { item: InboxItem }) {
   const w = useWorkspace();
   const text = useItemText(item);
-  const original = item.kind === "duplicate" && item.doc.duplicate_of ? w.find(item.doc.duplicate_of) : undefined;
+  // Copy or continuation: both shown, to decide without leaving the inbox.
+  const merge = item.kind === "merge";
+  const otherId = merge ? item.doc.merge_with : item.kind === "duplicate" ? item.doc.duplicate_of : undefined;
+  const original = otherId ? w.find(otherId) : undefined;
+  const names = merge ? ["Vorher", "Geht weiter"] : ["Original", "Diese Kopie"];
   const [compare, setCompare] = useState(false);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
@@ -114,10 +119,10 @@ function ItemCard({ item }: { item: InboxItem }) {
       <p className="text-muted">{text}</p>
       {(item.kind === "new" || item.kind === "check") && <FactChips doc={item.doc} />}
       {original && (
-        <ul className="flex flex-wrap gap-3" aria-label="Beide Fassungen">
+        <ul className="flex flex-wrap gap-3" aria-label={merge ? "Beide Teile" : "Beide Fassungen"}>
           {[
-            [original, "Original"],
-            [item.doc, "Diese Kopie"],
+            [original, names[0]],
+            [item.doc, names[1]],
           ].map(([d, what]) => (
             <li key={(d as api.Doc).id} className="flex flex-col gap-1">
               <Thumb doc={d as api.Doc} page={1} onOpen={() => setCompare(true)} />
@@ -136,7 +141,7 @@ function ItemCard({ item }: { item: InboxItem }) {
       </div>
       {compare && original && (
         <PageViewer
-          title="Original und Kopie vergleichen"
+          title={merge ? "Beide Teile ansehen" : "Original und Kopie vergleichen"}
           docs={[original, item.doc]}
           footer={<ItemActions item={item} onDone={() => setCompare(false)} />}
           onClose={() => setCompare(false)}
@@ -250,7 +255,7 @@ function SplitCard({ item }: { item: InboxItem }) {
 /** Bill, payment receipt, order mail …: the papers of one purchase, side by side. */
 function PurchaseCard({ item }: { item: InboxItem }) {
   const w = useWorkspace();
-  const [viewing, setViewing] = useState<api.Doc | null>(null);
+  const [viewing, setViewing] = useState(false);
   const [busy, setBusy] = useState(false);
   const all = [item.doc, ...(item.others ?? [])];
   const text = useItemText(item);
@@ -278,13 +283,13 @@ function PurchaseCard({ item }: { item: InboxItem }) {
       <ul className="flex flex-col gap-2" aria-label="Belege">
         {all.map((d, i) => (
           <li key={d.id} className="flex items-center gap-3 rounded-xl bg-elevated p-2.5">
-            <Thumb doc={d} page={1} onOpen={() => setViewing(d)} />
+            <Thumb doc={d} page={1} onOpen={() => setViewing(true)} />
             <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
               {i === 0 && <Tag tone="success">Betrag zählt hier</Tag>}
               <button
                 type="button"
                 onClick={() => w.open(d)}
-                className="max-w-full truncate text-left font-semibold hover:text-pink-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
+                className="min-h-11 max-w-full truncate text-left font-semibold sm:min-h-0 hover:text-pink-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
               >
                 {label(d)}
               </button>
@@ -300,22 +305,18 @@ function PurchaseCard({ item }: { item: InboxItem }) {
           </li>
         ))}
       </ul>
-      <ItemActions item={item} />
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" onClick={() => setViewing(true)}>
+          Nebeneinander ansehen
+        </Button>
+        <ItemActions item={item} />
+      </div>
       {viewing && (
         <PageViewer
-          title={label(viewing)}
-          docs={[viewing]}
-          footer={
-            <Button
-              onClick={() => {
-                setViewing(null);
-                w.open(viewing);
-              }}
-            >
-              Dokument öffnen
-            </Button>
-          }
-          onClose={() => setViewing(null)}
+          title="Belege desselben Kaufs"
+          docs={all}
+          footer={<ItemActions item={item} onDone={() => setViewing(false)} />}
+          onClose={() => setViewing(false)}
         />
       )}
     </article>
@@ -375,7 +376,7 @@ function SuggestionCard({ s }: { s: api.Suggestion }) {
         <div className="flex min-w-56 flex-1 flex-col gap-3">
           <p className="text-muted">{s.reason}</p>
           <p className="text-meta text-muted">
-            {s.source === "immich" ? "Übernommen wandert das Foto in Immich in den Papierkorb." : "Übernommen bleibt die Datei im NAS-Ordner liegen."}
+            {s.source === "immich" ? "Übernommen wandert das Foto in Immich in den Papierkorb." : "Übernommen wandert die Datei im NAS-Ordner nach #recycle."}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(true)}>
@@ -394,7 +395,8 @@ function SuggestionCard({ s }: { s: api.Suggestion }) {
         width="viewer"
         className="max-sm:m-0 max-sm:h-dvh max-sm:max-h-none max-sm:w-screen max-sm:max-w-none max-sm:rounded-none"
         footer={
-          <div className="flex w-full flex-wrap justify-end gap-2">
+          // data-secondary: opening starts on the dialog, an Enter right away decides nothing.
+          <div data-secondary className="flex w-full flex-wrap justify-end gap-2">
             <Button variant="ghost" disabled={busy} onClick={() => void act(false)}>
               Kein Dokument
             </Button>

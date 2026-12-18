@@ -17,6 +17,13 @@
 - Doppelte: Original und Kopie lassen sich vor dem Löschen groß nebeneinander vergleichen.
 - Gleicher Kauf: Rechnung, Zahlungsbeleg und Bestellmail eines Kaufs stehen im Eingang als ein Eintrag mit „Zu einem Dokument zusammenlegen“ und „Gehört nicht dazu“. Nebenbelege zeigen „gehört zu …“. Beträge und Fristen zählen nur beim Hauptbeleg, nie bei Nebenbelegen oder Kopien; bezahlte Rechnungen haben keine Zahlungsfrist mehr und tragen „Bezahlt“.
 - Fotos als Dokumente: Im Immich-Dialog lässt sich das Übernehmen aus Immich einschalten und die ganze Bibliothek einmal durchsuchen (mit Fortschritt), NAS-Ordner stehen als Statuszeile darunter. Vorschläge erscheinen im Eingang mit großem Bild, „Übernehmen“ oder „Kein Dokument“.
+- Nachbesserungen aus dem Review:
+  - Gleicher Kauf: Eine Kette über einen Beleg ohne gelesene Rechnungsnummer verbindet keine zwei Monatsrechnungen mehr, und „Gehört nicht dazu“ hält auch, wenn der Beleg nur über einen anderen dazugehörte. Ein Teil- oder Anzahlungsbeleg mit anderem Betrag macht die Rechnung nicht bezahlt. Kommt der Hauptbeleg in den Papierkorb, zählen seine Nebenbelege sofort wieder selbst.
+  - Aufteilen: Die Ausnahme für Abrechnungsstellen gilt nur noch für die eine Rechnung hinter dem Anschreiben; ein zweites Anschreiben oder ein späterer Brief beginnt wieder ein neues Dokument. Eine Seite mit derselben Rechnungsnummer wie eine frühere im Scan gilt als Kopie.
+  - Import: Scheitert der Immich-Papierkorb oder das Verschieben nach `#recycle`, steht das als Fehler im Status und der Lauf geht weiter. Bilder, die sich dreimal nicht lesen lassen, werden nicht mehr versucht. Fotos, die UwUDocs selbst aus Scans nach Immich gelegt hat (`scan-….jpg`), werden nie übernommen. Ausschalten stoppt auch einen laufenden Durchgang. Ein Vorschlag wird bei zwei schnellen Klicks nur einmal übernommen; NAS-Vorschläge folgen keinem Ordner, der inzwischen ein Link ist, und `#recycle` darf kein Link sein.
+  - Zusammenlegen nimmt keine Dokumente aus dem Papierkorb.
+  - Oberfläche: „Zusammenführen?“ zeigt beide Teile als Vorschau und nebeneinander mit den Knöpfen im Viewer; „Gleicher Kauf“ zeigt alle Belege nebeneinander mit „Zusammenlegen“ und „Gehört nicht dazu“. Die große Vorschlagsansicht startet nicht mehr auf „Kein Dokument“. Fokus bleibt nach einer Aktion in der Liste, größere Tippflächen am Handy, die Fortschrittszeile liest der Screenreader nicht dauernd vor, ehrlichere Texte zum Immich-Import.
+  - API: `POST /api/documents/{id}/merge` antwortet 404, wenn eines der Dokumente im Papierkorb liegt; `POST /api/imports/suggestions/{id}/accept` antwortet beim zweiten gleichzeitigen Aufruf 404.
 
 ## 0.2.0 (18.12.2026)
 

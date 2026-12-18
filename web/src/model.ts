@@ -80,6 +80,12 @@ export const deadlineKey = (d: Pick<Deadline, "doc" | "what" | "date">) => `${d.
 /** Money and deadlines count once per purchase: at the main paper, never at a side paper or a copy. */
 export const countsMoney = (d: Doc) => !d.same_purchase && !d.duplicate_of;
 
+/** The full list with side papers whose main paper is gone (in the bin) counting on their own again. */
+export function withMains(docs: Doc[]): Doc[] {
+  const ids = new Set(docs.map((d) => d.id));
+  return docs.map((d) => (d.same_purchase && !ids.has(d.same_purchase) ? { ...d, same_purchase: null } : d));
+}
+
 /** Overdue bills stay this long; older ones (e.g. an imported archive) count as settled. */
 const LATE_DAYS = 60;
 

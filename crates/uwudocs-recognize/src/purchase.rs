@@ -132,6 +132,11 @@ pub struct Paper {
     pub not_purchase: Vec<String>,
 }
 
+/// Numbers named as bill numbers in a text.
+pub(crate) fn bill_numbers(text: &str) -> HashSet<String> {
+    LABELLED.captures_iter(text).filter(|c| INVOICE_LABEL.is_match(&c[1])).flat_map(|c| number_forms(&c[2])).collect()
+}
+
 impl Paper {
     pub fn new(id: &str, text: &str, f: &Fields) -> Paper {
         let head: String = text.chars().take(64 * 1024).collect();
@@ -189,20 +194,27 @@ fn senders_agree(a: &Option<String>, b: &Option<String>) -> bool {
     }
 }
 
-/// Whether two papers belong to one purchase.
-pub fn same_purchase(a: &Paper, b: &Paper) -> bool {
-    if a.not_purchase.contains(&b.id) || b.not_purchase.contains(&a.id) {
-        return false;
-    }
-    let apart = a.date.as_deref().zip(b.date.as_deref()).and_then(|(x, y)| days_between(x, y)).map(i64::abs);
-    // Bills of a subscription: a month apart, or each with its own number.
-    if apart.is_some_and(|d| d >= MAX_DAYS)
+fn apart(a: &Paper, b: &Paper) -> Option<i64> {
+    a.date.as_deref().zip(b.date.as_deref()).and_then(|(x, y)| days_between(x, y)).map(i64::abs)
+}
+
+/// Whether nothing rules out that two papers are one purchase: the person did not say no, and
+/// they are no two bills of a subscription (a month apart, or each with its own number).
+fn may_be_one(a: &Paper, b: &Paper) -> bool {
+    !(a.not_purchase.contains(&b.id)
+        || b.not_purchase.contains(&a.id)
+        || apart(a, b).is_some_and(|d| d >= MAX_DAYS)
         || (!a.invoice_numbers.is_empty()
             && !b.invoice_numbers.is_empty()
-            && a.invoice_numbers.is_disjoint(&b.invoice_numbers))
-    {
+            && a.invoice_numbers.is_disjoint(&b.invoice_numbers)))
+}
+
+/// Whether two papers belong to one purchase.
+pub fn same_purchase(a: &Paper, b: &Paper) -> bool {
+    if !may_be_one(a, b) {
         return false;
     }
+    let apart = apart(a, b);
     if !a.refs.is_disjoint(&b.numbers) || !b.refs.is_disjoint(&a.numbers) {
         return true;
     }
@@ -234,19 +246,25 @@ pub fn group(papers: &[Paper]) -> (Vec<Option<usize>>, Vec<bool>) {
             }
         }
     }
-    // Each step goes to a better paper: no loops, at most n steps.
-    let main: Vec<usize> = (0..n)
-        .map(|mut i| {
-            while best[i] != i {
-                i = best[i];
-            }
-            i
-        })
-        .collect();
+    // `best` always points to a better paper, so going from the best paper down, the main paper
+    // of `best[i]` is known. A chain only joins what may be one purchase: never two monthly bills
+    // through a paper between them, nor a paper the person said does not belong there.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&x, &y| papers[x].rank().cmp(&papers[y].rank()));
+    let mut main: Vec<usize> = (0..n).collect();
+    for i in order {
+        let m = main[best[i]];
+        if best[i] != i && may_be_one(&papers[i], &papers[m]) {
+            main[i] = m;
+        }
+    }
     let mut paid: Vec<bool> = papers.iter().map(|p| p.paid).collect();
     for i in 0..n {
-        if main[i] != i && (papers[i].paid || papers[i].role == Role::Receipt) {
-            paid[main[i]] = true;
+        let m = main[i];
+        // A part or down payment names the bill too, but leaves the rest open.
+        let whole = papers[i].total.is_none() || papers[i].total == papers[m].total;
+        if m != i && whole && (papers[i].paid || papers[i].role == Role::Receipt) {
+            paid[m] = true;
         }
     }
     let side: Vec<Option<usize>> = (0..n).map(|i| (main[i] != i).then_some(main[i])).collect();
@@ -316,6 +334,43 @@ mod tests {
         let mut r = paper("r", RECEIPT);
         r.not_purchase.push("i".into());
         assert_eq!(group(&[r, paper("i", INVOICE)]).0, [None, None]);
+    }
+
+    #[test]
+    fn no_chain_between_monthly_bills() {
+        let bill = |n: u32, d: &str| {
+            format!(
+                "Beispiel Hosting GmbH\nRechnung\nRechnungsnummer: RE-2026-{n:04}\nAuftragsnummer A-77123\nDatum: {d}\nGesamtbetrag 9,99 €"
+            )
+        };
+        // No bill number read on the paper between them (an OCR miss), same order number.
+        let x = "Beispiel Hosting GmbH\nRechnung\nAuftragsnummer A-77123\nDatum: 15.03.2026\nGesamtbetrag 9,99 €";
+        let mut ps = [paper("b1", &bill(1, "01.03.2026")), paper("x", x), paper("b2", &bill(2, "31.03.2026"))];
+        for (i, p) in ps.iter_mut().enumerate() {
+            p.created_at = i as i64;
+        }
+        assert!(same_purchase(&ps[1], &ps[2]) && same_purchase(&ps[1], &ps[0]));
+        let (side, _) = group(&ps);
+        assert_eq!(side[2], None, "the second monthly bill is no side paper of the first");
+    }
+
+    #[test]
+    fn no_sticks_through_a_chain() {
+        let mail = "Von: Beispiel Software <rechnung@example.com>\nBetreff: Ihr Beleg\nGesendet: 04.11.2026\nAn: erika@example.org\nAnhänge: Beleg-2291-4410.pdf";
+        let ps = || [paper("m", mail), paper("r", RECEIPT), paper("i", INVOICE)];
+        assert!(!same_purchase(&paper("m", mail), &paper("i", INVOICE)), "only through the receipt");
+        assert_eq!(group(&ps()).0, [Some(2), Some(2), None]);
+        let mut said_no = ps();
+        said_no[0].not_purchase.push("i".into());
+        assert_eq!(group(&said_no).0, [None, Some(2), None]);
+    }
+
+    #[test]
+    fn a_part_payment_leaves_the_bill_open() {
+        let part = RECEIPT.replace("Betrag 12,00 €", "Betrag 5,00 €");
+        let (side, paid) = group(&[paper("r", &part), paper("i", INVOICE)]);
+        assert_eq!(side, [Some(1), None]);
+        assert_eq!(paid, [false, false]);
     }
 
     #[test]

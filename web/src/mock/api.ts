@@ -101,12 +101,15 @@ const docs: (Doc & { text: string })[] = [
   doc("E-Mail: Ihre Rechnung RE-2026-0042", { sender: "Hosting Beispiel GmbH", total_cents: 4900, invoice_number: "RE-2026-0042" }, { age: 2, pages: 1 }),
   doc("Zulassungsbescheinigung Teil I (Original)", { kind: "vehicle", sender: "Zulassungsstelle", plate: "AB-CD 123", vin: VIN }, { age: 30, pages: 1 }),
   doc("Bußgeldbescheid Geschwindigkeit", { kind: "vehicle", sender: "Bußgeldstelle Beispielkreis", total_cents: 3000, due: iso(5), plate: "AB-CD 123" }, { age: 4 }),
+  doc("Mietvertrag Seiten 1–2", { kind: "contract", sender: "Beispiel Wohnbau GmbH" }, { age: 3, pages: 2 }),
+  doc("Mietvertrag Seiten 3–4", { kind: "contract", sender: null }, { age: 3, pages: 2 }),
 ];
 // The copy points at an older original; receipt and mail belong to the bill's purchase.
 const byTitle = (t: string) => docs.find((d) => d.fields?.title === t)!;
 byTitle("Zulassungsbescheinigung Teil I").duplicate_of = byTitle("Zulassungsbescheinigung Teil I (Original)").id;
 byTitle("Zahlungsbeleg Webhosting").same_purchase = byTitle("Rechnung Webhosting Dezember").id;
 byTitle("E-Mail: Ihre Rechnung RE-2026-0042").same_purchase = byTitle("Rechnung Webhosting Dezember").id;
+byTitle("Mietvertrag Seiten 3–4").merge_with = byTitle("Mietvertrag Seiten 1–2").id;
 const bin: (Doc & { text: string })[] = [doc("Alter Werbebrief", { kind: "other", sender: "Beispiel Versand" }, { age: 40, trashed_at: NOW - DAY })];
 let cars: Vehicle[] = [];
 let immichState: Immich = { url: "https://immich.example.com", connected: true, album: "Gescannte Fotos" };

@@ -202,9 +202,13 @@ pub fn cuts(pages: &[&str]) -> Vec<(usize, bool)> {
 /// office's cover letter, begin nothing new.
 pub fn cuts_why(pages: &[&str]) -> Vec<(usize, bool, Vec<String>)> {
     let words: Vec<_> = pages.iter().map(|p| page_words(p)).collect();
+    let bills: Vec<_> =
+        pages.iter().map(|p| super::purchase::bill_numbers(&p.chars().take(8000).collect::<String>())).collect();
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut prev: Option<usize> = None;
+    // The billing office's exception covers one paper behind its letter (the doctor's bill).
+    let mut bill_seen = false;
     for (i, page) in pages.iter().enumerate() {
         if blank(page) {
             continue;
@@ -212,9 +216,13 @@ pub fn cuts_why(pages: &[&str]) -> Vec<(usize, bool, Vec<String>)> {
         if let (Some(s), Some(p)) = (start, prev) {
             let (score, why) = score_new(pages[s], pages[p], page);
             let copy = lines(page).iter().take(HEAD_LINES).any(|l| COPY.is_match(l))
-                || (0..i).any(|j| same_page(&words[j], &words[i]) && first_date(pages[j]) == first_date(page));
+                || (0..i).any(|j| same_page(&words[j], &words[i]) && first_date(pages[j]) == first_date(page))
+                // The same bill number again: a copy, or the bill behind its cover letter.
+                || (!bills[i].is_empty() && (0..i).any(|j| !bills[j].is_disjoint(&bills[i])));
             // Only a letter from months before or after is another document there.
             let billed = BILLING_OFFICE.is_match(pages[s])
+                && !bill_seen
+                && !BILLING_OFFICE.is_match(page)
                 && first_date(pages[s])
                     .zip(first_date(page))
                     .and_then(|(a, b)| super::purchase::days_between(&a, &b))
@@ -222,6 +230,12 @@ pub fn cuts_why(pages: &[&str]) -> Vec<(usize, bool, Vec<String>)> {
             if score >= MAYBE && !copy && !billed {
                 out.push((i, score >= SURE, why));
                 start = Some(i);
+                bill_seen = false;
+            } else if billed
+                && score >= MAYBE
+                && (sender(&head(page)).is_some() || marker(page).is_some_and(|m| m.0 == 1))
+            {
+                bill_seen = true;
             }
         }
         start.get_or_insert(i);
@@ -311,6 +325,18 @@ mod tests {
         // Without the billing office the bill would begin a new document.
         let other = cover.replace("die Forderung an uns abgetreten", "uns beauftragt");
         assert_eq!(cuts(&[&other, form, bill]).len(), 1);
+        // A copy the OCR read differently, known by its bill number.
+        let numbered = bill.replace("Rechnung\n", "Rechnung\nRechnungsnummer: X-2026-0042\n");
+        let reread =
+            numbered.replace("Beratung Untersuchung", "Beratunq Untersuchunq").replace("Sehr geehrte", "Sehr qeehrte");
+        assert!(cuts(&[cover, form, &numbered, "", &reread]).is_empty());
+        // Two bills of the same billing office in one pile: two documents.
+        let cover2 = cover.replace("05.11.2026", "20.11.2026");
+        let bill2 = bill.replace("03.11.2026", "18.11.2026").replace("87,12", "41,50");
+        assert_eq!(cuts(&[cover, form, bill, &cover2, &bill2]).iter().map(|c| c.0).collect::<Vec<_>>(), [3]);
+        // A letter without date behind the bill is no part of it either.
+        let letter = "Muster Versicherung AG · Postfach 1 · 54321 Beispielstadt\nBeitragsmitteilung\nSehr geehrter Herr Muster,\nIhr Beitrag ändert sich.";
+        assert_eq!(cuts(&[cover, form, bill, letter]).iter().map(|c| c.0).collect::<Vec<_>>(), [3]);
     }
 
     #[test]

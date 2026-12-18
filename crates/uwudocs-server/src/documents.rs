@@ -1294,6 +1294,8 @@ pub async fn delete(
     let s = st.session(&headers)?;
     owned_meta(&st, s.user_id, &id)?;
     trash(&st, &[id.as_str()])?;
+    // Its side papers of a purchase need another main paper, a bill whose receipt went is open.
+    crate::review::start(&st, &s);
     Ok(Json(json!({})))
 }
 
@@ -1593,6 +1595,15 @@ pub async fn merge(
         Some(Json(b)) => b.with,
         None => ex.and_then(|e| e.merge_with).ok_or(ApiError::Conflict("nothing to merge with"))?,
     };
+    // Nothing from the bin: undoing would bring back what the person deleted.
+    let live: i64 = st.db.lock().expect("db lock").query_row(
+        "SELECT count(*) FROM documents WHERE id IN (?1, ?2) AND trashed_at IS NULL",
+        [&first, &id],
+        |r| r.get(0),
+    )?;
+    if live != 2 {
+        return Err(ApiError::NotFound);
+    }
     let meta = meta_of(&st, &s, &first).ok_or(ApiError::NotFound)?;
     let (a, b) = (plaintext(&st, &s, &first).await?, plaintext(&st, &s, &id).await?);
     let page_like = |f: &[u8]| crate::extract::is_pdf(f) || crate::pdf::jpeg_size(f).is_some();

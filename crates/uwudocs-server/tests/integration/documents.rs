@@ -777,4 +777,33 @@ async fn papers_of_one_purchase_count_once_and_can_be_put_together() {
     assert_eq!(call(&t, undo).await.0, StatusCode::OK);
     let docs = list(&t, &token, "/api/documents").await;
     assert!(docs.iter().any(|d| d["id"] == a.as_str()) && docs.iter().any(|d| d["id"] == c.as_str()));
+    // Nothing from the bin is put together.
+    let del = |id: &str| authed("DELETE", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, del(&a)).await.0, StatusCode::OK);
+    assert_eq!(call(&t, merge(&c, &a)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&t, merge(&a, &c)).await.0, StatusCode::NOT_FOUND);
+
+    // The bill goes to the bin: its receipt is no side paper of it any more.
+    let bill2 = bill.replace("AB12CD-0007", "AB12CD-0042").replace("12,00", "18,00");
+    let receipt2 = receipt.replace("AB12CD-0007", "AB12CD-0042").replace("12,00", "18,00");
+    let b2 = upload_file(&t, &token, "Rechnung2.txt", "text/plain", bill2.into_bytes()).await;
+    let r2 = upload_file(&t, &token, "Beleg2.txt", "text/plain", receipt2.into_bytes()).await;
+    processed(&t, &token, &b2).await;
+    processed(&t, &token, &r2).await;
+    let wait = |want: Value| {
+        let (t, token, r2) = (&t, &token, &r2);
+        async move {
+            for _ in 0..3000 {
+                let docs = list(t, token, "/api/documents").await;
+                if docs.iter().find(|d| d["id"] == r2.as_str()).unwrap()["same_purchase"] == want {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    assert!(wait(json!(b2)).await);
+    assert_eq!(call(&t, del(&b2)).await.0, StatusCode::OK);
+    assert!(wait(Value::Null).await, "the receipt counts again once its bill is gone");
 }

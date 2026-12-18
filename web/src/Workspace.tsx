@@ -24,6 +24,7 @@ import {
   markItems,
   rowMark,
   today,
+  withMains,
   type Deadline,
 } from "./model";
 import { message, saveBlob, toasts } from "./ui";
@@ -100,7 +101,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     return api
       .documents("")
       .then((d) => {
-        if (id === allId.current) setAll(d);
+        if (id === allId.current) setAll(withMains(d));
       })
       .catch(fail);
   }, [fail]);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Doc, Fields } from "./api";
-import { addDays, clickSelect, deadlines, groupByMonth, inboxItems, markItems, rowMark } from "./model";
+import { addDays, clickSelect, countsMoney, deadlines, groupByMonth, inboxItems, markItems, rowMark, withMains } from "./model";
 
 const NOW = new Date("2026-12-17T10:00:00");
 const T = NOW.getTime() / 1000;
@@ -144,6 +144,14 @@ describe("inboxItems", () => {
   it("does not offer a new document that has a question already", () => {
     const items = inboxItems([doc("q", { created_at: T, quality: ["blass"] })], opts);
     expect(items.map((i) => i.kind)).toEqual(["quality"]);
+  });
+});
+
+describe("withMains", () => {
+  it("lets a side paper count again once its main paper is gone", () => {
+    const [kept, lost] = withMains([doc("bill"), doc("receipt", { same_purchase: "gone" })]);
+    expect(countsMoney(lost!)).toBe(true);
+    expect(withMains([kept!, doc("r", { same_purchase: "bill" })]).map(countsMoney)).toEqual([true, false]);
   });
 });
 

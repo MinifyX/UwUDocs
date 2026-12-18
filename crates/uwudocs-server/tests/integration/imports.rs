@@ -139,6 +139,7 @@ fn immich(assets: Vec<(&'static str, &'static str, Vec<u8>)>, broken: &'static [
                         .to_lowercase();
                     found(assets.iter().filter(|a| a.1.to_lowercase().contains(&q)).map(item).collect())
                 }
+                ("DELETE", "/api/assets", _) if body.contains("nobin") => (403, Vec::new()),
                 ("DELETE", "/api/assets", _) => (204, Vec::new()),
                 ("GET", _, Some((id, "original"))) if broken.contains(&id) => (500, Vec::new()),
                 ("GET", _, Some((id, "original" | "thumbnail?size=preview"))) => {
@@ -176,6 +177,8 @@ async fn immich_papers_are_taken_suggested_or_left() {
         ("a-sure", "IMG_0001.jpg", jpeg("SURE")),
         ("b-some", "IMG_0002.jpg", jpeg("SOME")),
         ("c-cat", "IMG_0003.jpg", jpeg("cat")),
+        // A photo UwUDocs cut out of a scan itself: left alone.
+        ("e-own", "scan-1234abcd-1.jpg", jpeg("SURE")),
     ];
     let (url, log) = immich(assets, &[]);
     assert_eq!(put_json(&t, "/api/imports/immich", &token, json!({"enabled": true})).await, StatusCode::CONFLICT);
@@ -215,9 +218,13 @@ async fn immich_papers_are_taken_suggested_or_left() {
     assert_eq!(deletes(&log).len(), 1);
 
     // Accepted: a document, the photo into the bin; the suggestion is gone.
-    let (s, r) = post(&t, &token, &format!("/api/imports/suggestions/{sug}/accept")).await;
+    let accept = format!("/api/imports/suggestions/{sug}/accept");
+    // Clicked twice at once: one document.
+    let ((s, r), (s2, _)) = tokio::join!(post(&t, &token, &accept), post(&t, &token, &accept));
+    let (s, r) = if s == StatusCode::OK { (s, r) } else { (s2, r) };
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["id"].as_str().unwrap().len(), 64);
+    assert_eq!(deletes(&log).len(), 2);
     assert!(deletes(&log)[1].contains("b-some") && deletes(&log)[1].contains("\"force\":false"));
     assert_eq!(post(&t, &token, &format!("/api/imports/suggestions/{sug}/accept")).await.0, StatusCode::NOT_FOUND);
     assert_eq!(documents(&t, &token).await.len(), 2);
@@ -241,6 +248,40 @@ async fn nothing_goes_to_the_bin_when_taking_fails() {
     assert!(documents(&t, &token).await.is_empty());
     let (_, b) = get(&t, &token, "/api/imports/suggestions").await;
     assert_eq!(b, b"[]");
+}
+
+#[tokio::test]
+async fn a_failing_bin_does_not_stop_the_run() {
+    let t = setup("");
+    let token = login(&t).await;
+    let (url, _log) = immich(vec![("nobin-1", "IMG_1.jpg", jpeg("SURE")), ("nobin-2", "IMG_2.jpg", jpeg("SURE"))], &[]);
+    put_json(&t, "/api/immich", &token, json!({"url": url, "key": "k"})).await;
+    put_json(&t, "/api/imports/immich", &token, json!({"enabled": true})).await;
+    let v = until(&t, &token, |v| v["immich"]["imported"] == 2).await;
+    assert!(v["immich"]["last_error"].as_str().unwrap().contains("Papierkorb"), "{v}");
+    assert_eq!(documents(&t, &token).await.len(), 2);
+}
+
+#[tokio::test]
+async fn accepting_follows_no_folder_turned_into_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, outside) = (dir.path().join("scans"), dir.path().join("outside"));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/zettel.jpg"), jpeg("SOME")).unwrap();
+    let t = setup(root.to_str().unwrap());
+    let token = login(&t).await;
+    until(&t, &token, |v| v["folders"][0]["checked"] == 1).await;
+    let (_, b) = get(&t, &token, "/api/imports/suggestions").await;
+    let id = serde_json::from_slice::<Value>(&b).unwrap()[0]["id"].as_str().unwrap().to_owned();
+    // The folder is moved out of the share and a link put in its place.
+    std::fs::rename(root.join("sub"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+    assert_eq!(post(&t, &token, &format!("/api/imports/suggestions/{id}/accept")).await.0, StatusCode::CONFLICT);
+    assert!(outside.join("zettel.jpg").exists() && !root.join("#recycle").exists());
+    assert!(documents(&t, &token).await.is_empty());
+    // Not taken: still suggested.
+    let (_, b) = get(&t, &token, "/api/imports/suggestions").await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap().as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

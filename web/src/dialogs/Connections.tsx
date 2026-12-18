@@ -228,7 +228,7 @@ function Importers({ onError }: { onError: (e: unknown) => void }) {
       </h3>
       <Toggle
         label="Dokumente aus Immich übernehmen"
-        description="Neue Fotos, die wie ein Brief oder eine Rechnung aussehen, erscheinen im Eingang als Vorschlag."
+        description="Klar erkannte Dokumente werden übernommen (das Foto kommt in den Immich-Papierkorb), unsichere erscheinen im Eingang als Vorschlag."
         checked={im.enabled}
         disabled={busy}
         onChange={(on) => void run(() => api.setImmichImport(on))}
@@ -238,7 +238,8 @@ function Importers({ onError }: { onError: (e: unknown) => void }) {
           <Button size="sm" busy={busy} disabled={scanning || !im.enabled} onClick={() => void run(api.scanImmichLibrary)}>
             Ganze Bibliothek einmal durchsuchen
           </Button>
-          <span role="status" className="text-meta text-muted">
+          {/* Live only for the result: the progress bar carries the counting while it runs. */}
+          <span role={scanning ? undefined : "status"} className="text-meta text-muted">
             {scanning
               ? `Durchsucht: ${im.checked}${im.total != null ? ` von ${im.total}` : ""} Fotos, ${im.imported} gefunden`
               : im.checked

@@ -105,7 +105,13 @@ struct ImportState {
     immich: Counts,
     #[serde(default)]
     folders: BTreeMap<String, Counts>,
+    /// Hashes (hex) of pictures reading failed for, with the tries so far.
+    #[serde(default)]
+    failed: BTreeMap<String, u8>,
 }
+
+/// Tries before a picture that never reads counts as looked at.
+const MAX_TRIES: u8 = 3;
 
 /// Query (`SMART`, then `NAMES`), page from 1, candidates in a row that were no paper.
 type Cursor = (usize, u32, u32);
@@ -134,6 +140,17 @@ fn seen(st: &AppState, user_id: i64, h: &[u8]) -> Result<bool, ApiError> {
         rusqlite::params![user_id, h],
         |r| r.get(0),
     )?)
+}
+
+/// Reading the picture failed: tried again in later runs, at most `MAX_TRIES` times.
+fn failed(st: &AppState, s: &Session, h: &[u8]) -> Result<(), ApiError> {
+    let key: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    let give_up = update(st, s, |x| {
+        let n = x.failed.entry(key.clone()).or_default();
+        *n += 1;
+        (*n >= MAX_TRIES).then(|| x.failed.remove(&key)).is_some()
+    })?;
+    if give_up { mark(st, s.user_id, h) } else { Ok(()) }
 }
 
 fn mark(st: &AppState, user_id: i64, h: &[u8]) -> Result<(), ApiError> {
@@ -317,8 +334,12 @@ fn suggestion(st: &AppState, s: &Session, id: &str) -> Result<(Suggestion, Vec<u
         )
         .optional()?;
     let (sealed, picture) = row.ok_or(ApiError::NotFound)?;
+    open_suggestion(s, id, &sealed, &picture)
+}
+
+fn open_suggestion(s: &Session, id: &str, sealed: &[u8], picture: &[u8]) -> Result<(Suggestion, Vec<u8>), ApiError> {
     let open = |what, b: &[u8]| s.data_key.open(&sealed_aad(id, what), b).map_err(anyhow::Error::from);
-    Ok((serde_json::from_slice(&open("suggestion", &sealed)?)?, open("picture", &picture)?.to_vec()))
+    Ok((serde_json::from_slice(&open("suggestion", sealed)?)?, open("picture", picture)?.to_vec()))
 }
 
 /// Starts the owner's runs (at login), or wakes them for a run now.
@@ -428,7 +449,8 @@ async fn immich_run(st: &AppState, s: &Arc<Session>, salt: &str, cfg: &Settings)
         let started = iso(now() - 60);
         let mut at = Some((0, 1, 0));
         while let Some(cursor) = at {
-            if alive(st, s.user_id).is_none() {
+            // Switched off meanwhile: stop, and look again from the same time when on again.
+            if alive(st, s.user_id).is_none() || !update(st, s, |x| x.enabled).map_err(db)? {
                 return Ok(());
             }
             at = step(st, s, &client, salt, cursor, since.as_deref()).await?;
@@ -509,6 +531,11 @@ async fn look_at(
     if a.id.is_empty() || a.id.len() > 64 || !a.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Ok(None);
     }
+    // Photos UwUDocs cut out of a scan itself (`immich::upload_photos`): no paper, they stay.
+    let name = a.name.to_ascii_lowercase();
+    if name.starts_with("scan-") && name.ends_with(".jpg") {
+        return Ok(None);
+    }
     let h = hash(salt, &format!("immich:{}", a.id));
     if seen(st, s.user_id, &h).map_err(db)? {
         return Ok(None);
@@ -516,7 +543,10 @@ async fn look_at(
     let id = a.id.clone();
     let preview =
         blocking(client, move |c| c.bytes(&format!("/api/assets/{id}/thumbnail?size=preview"), MAX_PREVIEW)).await?;
-    let Some(v) = judge(st, &preview, named || is_screenshot(&a.name)).await else { return Ok(None) };
+    let Some(v) = judge(st, &preview, named || is_screenshot(&a.name)).await else {
+        failed(st, s, &h).map_err(db)?;
+        return Ok(None);
+    };
     update(st, s, |x| x.immich.checked += 1).map_err(db)?;
     let taken_at = a.taken.as_deref().and_then(unix);
     match v {
@@ -539,7 +569,10 @@ async fn look_at(
             Ok(Some(Seen::Suggested))
         }
         Verdict::Take => {
-            take_immich(st, s, client, &a.id, &a.name, taken_at, preview, Some(&h)).await?.1?;
+            // Taken; only the bin failed (e.g. a key without asset.delete): shown, the run goes on.
+            if let Err(why) = take_immich(st, s, client, &a.id, &a.name, taken_at, preview, Some(&h)).await?.1 {
+                update(st, s, |x| x.immich.last_error = Some(why)).map_err(db)?;
+            }
             Ok(Some(Seen::Taken))
         }
     }
@@ -649,6 +682,12 @@ fn read_same(f: &File) -> std::io::Result<Vec<u8>> {
 fn recycle(root: &Path, path: &Path) -> std::io::Result<()> {
     let rel = path.strip_prefix(root).map_err(std::io::Error::other)?;
     let base = root.join("#recycle").join("UwUDocs").join(rel);
+    // Folders on the way that are links would move the file out of the share.
+    for dir in base.ancestors().skip(1).take_while(|d| *d != root) {
+        if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(std::io::Error::other("a link in the bin's path"));
+        }
+    }
     std::fs::create_dir_all(base.parent().unwrap_or(root))?;
     let mut to = base.clone();
     for n in 2.. {
@@ -687,7 +726,10 @@ async fn folder_run(st: &AppState, s: &Arc<Session>, salt: &str, root: &Path) ->
         }
         let Ok(bytes) = read_same(&f) else { continue };
         let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(v) = judge(st, &bytes, is_screenshot(&name)).await else { continue };
+        let Some(v) = judge(st, &bytes, is_screenshot(&name)).await else {
+            failed(st, s, &h).map_err(db)?;
+            continue;
+        };
         update(st, s, |x| x.folders.entry(key.clone()).or_default().checked += 1).map_err(db)?;
         match v {
             Verdict::Skip => mark(st, s.user_id, &h).map_err(db)?,
@@ -704,10 +746,13 @@ async fn folder_run(st: &AppState, s: &Arc<Session>, salt: &str, root: &Path) ->
                 }
             }
             Verdict::Take => {
-                let (_, moved) = take_file(st, s, root, &f, &name, bytes).await?;
+                let (_, moved) = take_file(st, s, root, &key, &f, &name, bytes).await?;
                 // Seen, also when it stayed: never taken twice.
                 mark(st, s.user_id, &h).map_err(db)?;
-                moved?;
+                // E.g. a folder the server may not write to: shown, the run goes on.
+                if let Err(why) = moved {
+                    update(st, s, |x| x.folders.entry(key.clone()).or_default().last_error = Some(why)).map_err(db)?;
+                }
             }
         }
     }
@@ -719,6 +764,7 @@ async fn take_file(
     st: &AppState,
     s: &Arc<Session>,
     root: &Path,
+    key: &str,
     f: &File,
     name: &str,
     bytes: Vec<u8>,
@@ -726,7 +772,7 @@ async fn take_file(
     let db = |e: ApiError| format!("{e:?}");
     let source = format!("folder:{}", f.path.display());
     let doc = store_picture(st, s, name, bytes, source, Some(f.modified)).await.map_err(db)?;
-    update(st, s, |x| x.folders.entry(root.display().to_string()).or_default().imported += 1).map_err(db)?;
+    update(st, s, |x| x.folders.entry(key.to_owned()).or_default().imported += 1).map_err(db)?;
     let (root, path) = (root.to_path_buf(), f.path.clone());
     let moved = tokio::task::spawn_blocking(move || recycle(&root, &path))
         .await
@@ -848,48 +894,85 @@ pub async fn accept(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
-    let (sug, picture) = suggestion(&st, &s, &id)?;
+    // Taken out first: a second click (or tab) finds nothing and takes nothing twice.
+    let row: (Vec<u8>, Vec<u8>, i64) = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row(
+            "DELETE FROM import_suggestions WHERE id = ?1 AND owner = ?2 RETURNING sealed, picture, created_at",
+            rusqlite::params![id, s.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    let taken = take_suggestion(&st, &s, &id, &row.0, &row.1).await;
+    if taken.is_err() {
+        // Not taken: the suggestion stays.
+        st.db.lock().expect("db lock").execute(
+            "INSERT OR IGNORE INTO import_suggestions (id, owner, sealed, picture, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, s.user_id, row.0, row.1, row.2],
+        )?;
+    }
+    Ok(Json(json!({ "id": taken? })))
+}
+
+async fn take_suggestion(
+    st: &AppState,
+    s: &Arc<Session>,
+    id: &str,
+    sealed: &[u8],
+    picture: &[u8],
+) -> Result<String, ApiError> {
+    let (sug, picture) = open_suggestion(s, id, sealed, picture)?;
     let doc = match sug.source.as_str() {
         "immich" => {
-            let cfg = crate::immich::load(&st, &s)?.ok_or(ApiError::Conflict("connect Immich first"))?;
+            let cfg = crate::immich::load(st, s)?.ok_or(ApiError::Conflict("connect Immich first"))?;
             let client = Arc::new(Client::new(&cfg));
-            let (doc, binned) = take_immich(&st, &s, &client, &sug.at, &sug.name, sug.taken_at, picture, None)
-                .await
-                .map_err(|why| {
+            let (doc, binned) =
+                take_immich(st, s, &client, &sug.at, &sug.name, sug.taken_at, picture, None).await.map_err(|why| {
                     tracing::warn!("accepting an Immich suggestion: {why}");
                     ApiError::Conflict("Immich did not hand out the photo")
                 })?;
             // Taken, only the bin failed: the person sees it in the status.
             if let Err(why) = binned {
-                update(&st, &s, |x| x.immich.last_error = Some(why))?;
+                update(st, s, |x| x.immich.last_error = Some(why))?;
             }
             doc
         }
         _ => {
-            // Only paths under a folder from the environment, the file itself no link.
+            // Only paths under a folder from the environment, also once links are resolved (a
+            // folder on the way may have become one since), the file itself no link.
             let path = PathBuf::from(&sug.at);
-            let root = folders_of(&st, s.user_id)?
+            let gone = || ApiError::Conflict("the file is gone");
+            let root = folders_of(st, s.user_id)?
                 .into_iter()
                 .find(|r| path.starts_with(r) && !path.components().any(|c| c == Component::ParentDir))
                 .ok_or(ApiError::Conflict("the folder is no longer imported from"))?;
-            let m = std::fs::symlink_metadata(&path).map_err(|_| ApiError::Conflict("the file is gone"))?;
+            let real_root = std::fs::canonicalize(&root).map_err(|_| gone())?;
+            let dir = std::fs::canonicalize(path.parent().ok_or_else(gone)?).map_err(|_| gone())?;
+            if !dir.starts_with(&real_root) {
+                return Err(gone());
+            }
+            let path = dir.join(path.file_name().ok_or_else(gone)?);
+            let m = std::fs::symlink_metadata(&path).map_err(|_| gone())?;
             if !m.is_file() {
-                return Err(ApiError::Conflict("the file is gone"));
+                return Err(gone());
             }
             let f = File { path, size: m.len(), modified: sug.taken_at.unwrap_or(0), id: identity(&m) };
-            let bytes = read_same(&f).map_err(|_| ApiError::Conflict("the file is gone"))?;
-            let (doc, moved) = take_file(&st, &s, &root, &f, &sug.name, bytes).await.map_err(|why| {
+            let bytes = read_same(&f).map_err(|_| gone())?;
+            let key = root.display().to_string();
+            let (doc, moved) = take_file(st, s, &real_root, &key, &f, &sug.name, bytes).await.map_err(|why| {
                 tracing::warn!("accepting a folder suggestion: {why}");
                 ApiError::Conflict("the file could not be taken")
             })?;
             if let Err(why) = moved {
-                update(&st, &s, |x| x.folders.entry(root.display().to_string()).or_default().last_error = Some(why))?;
+                update(st, s, |x| x.folders.entry(key).or_default().last_error = Some(why))?;
             }
             doc
         }
     };
-    st.db.lock().expect("db lock").execute("DELETE FROM import_suggestions WHERE id = ?1", [&id])?;
-    Ok(Json(json!({ "id": doc })))
+    Ok(doc)
 }
 
 /// No document; the photo or file is never suggested again.
@@ -966,5 +1049,16 @@ mod tests {
             root.join("#recycle/UwUDocs/sub/b.PNG").exists() && root.join("#recycle/UwUDocs/sub/b (2).PNG").exists()
         );
         assert!(!root.join("sub/b.PNG").exists());
+        // A bin that is a link elsewhere: nothing moves.
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            let root2 = other.path().join("share");
+            std::fs::create_dir(&root2).unwrap();
+            std::fs::write(root2.join("c.jpg"), b"x").unwrap();
+            std::os::unix::fs::symlink(other.path(), root2.join("#recycle")).unwrap();
+            assert!(recycle(&root2, &root2.join("c.jpg")).is_err());
+            assert!(root2.join("c.jpg").exists() && !other.path().join("UwUDocs").exists());
+        }
     }
 }
