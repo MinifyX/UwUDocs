@@ -1,0 +1,234 @@
+//! What the web viewer needs beyond the stored file: Office files as PDF (LibreOffice, cached
+//! encrypted beside the blob) and mails taken apart (headers, bodies, inline pictures, attachments).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, header};
+use axum::response::IntoResponse;
+use base64::Engine;
+use mail_parser::MimeHeaders;
+use serde_json::{Value, json};
+
+use crate::documents::{Meta, blob_path, is_mail_meta, meta_of, plaintext};
+use crate::{ApiError, AppState, Session};
+
+/// Office formats shown as PDF: extension and content type.
+const OFFICE: &[(&str, &str)] = &[
+    ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("rtf", "application/rtf"),
+    ("rtf", "text/rtf"),
+    ("xls", "application/vnd.ms-excel"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("csv", "text/csv"),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+];
+
+/// Inline pictures of a mail larger than this are left out of its HTML.
+const MAX_INLINE_PICTURE: usize = 5 * 1024 * 1024;
+/// All inlined pictures of one mail together: the HTML may name the same picture any number of times.
+const MAX_INLINE_TOTAL: usize = 25 * 1024 * 1024;
+
+/// The Office extension of a document, by its name or else its type; None: no Office file.
+pub(crate) fn office_ext(m: &Meta) -> Option<&'static str> {
+    let name = m.filename.to_ascii_lowercase();
+    let ct = m.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    OFFICE
+        .iter()
+        .find(|(ext, _)| name.rsplit_once('.').is_some_and(|(_, e)| e == *ext))
+        .or_else(|| OFFICE.iter().find(|(_, t)| *t == ct))
+        .map(|(ext, _)| *ext)
+}
+
+/// Where an Office file's PDF is cached, encrypted like the blob next to it.
+pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
+    blob_path(st, &format!("{id}.pdf"))
+}
+
+/// One conversion at a time, checked against the cache once its turn comes: the viewer and a
+/// thumbnail asking at once convert once.
+static CONVERTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Requests waiting for their turn; past this many the next is refused (each holds its file).
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_WAITING: usize = 8;
+
+async fn cached_pdf(s: &Arc<Session>, path: &std::path::Path, aad: &str) -> Option<Vec<u8>> {
+    let sealed = tokio::fs::read(path).await.ok()?;
+    let (k, a) = (s.clone(), aad.to_owned());
+    let pdf =
+        tokio::task::spawn_blocking(move || k.data_key.decrypt_chunked(a.as_bytes(), &sealed)).await.ok()?.ok()?;
+    Some(pdf.to_vec())
+}
+
+/// The Office file as PDF: from the cache, else converted now and cached.
+pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &str) -> Result<Vec<u8>, ApiError> {
+    use std::sync::atomic::Ordering;
+    // Its own associated data: the cached PDF can never pass for the document itself.
+    let aad = format!("{id}.pdf");
+    let path = pdf_cache(st, id);
+    if let Some(pdf) = cached_pdf(s, &path, &aad).await {
+        return Ok(pdf);
+    }
+    if WAITING.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        return Err(ApiError::Unprocessable("Gerade werden viele Dateien umgewandelt. Bitte gleich noch einmal."));
+    }
+    let turn = CONVERTING.lock().await;
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+    if let Some(pdf) = cached_pdf(s, &path, &aad).await {
+        return Ok(pdf);
+    }
+    let plain = plaintext(st, s, id).await?;
+    let pdf = st.extractor.office_pdf(&plain, ext).await.map_err(ApiError::Unprocessable)?;
+    drop(plain);
+    let (k, p) = (s.clone(), pdf.clone());
+    let sealed = tokio::task::spawn_blocking(move || k.data_key.encrypt_chunked(aad.as_bytes(), &p)).await?;
+    let tmp = blob_path(st, &format!("{id}.pdf.tmp"));
+    tokio::fs::write(&tmp, &sealed).await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    drop(turn);
+    // Deleted for good while converting: no cache may outlive the document.
+    if meta_of(st, s, id).is_none() {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    Ok(pdf)
+}
+
+/// An Office file (see `OFFICE`) as PDF; 404 for anything else.
+pub async fn pdf(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let s = st.session(&headers)?;
+    let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let ext = office_ext(&m).ok_or(ApiError::NotFound)?;
+    let pdf = office_pdf(&st, &s, &id, ext).await?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf"), (header::CACHE_CONTROL, "no-store")], pdf))
+}
+
+/// The plaintext of a filed mail; 404 for other documents.
+async fn mail_bytes(st: &AppState, headers: &HeaderMap, id: &str) -> Result<Vec<u8>, ApiError> {
+    let s = st.session(headers)?;
+    let m = meta_of(st, &s, id).ok_or(ApiError::NotFound)?;
+    if !is_mail_meta(&m) {
+        return Err(ApiError::NotFound);
+    }
+    plaintext(st, &s, id).await
+}
+
+/// A filed mail taken apart: headers, HTML (inline pictures as data: URLs) and text, attachments.
+pub async fn mail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = mail_bytes(&st, &headers, &id).await?;
+    // Off the runtime: a large mail must not stall other requests.
+    let v = tokio::task::spawn_blocking(move || mail_json(&raw)).await?;
+    Ok(Json(v.ok_or(ApiError::Unprocessable("Mail nicht lesbar"))?))
+}
+
+/// Attachment `index` (as listed by `mail`), for download.
+pub async fn attachment(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(String, u32)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw = mail_bytes(&st, &headers, &id).await?;
+    let part = tokio::task::spawn_blocking(move || {
+        let m = mail_parser::MessageParser::default().parse(&raw)?;
+        let p = m.attachment(index)?;
+        Some((mime(p), p.contents().to_vec()))
+    })
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let ct = if header::HeaderValue::from_str(&part.0).is_ok() { part.0 } else { "application/octet-stream".into() };
+    Ok((
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CONTENT_DISPOSITION, "attachment".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        part.1,
+    ))
+}
+
+fn mime(p: &mail_parser::MessagePart) -> String {
+    p.content_type().map_or_else(
+        || "application/octet-stream".to_owned(),
+        |c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase(),
+    )
+}
+
+fn mail_json(raw: &[u8]) -> Option<Value> {
+    let m = mail_parser::MessageParser::default().parse(raw)?;
+    let html = m.html_part(0).filter(|p| p.is_text_html()).and_then(|p| p.text_contents());
+    let text = m.text_part(0).filter(|p| !p.is_text_html()).and_then(|p| p.text_contents());
+    let cid = regex::Regex::new(r#"(?i)cid:([^"'\s)>]+)"#).expect("valid regex");
+    let mut used = HashSet::new();
+    let mut total = 0;
+    let html = html.map(|h| {
+        cid.replace_all(h, |c: &regex::Captures| {
+            let want = &c[1];
+            let found = m
+                .attachments()
+                .enumerate()
+                .find(|(_, p)| p.content_id().is_some_and(|id| id.trim_matches(['<', '>']).eq_ignore_ascii_case(want)));
+            match found {
+                Some((i, p))
+                    if matches!(mime(p).as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                        && p.len() <= MAX_INLINE_PICTURE
+                        && total + p.len() <= MAX_INLINE_TOTAL =>
+                {
+                    total += p.len();
+                    used.insert(i);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(p.contents());
+                    format!("data:{};base64,{b64}", mime(p))
+                }
+                // Unknown, too large or no picture: left out, never fetched from elsewhere.
+                _ => String::new(),
+            }
+        })
+        .into_owned()
+    });
+    let attachments: Vec<Value> = m
+        .attachments()
+        .enumerate()
+        .filter(|(i, _)| !used.contains(i))
+        .map(|(i, p)| json!({ "index": i, "name": p.attachment_name(), "content_type": mime(p), "size": p.len() }))
+        .collect();
+    Some(json!({
+        "subject": m.subject(),
+        "from": crate::extract::people(m.from()).into_iter().next(),
+        "to": crate::extract::people(m.to()),
+        "cc": crate::extract::people(m.cc()),
+        "date": m.date().map(mail_parser::DateTime::to_rfc3339),
+        "html": html,
+        "text": text,
+        "attachments": attachments,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn inline_pictures_are_capped_in_total() {
+        let pic = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0u8; 1024 * 1024]);
+        let refs = "<img src=\"cid:p\">".repeat(40);
+        let raw = format!(
+            "From: a@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n{refs}\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <p>\r\nContent-Transfer-Encoding: base64\r\n\r\n{pic}\r\n--b--\r\n"
+        );
+        let v = super::mail_json(raw.as_bytes()).expect("parses");
+        assert_eq!(v["html"].as_str().expect("html").matches("data:image/png").count(), 25);
+    }
+}

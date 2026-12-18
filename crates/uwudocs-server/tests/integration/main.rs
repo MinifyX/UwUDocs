@@ -6,3 +6,4 @@ mod gate;
 mod health;
 mod imports;
 mod intake;
+mod view;
