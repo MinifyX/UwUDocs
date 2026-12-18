@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (18.12.2026)
+
+- Aufteilen: In der großen Seitenansicht lassen sich Schnitte direkt setzen und entfernen (Knopf über der Seite oder Klick zwischen zwei Miniaturen). „Aufteilen“ nimmt dann diese Schnitte.
+
 ## 0.3.0 (18.12.2026)
 
 - Neues App-Icon im Sticker-Stil von UwUSuite App-Icons v2 (Dokument mit Eselsohr und Häkchen), mit runden, glatten Konturen: Web, iOS und Android.

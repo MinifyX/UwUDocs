@@ -173,7 +173,8 @@ const SHOWN = 3;
 /** "Ein Scan, zwei Dokumente": the first pages of each part, big enough to see what they are. */
 function SplitCard({ item }: { item: InboxItem }) {
   const d = item.doc;
-  const cuts = d.split_at ?? [];
+  // Set in the viewer; the card and its buttons follow.
+  const [cuts, setCuts] = useState(d.split_at ?? []);
   const starts = [1, ...cuts];
   const ranges = partRanges(d.pages, cuts);
   const [viewAt, setViewAt] = useState<number | null>(null);
@@ -236,7 +237,7 @@ function SplitCard({ item }: { item: InboxItem }) {
         <Button size="sm" onClick={() => setViewAt(1)}>
           Seiten groß ansehen
         </Button>
-        <ItemActions item={item} />
+        <ItemActions item={item} cuts={cuts} />
       </div>
       {viewAt !== null && (
         <PageViewer
@@ -244,7 +245,8 @@ function SplitCard({ item }: { item: InboxItem }) {
           docs={[d]}
           start={viewAt}
           cuts={cuts}
-          footer={<ItemActions item={item} onDone={() => setViewAt(null)} />}
+          onCuts={setCuts}
+          footer={<ItemActions item={item} cuts={cuts} onDone={() => setViewAt(null)} />}
           onClose={() => setViewAt(null)}
         />
       )}

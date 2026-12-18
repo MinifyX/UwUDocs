@@ -111,7 +111,7 @@ export async function mergePurchase(main: api.Doc, others: api.Doc[]) {
  * The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so
  * "Öffnen" is left out. `onDone`: after an action went through (a viewer around it closes).
  */
-export function ItemActions({ item, onEdit, onDone }: { item: InboxItem; onEdit?: () => void; onDone?: () => void }) {
+export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: InboxItem; onEdit?: () => void; onDone?: () => void; cuts?: number[] }) {
   const inDoc = !!onEdit;
   const w = useWorkspace();
   const [busy, setBusy] = useState(false);
@@ -165,11 +165,16 @@ export function ItemActions({ item, onEdit, onDone }: { item: InboxItem; onEdit?
   let buttons;
   switch (item.kind) {
     case "split": {
-      const cuts = d.split_at ?? [];
+      const cuts = edited ?? d.split_at ?? [];
       buttons = (
         <>
-          <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(() => api.split(d.id), `In ${cuts.length + 1} Dokumente aufgeteilt. Das Original liegt im Papierkorb.`, true)}>
-            In {cuts.length + 1} Dokumente aufteilen
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy || cuts.length === 0}
+            onClick={() => void act(() => api.split(d.id, edited), `In ${cuts.length + 1} Dokumente aufgeteilt. Das Original liegt im Papierkorb.`, true)}
+          >
+            {cuts.length ? `In ${cuts.length + 1} Dokumente aufteilen` : "Erst einen Schnitt setzen"}
           </Button>
           <Button
             size="sm"
@@ -179,7 +184,7 @@ export function ItemActions({ item, onEdit, onDone }: { item: InboxItem; onEdit?
               w.split(d, cuts);
             }}
           >
-            Schnitt verschieben
+            Schnitte ändern
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api.dismiss(d.id, "split"), "Gemerkt: ist ein Dokument.")}>
             Ist ein Dokument
