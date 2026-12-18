@@ -325,5 +325,16 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
       );
       break;
   }
-  return <div className="flex flex-wrap gap-2">{buttons}</div>;
+  // Anything in the inbox can go: these two say it already.
+  const trash = item.kind !== "duplicate" && item.kind !== "unreadable" && (
+    <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api.remove(d.id), "In den Papierkorb gelegt.", true)}>
+      In den Papierkorb
+    </Button>
+  );
+  return (
+    <div className="flex flex-wrap gap-2">
+      {buttons}
+      {trash}
+    </div>
+  );
 }

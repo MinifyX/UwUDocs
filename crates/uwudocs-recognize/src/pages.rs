@@ -140,7 +140,15 @@ fn score_new(start: &str, prev: &str, page: &str) -> (i32, Vec<String>) {
         score += 1;
         why.push("neue Anrede".to_owned());
     }
-    if let Some(h) = ls.iter().take(10).find(|l| DOC_NOUN.is_match(l)) {
+    // A header line of three words or more, again at the top of the page before, over rows that
+    // begin with a date: a table (a report, a statement) going on; its dates are no letter dates.
+    let prev_head = lines(prev).into_iter().take(HEAD_LINES).collect::<Vec<_>>();
+    let rows = ls.iter().filter(|l| DATE.find(l).is_some_and(|m| m.start() == 0)).count() >= 2;
+    let repeated = |l: &&str| rows && l.split_whitespace().count() >= 3 && prev_head.contains(l);
+    if ls.iter().take(HEAD_LINES).any(repeated) {
+        score -= 4;
+    }
+    if let Some(h) = ls.iter().take(10).find(|l| DOC_NOUN.is_match(l) && !repeated(l)) {
         score += 1;
         why.push(format!("neue Überschrift: {}", h.chars().take(40).collect::<String>()));
     }
@@ -280,6 +288,17 @@ mod tests {
         "Beispiel GmbH\nPosition 2 und 3\nGesamtbetrag 40,00 €\nMit freundlichen Grüßen\nSeite 2 von 2";
     const LETTER_B: &str = "Muster Versicherung AG · Postfach 1 · 54321 Beispielstadt\nBeitragsmitteilung\nDatum: 12.12.2026\nSehr geehrter Herr Muster,\nIhr Beitrag ändert sich.\nMit freundlichen Grüßen";
     const LETTER_C: &str = "Beispiel GmbH · Musterweg 1 · 12345 Musterstadt\nRechnung\nDatum: 03.12.2026\nSehr geehrte Damen und Herren,\nanbei die Rechnung für Dezember.";
+
+    #[test]
+    fn a_table_going_on_is_not_split() {
+        let page = |d: &str| {
+            format!(
+                "Datum Typ Textzeile Interne ID Betrag\n{d} Zahlung Gebühr 4711 10,00 €\n{d} Zahlung Gebühr 4712 12,00 €"
+            )
+        };
+        let (a, b, c) = (page("03.11.2026"), page("24.11.2026"), page("10.02.2027"));
+        assert!(cuts(&[&a, &b, &c]).is_empty());
+    }
 
     #[test]
     fn splits_a_pile_into_letters() {
