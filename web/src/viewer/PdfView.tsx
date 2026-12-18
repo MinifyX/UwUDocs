@@ -253,7 +253,7 @@ export function PdfView({
   const onScroll = () => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    const y = scroller.scrollTop + scroller.clientHeight * 0.35;
+    const y = scroller.scrollTop + scroller.clientHeight / 2;
     let n = 1;
     for (let i = 1; i <= count; i++) if ((pageEls.current[i]?.offsetTop ?? Infinity) <= y) n = i;
     const el = pageEls.current[n];
@@ -319,7 +319,13 @@ export function PdfView({
   const onCurrent = useCallback((el: HTMLElement) => {
     if (!scrollToHit.current) return;
     scrollToHit.current = false;
-    el.scrollIntoView({ block: "center", inline: "nearest" });
+    // Only the viewer scrolls, not the page around it.
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const r = el.getBoundingClientRect();
+    const box = sc.getBoundingClientRect();
+    sc.scrollTop += r.top - box.top - sc.clientHeight / 2;
+    sc.scrollLeft += Math.max(0, r.right - box.right + 24) - Math.max(0, box.left - r.left + 24);
   }, []);
   const openSearch = () => {
     setSearch((s) => ({ ...s, open: true }));
