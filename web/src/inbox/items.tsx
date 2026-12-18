@@ -97,6 +97,12 @@ export function FactChips({ doc }: { doc: api.Doc }) {
   );
 }
 
+/** Keeps the copy instead of the original: no longer a duplicate, the original goes to the bin. */
+export async function keepCopy(copy: api.Doc, original: api.Doc) {
+  await api.dismiss(copy.id, "duplicate");
+  await api.remove(original.id);
+}
+
 /** Only PDFs and JPEG pictures can be put into one PDF (the server refuses the rest). */
 export const mergeable = (d: api.Doc) => d.content_type === "application/pdf" || d.content_type === "image/jpeg";
 
@@ -193,12 +199,18 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
       );
       break;
     }
-    case "duplicate":
+    case "duplicate": {
+      const o = d.duplicate_of ? w.find(d.duplicate_of) : undefined;
       buttons = (
         <>
           <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(() => api.remove(d.id), "Kopie in den Papierkorb gelegt.", true)}>
-            Diese Kopie löschen
+            {o ? "Original behalten" : "Diese Kopie löschen"}
           </Button>
+          {o && (
+            <Button size="sm" disabled={busy} onClick={() => void act(() => keepCopy(d, o), "Original in den Papierkorb gelegt, die Kopie bleibt.", true)}>
+              Kopie behalten
+            </Button>
+          )}
           <Button size="sm" disabled={busy} onClick={() => void act(() => api.dismiss(d.id, "duplicate"), "Gemerkt: kein Duplikat.")}>
             Beide behalten
           </Button>
@@ -206,6 +218,7 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
         </>
       );
       break;
+    }
     case "purchase": {
       const others = item.others ?? [];
       buttons = (
