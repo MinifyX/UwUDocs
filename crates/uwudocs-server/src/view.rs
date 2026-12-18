@@ -52,16 +52,38 @@ pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
     blob_path(st, &format!("{id}.pdf"))
 }
 
+/// One conversion at a time, checked against the cache once its turn comes: the viewer and a
+/// thumbnail asking at once convert once.
+static CONVERTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Requests waiting for their turn; past this many the next is refused (each holds its file).
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_WAITING: usize = 8;
+
+async fn cached_pdf(s: &Arc<Session>, path: &std::path::Path, aad: &str) -> Option<Vec<u8>> {
+    let sealed = tokio::fs::read(path).await.ok()?;
+    let (k, a) = (s.clone(), aad.to_owned());
+    let pdf =
+        tokio::task::spawn_blocking(move || k.data_key.decrypt_chunked(a.as_bytes(), &sealed)).await.ok()?.ok()?;
+    Some(pdf.to_vec())
+}
+
 /// The Office file as PDF: from the cache, else converted now and cached.
 pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &str) -> Result<Vec<u8>, ApiError> {
+    use std::sync::atomic::Ordering;
     // Its own associated data: the cached PDF can never pass for the document itself.
     let aad = format!("{id}.pdf");
     let path = pdf_cache(st, id);
-    if let Ok(sealed) = tokio::fs::read(&path).await {
-        let (k, a) = (s.clone(), aad.clone());
-        if let Ok(pdf) = tokio::task::spawn_blocking(move || k.data_key.decrypt_chunked(a.as_bytes(), &sealed)).await? {
-            return Ok(pdf.to_vec());
-        }
+    if let Some(pdf) = cached_pdf(s, &path, &aad).await {
+        return Ok(pdf);
+    }
+    if WAITING.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        return Err(ApiError::Unprocessable("Gerade werden viele Dateien umgewandelt. Bitte gleich noch einmal."));
+    }
+    let turn = CONVERTING.lock().await;
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+    if let Some(pdf) = cached_pdf(s, &path, &aad).await {
+        return Ok(pdf);
     }
     let plain = plaintext(st, s, id).await?;
     let pdf = st.extractor.office_pdf(&plain, ext).await.map_err(ApiError::Unprocessable)?;
@@ -71,6 +93,7 @@ pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &
     let tmp = blob_path(st, &format!("{id}.pdf.tmp"));
     tokio::fs::write(&tmp, &sealed).await?;
     tokio::fs::rename(&tmp, &path).await?;
+    drop(turn);
     // Deleted for good while converting: no cache may outlive the document.
     if meta_of(st, s, id).is_none() {
         let _ = tokio::fs::remove_file(&path).await;

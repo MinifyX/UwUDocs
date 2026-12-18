@@ -45,6 +45,25 @@ pub struct Extractor {
 
 /// Longest an Office conversion may take before LibreOffice is killed.
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(90);
+/// LibreOffice settings for converting: no macros, links never updated, formulas not computed on
+/// load, every web request through a proxy that does not exist.
+const OFFICE_PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="OOXMLRecalcMode" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="ODFRecalcMode" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetProxyType" oor:op="fuse"><value>1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPProxyPort" oor:op="fuse"><value>9</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyName" oor:op="fuse"><value>127.0.0.1</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetHTTPSProxyPort" oor:op="fuse"><value>9</value></prop></item>
+<item oor:path="/org.openoffice.Inet/Settings"><prop oor:name="ooInetNoProxy" oor:op="fuse"><value></value></prop></item>
+</oor:items>
+"#;
 
 impl Default for Extractor {
     fn default() -> Self {
@@ -409,6 +428,11 @@ impl Extractor {
             tracing::warn!("soffice: no temporary directory: {e}");
             FAILED
         })?;
+        // No fetching while converting: linked pictures, OLE links and Calc's WEBSERVICE could
+        // reach other hosts (or local files) from inside the server.
+        let user = dir.0.join("profile/user");
+        std::fs::create_dir_all(&user).map_err(|_| FAILED)?;
+        std::fs::write(user.join("registrymodifications.xcu"), OFFICE_PROFILE).map_err(|_| FAILED)?;
         let file = dir.0.join(format!("in.{ext}"));
         tokio::fs::write(&file, input).await.map_err(|_| FAILED)?;
         let mut cmd = tokio::process::Command::new(&self.soffice);
@@ -420,6 +444,9 @@ impl Extractor {
             .env("HOME", &dir.0)
             // Its own temporary files too: a killed run must not leave plaintext in /tmp.
             .env("TMPDIR", &dir.0)
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("no_proxy", "")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
