@@ -1,9 +1,12 @@
-//! After documents were read: which are the same document twice, and which goes on from another
-//! (pages of one letter scanned as two documents). Both only as notes on the document; the person
-//! deletes the copy or puts the two together with one click, or says the note is wrong.
+//! After documents were read: which are the same document twice, which goes on from another
+//! (pages of one letter scanned as two documents), and which papers belong to one purchase (bill,
+//! payment receipt, order confirmation, printed mail). All only as notes on the document; the
+//! person deletes the copy or puts the two together with one click, or says the note is wrong.
 
 use std::collections::HashSet;
 use std::sync::Arc;
+
+use uwudocs_recognize::purchase::{self, Paper};
 
 use crate::documents::{Extracted, Meta, extracted_aad, job_again, meta_of, sealed_extracted, start_job};
 use crate::{AppState, Session};
@@ -29,11 +32,13 @@ struct Doc {
     badness: usize,
     not_duplicate: Vec<String>,
     not_together: Vec<String>,
+    paper: Paper,
 }
 
 fn doc(id: String, created_at: i64, ex: &Extracted, meta: &Meta) -> Doc {
     let pages: Vec<&str> = ex.text.split('\x0c').collect();
     let cut = |t: &str| t.chars().take(3000).collect::<String>();
+    let paper = paper(&id, ex, created_at);
     Doc {
         id,
         created_at,
@@ -49,7 +54,30 @@ fn doc(id: String, created_at: i64, ex: &Extracted, meta: &Meta) -> Doc {
         badness: ex.quality.len(),
         not_duplicate: ex.not_duplicate.clone(),
         not_together: ex.not_together.clone(),
+        paper,
     }
+}
+
+fn paper(id: &str, ex: &Extracted, created_at: i64) -> Paper {
+    let mut p = Paper::new(id, &ex.text, &ex.fields);
+    p.badness = ex.quality.len();
+    p.created_at = created_at;
+    p.not_purchase = ex.not_purchase.clone();
+    p
+}
+
+/// For each document, the main paper of its purchase and whether it is paid. Copies take no part.
+fn purchases(docs: &[Doc], copies: &[Option<String>]) -> (Vec<Option<String>>, Vec<bool>) {
+    let at: Vec<usize> = (0..docs.len()).filter(|&i| copies[i].is_none()).collect();
+    let papers: Vec<Paper> = at.iter().map(|&i| docs[i].paper.clone()).collect();
+    let (main, paid) = purchase::group(&papers);
+    let mut same = vec![None; docs.len()];
+    let mut out_paid = vec![false; docs.len()];
+    for (k, &i) in at.iter().enumerate() {
+        same[i] = main[k].map(|m| docs[at[m]].id.clone());
+        out_paid[i] = paid[k];
+    }
+    (same, out_paid)
 }
 
 fn same_document(a: &Doc, b: &Doc) -> bool {
@@ -144,13 +172,20 @@ fn run(st: &AppState, s: &Session) {
     }
     let copies = duplicates(&docs);
     let goes_on = continuations(&docs, &copies);
+    let (same, paid) = purchases(&docs, &copies);
     for (i, d) in docs.iter().enumerate() {
         let Some((old, mut ex)) = sealed_extracted(st, s, &d.id) else { continue };
-        if ex.duplicate_of == copies[i] && ex.merge_with == goes_on[i] {
+        if ex.duplicate_of == copies[i]
+            && ex.merge_with == goes_on[i]
+            && ex.same_purchase == same[i]
+            && ex.paid == paid[i]
+        {
             continue;
         }
         ex.duplicate_of = copies[i].clone();
         ex.merge_with = goes_on[i].clone();
+        ex.same_purchase = same[i].clone();
+        ex.paid = paid[i];
         let Ok(json) = serde_json::to_vec(&ex) else { continue };
         let sealed = s.data_key.seal(&extracted_aad(&d.id), &json);
         // Only if nobody changed it meanwhile.
@@ -187,6 +222,7 @@ mod tests {
             badness: 0,
             not_duplicate: vec![],
             not_together: vec![],
+            paper: Paper::new(id, text, &uwudocs_recognize::recognize(text)),
         }
     }
 
@@ -213,5 +249,19 @@ mod tests {
         let docs = [p1, p2, other];
         let goes_on = continuations(&docs, &[None, None, None]);
         assert_eq!(goes_on, [None, Some("p1".to_owned()), None]);
+    }
+
+    #[test]
+    fn purchases_leave_copies_out() {
+        let bill =
+            "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0007\nDatum: 03.11.2026\nGesamtbetrag 12,00 €";
+        let receipt =
+            "Beispiel Software GmbH\nZahlungsbeleg\nRechnungsnummer AB12CD-0007\nBezahlt am 03.11.2026\nBetrag 12,00 €";
+        let docs = [d("r", 100, receipt, "1"), d("b", 200, bill, "2"), d("c", 300, bill, "2")];
+        let copies = duplicates(&docs);
+        assert_eq!(copies, [None, None, Some("b".to_owned())]);
+        let (same, paid) = purchases(&docs, &copies);
+        assert_eq!(same, [Some("b".to_owned()), None, None]);
+        assert_eq!(paid, [false, true, false]);
     }
 }

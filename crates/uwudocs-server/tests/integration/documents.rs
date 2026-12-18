@@ -699,3 +699,82 @@ async fn the_list_reads_in_batches_and_misses_none() {
     let ids: std::collections::HashSet<_> = docs.iter().map(|d| d["id"].as_str().unwrap().to_owned()).collect();
     assert_eq!((docs.len(), ids.len()), (70, 70));
 }
+
+#[tokio::test]
+async fn papers_of_one_purchase_count_once_and_can_be_put_together() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let bill = "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0007\nDatum: 03.11.2026\nPro-Abo November\nGesamtbetrag 12,00 €";
+    let receipt =
+        "Beispiel Software GmbH\nZahlungsbeleg\nRechnungsnummer AB12CD-0007\nBezahlt am 03.11.2026\nBetrag 12,00 €";
+    let next_month = "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0008\nDatum: 03.12.2026\nPro-Abo Dezember\nGesamtbetrag 12,00 €";
+    let mut ids = Vec::new();
+    for (name, text) in [("Rechnung.txt", bill), ("Beleg.txt", receipt), ("Dezember.txt", next_month)] {
+        let id = upload_file(&t, &token, name, "text/plain", text.as_bytes().to_vec()).await;
+        processed(&t, &token, &id).await;
+        ids.push(id);
+    }
+    let (b, r, n) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
+    let doc = |docs: &[Value], id: &str| docs.iter().find(|d| d["id"] == id).unwrap().clone();
+    // The check runs in the background: wait for it (at most 30 s).
+    let mut docs = Vec::new();
+    for _ in 0..3000 {
+        docs = list(&t, &token, "/api/documents").await;
+        if doc(&docs, r)["same_purchase"] == b {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(doc(&docs, r)["same_purchase"], b, "the receipt belongs to the bill");
+    assert_eq!(doc(&docs, b)["paid"], true);
+    assert_eq!(doc(&docs, b)["same_purchase"], Value::Null);
+    assert_eq!(doc(&docs, n)["same_purchase"], Value::Null, "next month's bill is its own purchase");
+    assert_eq!(doc(&docs, n)["paid"], false);
+
+    // "Not of this purchase": kept, and the bill is no longer paid.
+    let no = authed("POST", &format!("/api/documents/{r}/dismiss"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"what":"purchase"}"#))
+        .unwrap();
+    assert_eq!(call(&t, no).await.0, StatusCode::OK);
+    for _ in 0..3000 {
+        docs = list(&t, &token, "/api/documents").await;
+        if doc(&docs, b)["paid"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(doc(&docs, b)["paid"], false);
+    assert_eq!(doc(&docs, r)["same_purchase"], Value::Null);
+
+    // Putting a picture behind a PDF by hand; text files cannot be put together.
+    let a = upload_file(&t, &token, "Rechnung.pdf", "application/pdf", pdf(&["A", "B"])).await;
+    let jpeg = uwudocs_server::picture::Rgb { w: 4, h: 6, px: vec![200; 72] }.jpeg().unwrap();
+    let c = upload_file(&t, &token, "Beleg.jpg", "image/jpeg", jpeg).await;
+    processed(&t, &token, &a).await;
+    processed(&t, &token, &c).await;
+    let merge = |id: &str, with: &str| {
+        authed("POST", &format!("/api/documents/{id}/merge"), &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "with": with }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(call(&t, merge(&c, &c)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&t, merge(&c, b)).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&t, merge(&c, &"f".repeat(64))).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = call(&t, merge(&c, &a)).await;
+    assert_eq!(status, StatusCode::OK);
+    let both = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, file) =
+        call(&t, authed("GET", &format!("/api/documents/{both}"), &token).body(Body::empty()).unwrap()).await;
+    assert_eq!(lopdf::Document::load_mem(&file).unwrap().get_pages().len(), 3);
+    let trash: Vec<String> =
+        list(&t, &token, "/api/trash").await.iter().map(|d| d["id"].as_str().unwrap().to_owned()).collect();
+    assert!(trash.contains(&a) && trash.contains(&c));
+    let undo = authed("POST", &format!("/api/documents/{both}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+    let docs = list(&t, &token, "/api/documents").await;
+    assert!(docs.iter().any(|d| d["id"] == a.as_str()) && docs.iter().any(|d| d["id"] == c.as_str()));
+}

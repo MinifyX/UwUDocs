@@ -85,11 +85,38 @@ pub(crate) struct Extracted {
     pub(crate) split_at: Vec<u32>,
     #[serde(default)]
     pub(crate) not_split: bool,
+    /// Why another document may begin at the pages of `split_at`, in words for the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) split_why: Vec<SplitWhy>,
+    /// The main paper of the purchase this one belongs to (see `uwudocs_recognize::purchase`):
+    /// only that one counts in sums. `not_purchase`: the person said it does not belong there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) same_purchase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) not_purchase: Vec<String>,
+    /// Paid: it says so, or a payment receipt of its purchase does.
+    #[serde(default)]
+    pub(crate) paid: bool,
     /// A paper to keep safe (see `uwudocs_recognize::important`); the person's choice wins.
     #[serde(default)]
     important: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     important_by_hand: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(crate) struct SplitWhy {
+    /// Page, from 1.
+    at: u32,
+    reasons: Vec<String>,
+}
+
+/// The pages where another document may begin, and why.
+fn split_questions(pages: &[&str]) -> (Vec<u32>, Vec<SplitWhy>) {
+    uwudocs_recognize::pages::cuts_why(pages)
+        .into_iter()
+        .filter_map(|(i, _, reasons)| u32::try_from(i + 1).ok().map(|at| (at, SplitWhy { at, reasons })))
+        .unzip()
 }
 
 pub(crate) fn extracted_aad(id: &str) -> Vec<u8> {
@@ -291,7 +318,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     }
     // A pile scanned as one: its documents become documents of their own, the pile goes to the bin.
     // Where a document only may begin, the person is asked.
-    let mut split_at = Vec::new();
+    let (mut split_at, mut split_why) = (Vec::new(), Vec::new());
     if !old.edited && crate::extract::is_pdf(&file) && read.pages.len() > 1 {
         let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();
         let cuts = uwudocs_recognize::pages::cuts(&texts);
@@ -312,7 +339,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             return;
         }
         if !old.not_split && meta.merged_from.is_empty() {
-            split_at = cuts.iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect();
+            (split_at, split_why) = split_questions(&texts);
         }
     }
     let text = truncate(read.text(), MAX_TEXT);
@@ -333,6 +360,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         turned,
         sha256: sha256_hex(&file),
         split_at,
+        split_why,
         ..old
     };
     save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
@@ -477,6 +505,7 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
             };
             q.query_map([s.user_id], |r| r.get(0)).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
         };
+        let mut refreshed = false;
         for id in ids {
             let old: Option<Vec<u8>> = st
                 .db
@@ -503,15 +532,15 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
             };
             // Older piles get the question too (only new scans are split without asking).
             let pages: Vec<&str> = ex.text.split(crate::extract::PAGE_BREAK).collect();
-            let split_at = if ex.edited {
-                ex.split_at.clone()
+            let (split_at, split_why) = if ex.edited {
+                (ex.split_at.clone(), ex.split_why.clone())
             } else if ex.not_split || pages.len() < 2 || meta_of(&st, &s, &id).is_none_or(|m| !m.merged_from.is_empty())
             {
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
-                uwudocs_recognize::pages::cuts(&pages).iter().filter_map(|c| u32::try_from(c.0 + 1).ok()).collect()
+                split_questions(&pages)
             };
-            let new = Extracted { fields, split_at, important, version: uwudocs_recognize::VERSION, ..ex };
+            let new = Extracted { fields, split_at, split_why, important, version: uwudocs_recognize::VERSION, ..ex };
             let Ok(json) = serde_json::to_vec(&new) else { continue };
             let sealed = s.data_key.seal(&extracted_aad(&id), &json);
             // Only if nobody changed it meanwhile: a correction made now wins.
@@ -523,8 +552,13 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
                 tracing::error!("sorting documents again: {e}");
                 return;
             }
+            refreshed = true;
         }
         sort_into_areas(&st, &s);
+        // Purchases and copies by the new rules.
+        if refreshed {
+            crate::review::start(&st, &s);
+        }
     });
 }
 
@@ -848,6 +882,9 @@ fn summary(
         "duplicate_of": e.and_then(|e| e.duplicate_of.as_deref()),
         "merge_with": e.and_then(|e| e.merge_with.as_deref()),
         "split_at": e.map_or(&[][..], |e| &e.split_at[..]),
+        "split_why": e.map_or(&[][..], |e| &e.split_why[..]),
+        "same_purchase": e.and_then(|e| e.same_purchase.as_deref()),
+        "paid": e.is_some_and(|e| e.paid),
         "split_from": m.split_from,
         "merged": !m.merged_from.is_empty(),
         "photos": e.and_then(|e| e.photos.as_ref()).map(|p| json!({
@@ -1504,15 +1541,25 @@ pub async fn dismiss(
         }
         "split" => {
             ex.split_at.clear();
+            ex.split_why.clear();
             ex.not_split = true;
         }
-        _ => return Err(ApiError::BadRequest("what: quality, duplicate, merge, photo or split")),
+        "purchase" => {
+            if let Some(p) = ex.same_purchase.take() {
+                ex.not_purchase.push(p);
+            }
+        }
+        _ => return Err(ApiError::BadRequest("what: quality, duplicate, merge, photo, split or purchase")),
     }
     let sealed = s.data_key.seal(&extracted_aad(&id), &serde_json::to_vec(&ex)?);
     st.db
         .lock()
         .expect("db lock")
         .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    if body.what == "purchase" {
+        // The main paper may no longer be paid.
+        crate::review::start(&st, &s);
+    }
     Ok(Json(json!({})))
 }
 
@@ -1525,20 +1572,32 @@ pub(crate) async fn plaintext(st: &AppState, s: &Arc<Session>, id: &str) -> Resu
     Ok(plain.to_vec())
 }
 
-/// Puts this document's pages after those of the one it likely goes on from (`merge_with`), as a
-/// new document; both go to the bin.
+#[derive(Deserialize)]
+pub struct MergeWith {
+    with: String,
+}
+
+/// Puts this document's pages after those of the one it likely goes on from (`merge_with`), or
+/// of the one given (`{"with": id}`, e.g. the bill of the same purchase), as a new document; both
+/// go to the bin. PDFs and JPEG pictures.
 pub async fn merge(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Option<Json<MergeWith>>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let (_, ex) = owned_extracted(&st, &s, &id)?;
-    let first = ex.and_then(|e| e.merge_with).ok_or(ApiError::Conflict("nothing to merge with"))?;
+    let first = match body {
+        Some(Json(b)) if b.with == id => return Err(ApiError::BadRequest("with: another document")),
+        Some(Json(b)) => b.with,
+        None => ex.and_then(|e| e.merge_with).ok_or(ApiError::Conflict("nothing to merge with"))?,
+    };
     let meta = meta_of(&st, &s, &first).ok_or(ApiError::NotFound)?;
     let (a, b) = (plaintext(&st, &s, &first).await?, plaintext(&st, &s, &id).await?);
-    if !crate::extract::is_pdf(&a) || !crate::extract::is_pdf(&b) {
-        return Err(ApiError::Conflict("only PDFs can be put together"));
+    let page_like = |f: &[u8]| crate::extract::is_pdf(f) || crate::pdf::jpeg_size(f).is_some();
+    if !page_like(&a) || !page_like(&b) {
+        return Err(ApiError::Conflict("only PDFs and JPEG pictures can be put together"));
     }
     let len = a.len().to_string();
     let both = st
@@ -1551,8 +1610,12 @@ pub async fn merge(
             .lock()
             .expect("db lock")
             .query_row("SELECT created_at FROM documents WHERE id = ?1", [&first], |r| r.get(0))?;
+    let filename = match meta.filename.rsplit_once('.') {
+        Some((stem, ext)) if !ext.eq_ignore_ascii_case("pdf") => format!("{stem}.pdf"),
+        _ => meta.filename,
+    };
     let m = Meta {
-        filename: meta.filename,
+        filename,
         content_type: "application/pdf".into(),
         source: meta.source,
         merged_from: vec![first.clone(), id.clone()],
