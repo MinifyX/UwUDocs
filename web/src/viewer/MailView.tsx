@@ -13,7 +13,10 @@ const srcdoc = (html: string) =>
   `<style>html{color-scheme:light}body{margin:16px;font:15px/1.5 system-ui,sans-serif;color:#222;background:#fff;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style></head><body>${html}</body></html>`;
 
 const size = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1).replace(".", ",")} MB`);
-const date = (iso: string) => new Date(iso).toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" });
+const date = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("de-DE", { dateStyle: "full", timeStyle: "short" });
+};
 
 /** A mail: its head, the body (HTML in a locked frame, or the plain text) and the attachments. */
 export function MailView({ id, frame }: { id: string; frame: Frame }) {

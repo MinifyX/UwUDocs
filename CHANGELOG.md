@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (18.12.2026)
+
+- Eigener Dokumentenviewer statt des eingebauten PDF-Viewers des Browsers: alle Seiten untereinander, Zoom (auch Strg+Mausrad und Pinch), Seitenbreite/ganze Seite, Drehen, Seitenzahl eingeben, Miniaturen, Suche im Dokument mit markierten Treffern, Text markieren und kopieren, Drucken, Herunterladen, Vollbild und Tastenkürzel. Aus einer Suche geöffnet springt er auf den Treffer.
+- Abgelegte Mails sehen aus wie Mails: Kopf mit Von/An/Cc/Datum, Inhalt abgeschottet ohne Skripte und ohne externe Bilder, Anhänge zum Herunterladen.
+- Word-, Excel-, PowerPoint- und OpenDocument-Dateien werden auf dem Server mit LibreOffice in PDF umgewandelt (beim ersten Ansehen, danach verschlüsselt zwischengespeichert) und wie PDFs angezeigt, auch als Miniatur. Beim Umwandeln lädt LibreOffice nichts nach (keine Makros, keine Verknüpfungen, kein Netz).
+- Dokumente ohne Seitenbild zeigen in Eingang und Großansicht ihren gelesenen Text statt leerer Kästen.
+- Image: Debian statt distroless (für LibreOffice); `compose.yaml` braucht `tmpfs: /tmp`.
+
 ## 0.3.1 (18.12.2026)
 
 - Eingang: Jeder Eintrag lässt sich direkt in den Papierkorb legen.
