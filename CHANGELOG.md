@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 (18.12.2026)
+
+- Scanner-Streifen werden automatisch entfernt: dünne waagerechte oder senkrechte Linien von Staub auf dem Scannerglas, die über die ganze Seite bis in beide leeren Ränder und durch Text laufen. Gedruckte Linien (Tabellen, Unterstreichungen, Unterschriftslinien, Formulare, Leisten im Briefkopf oder in der Fußzeile) bleiben. Das Original liegt im Papierkorb, im Dokument steht „Scanner-Streifen entfernt“ mit Rückgängig. Vorhandene Dokumente werden nach dem Update einmal im Hintergrund durchgesehen.
+- Doppelt: Im Vergleich lässt sich auswählen, welche Fassung bleibt („Dieses behalten“ unter jeder Seite, „Original behalten“ / „Kopie behalten“); die andere kommt in den Papierkorb.
+
 ## 0.4.0 (18.12.2026)
 
 - Eigener Dokumentenviewer statt des eingebauten PDF-Viewers des Browsers: alle Seiten untereinander, Zoom (auch Strg+Mausrad und Pinch), Seitenbreite/ganze Seite, Drehen, Seitenzahl eingeben, Miniaturen, Suche im Dokument mit markierten Treffern, Text markieren und kopieren, Drucken, Herunterladen, Vollbild und Tastenkürzel. Aus einer Suche geöffnet springt er auf den Treffer.

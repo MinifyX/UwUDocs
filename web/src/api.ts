@@ -73,8 +73,10 @@ export interface Doc {
   trashed_at: number | null;
   /** A scan of photos only, on its way to Immich. */
   photos?: Photos | null;
-  /** Pages made readable; the original lies in the bin. */
+  /** Pages changed on their own (the original lies in the bin): of them made readable, and with scanner streaks wiped out. */
   enhanced?: number[];
+  lightened?: number[];
+  streaks?: number[];
   /** Pages (from 1) where another document may begin: a question to the person. */
   split_at?: number[];
   /** An important paper (certificate, ID, will …): found by the server or set by hand. */

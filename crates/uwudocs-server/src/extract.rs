@@ -197,6 +197,20 @@ fn from_tsv(tsv: &str) -> Option<(String, Option<f32>, u32)> {
     Some((text, (weight > 0.0).then(|| sum / weight), words))
 }
 
+/// The text layer page by page: pdftotext ends every page with a form feed.
+fn layers(layer: &str) -> Vec<&str> {
+    let mut layers: Vec<&str> = layer.split('\x0c').collect();
+    if layers.last().is_some_and(|l| l.trim().is_empty()) && layers.len() > 1 {
+        layers.pop();
+    }
+    layers
+}
+
+/// A page without a usable text layer: drawn and read by OCR.
+fn scanned(layer: Option<&str>) -> bool {
+    layer.is_none_or(|l| letters(l) < MIN_TEXT_CHARS || uwudocs_recognize::pages::garbled(l))
+}
+
 /// Brightness, contrast and sharpness of a binary PGM (what `pdftoppm -gray` writes).
 fn looks(pgm: &[u8]) -> Option<Looks> {
     let (w, h, channels, px) = crate::picture::pnm(pgm)?;
@@ -282,14 +296,15 @@ impl Extractor {
         Some(Read { pages: vec![Page { text: text?, ..Page::default() }], upright: None })
     }
 
-    async fn read_pdf(&self, pdf: &[u8]) -> Option<Read> {
+    /// The PDF's text layer, all pages.
+    async fn layer(&self, pdf: &[u8]) -> String {
         let layer = self.run(&self.pdftotext, &["-layout", "-enc", "UTF-8", "-", "-"], pdf, MAX_OUTPUT).await;
-        let layer = layer.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        // pdftotext ends every page with a form feed.
-        let mut layers: Vec<&str> = layer.split('\x0c').collect();
-        if layers.last().is_some_and(|l| l.trim().is_empty()) && layers.len() > 1 {
-            layers.pop();
-        }
+        layer.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
+
+    async fn read_pdf(&self, pdf: &[u8]) -> Option<Read> {
+        let layer = self.layer(pdf).await;
+        let layers = layers(&layer);
         let known = !layer.is_empty();
         let mut pages = Vec::new();
         let mut turns = Vec::new();
@@ -298,7 +313,7 @@ impl Extractor {
             if known && layer_n.is_none() {
                 break;
             }
-            let scanned = layer_n.is_none_or(|l| letters(l) < MIN_TEXT_CHARS || uwudocs_recognize::pages::garbled(l));
+            let scanned = scanned(layer_n);
             let mut page = Page { text: layer_n.unwrap_or_default().to_owned(), ocr: scanned, ..Page::default() };
             // pdftoppm fails for a page past the end: that is where the document stops.
             let Some(pgm) = self.render(pdf, n).await else {
@@ -349,11 +364,11 @@ impl Extractor {
         crate::picture::Rgb::from_pnm(&ppm)?.jpeg().ok()
     }
 
-    /// One page in colour (PPM).
+    /// One page in colour (PPM); nothing that is no picture goes on to `picture`.
     async fn render_colour(&self, pdf: &[u8], n: u32) -> Option<Vec<u8>> {
         let p = n.to_string();
         let args = ["-r", "200", "-scale-to", "3500", "-f", &p, "-l", &p, "-singlefile", "-"];
-        self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| !b.is_empty())
+        self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| crate::picture::pnm(b).is_some())
     }
 
     /// The photos lying on page `n`, cut out and upright, as JPEGs.
@@ -378,19 +393,36 @@ impl Extractor {
         String::from_utf8_lossy(&out).trim().parse().ok()
     }
 
-    /// Page `n` made readable (see `picture::enhance`) and read again: the JPEG, its size in pixels,
-    /// and the page as read from it.
-    pub async fn enhance_page(&self, pdf: &[u8], n: u32) -> Option<(Vec<u8>, u32, u32, Page)> {
+    /// Page `n` with its scanner streaks wiped out (see `picture::find_streaks`) and, when
+    /// `lighten`, made readable (see `picture::enhance`), then read again: the JPEG, its size in
+    /// pixels, the page as read from it and how many streaks went. `None` when neither was asked
+    /// for or found.
+    pub async fn enhance_page(&self, pdf: &[u8], n: u32, lighten: bool) -> Option<(Vec<u8>, u32, u32, Page, u32)> {
         let ppm = self.render_colour(pdf, n).await?;
-        let out = self.run(&self.pdftool, &["picture", "enhance"], &ppm, MAX_PICTURE).await?;
+        let how = if lighten { "enhance" } else { "streaks" };
+        let out = self.run(&self.pdftool, &["picture", how], &ppm, MAX_PICTURE).await?;
         let parts = crate::picture::frames(&out)?;
         let (jpeg, pgm) = (parts.first()?, parts.get(1)?);
+        let streaks = std::str::from_utf8(parts.get(2)?).ok()?.parse().ok()?;
         let (w, h, _, _) = crate::picture::pnm(pgm)?;
         let mut page = Page::default();
         if !self.ocr_into(pgm, &mut page).await {
             return None;
         }
-        Some((jpeg.to_vec(), u32::try_from(w).ok()?, u32::try_from(h).ok()?, page))
+        Some((jpeg.to_vec(), u32::try_from(w).ok()?, u32::try_from(h).ok()?, page, streaks))
+    }
+
+    /// Whether page `n` has scanner streaks; nothing is read.
+    pub async fn has_streaks(&self, pdf: &[u8], n: u32) -> bool {
+        let Some(ppm) = self.render_colour(pdf, n).await else { return false };
+        self.run(&self.pdftool, &["picture", "streaks"], &ppm, MAX_PICTURE).await.is_some_and(|out| !out.is_empty())
+    }
+
+    /// The pages (from 1) of a PDF with `pages` pages that are scans: no usable text layer.
+    pub async fn scanned_pages(&self, pdf: &[u8], pages: u32) -> Vec<u32> {
+        let layer = self.layer(pdf).await;
+        let layers = layers(&layer);
+        (1..=pages.min(MAX_PAGES)).filter(|&n| scanned(layers.get(n as usize - 1).copied())).collect()
     }
 
     async fn orientation(&self, picture: &[u8]) -> Option<i64> {

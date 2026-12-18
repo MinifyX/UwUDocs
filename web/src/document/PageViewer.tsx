@@ -21,6 +21,7 @@ export function PageViewer({
   start = 1,
   cuts = [],
   onCuts,
+  captions,
   footer,
   onClose,
 }: {
@@ -31,6 +32,8 @@ export function PageViewer({
   cuts?: number[];
   /** Given: the cuts can be set and removed here (button above the page, gaps in the strip). */
   onCuts?: (cuts: number[]) => void;
+  /** Under each page when comparing (default: the document's name), e.g. a button to keep it. */
+  captions?: ReactNode[];
   footer?: ReactNode;
   onClose: () => void;
 }) {
@@ -107,8 +110,8 @@ export function PageViewer({
               if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(e.clientY - s.y)) go(page + (dx < 0 ? 1 : -1));
             }}
           >
-            {docs.map((d) => (
-              <Page key={d.id} doc={d} page={page} pages={countOf(d)} onPages={onPages} caption={docs.length > 1 ? label(d) : undefined} />
+            {docs.map((d, i) => (
+              <Page key={d.id} doc={d} page={page} pages={countOf(d)} onPages={onPages} caption={captions?.[i] ?? (docs.length > 1 ? label(d) : undefined)} />
             ))}
           </div>
           <IconButton icon={ChevronRight} label="Nächste Seite" aria-disabled={page >= pages} onClick={() => go(page + 1)} className="aria-disabled:opacity-40 max-sm:hidden" />
@@ -144,7 +147,7 @@ function Page({
   page: number;
   pages: number;
   onPages: (id: string, n: number) => void;
-  caption?: string;
+  caption?: ReactNode;
 }) {
   // Photos: the picture itself; mails and the rest: the text read from them.
   const photo = !paged(doc) && pictured(doc);
@@ -174,7 +177,7 @@ function Page({
           <Spinner />
         )}
       </div>
-      {caption && <figcaption className="max-w-full truncate text-meta text-muted">{caption}</figcaption>}
+      {caption && <figcaption className="flex max-w-full flex-wrap items-center justify-center gap-2 text-meta text-muted">{caption}</figcaption>}
     </figure>
   );
 }

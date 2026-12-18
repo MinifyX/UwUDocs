@@ -32,15 +32,24 @@ fn setup() -> T {
 
 /// `layer`: what the stand-in pdftotext prints (pages ended by form feeds, like the real one).
 fn setup_with(layer: &str) -> T {
+    setup_drawing(layer, None)
+}
+
+/// With a stand-in pdftoppm that draws every page as the picture in the file `page`.
+fn setup_drawing(layer: &str, page: Option<&std::path::Path>) -> T {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::open(&dir.path().join("data")).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    let pdftoppm = fake_program(&bin, "pdftoppm", "PNG");
+    if let Some(page) = page {
+        std::fs::write(&pdftoppm, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", page.display())).unwrap();
+    }
     let mut ex = uwudocs_server::extract::Extractor::with_programs(
         &fake_program(&bin, "tesseract", SCANNED),
         &fake_program(&bin, "pdftotext", layer),
-        &fake_program(&bin, "pdftoppm", "PNG"),
+        &pdftoppm,
     );
     // PDF changes run in the real server binary, as in production.
     ex.pdftool = env!("CARGO_BIN_EXE_uwudocs-server").into();
@@ -806,4 +815,117 @@ async fn papers_of_one_purchase_count_once_and_can_be_put_together() {
     assert!(wait(json!(b2)).await);
     assert_eq!(call(&t, del(&b2)).await.0, StatusCode::OK);
     assert!(wait(Value::Null).await, "the receipt counts again once its bill is gone");
+}
+
+/// A scanned letter at 72 dpi as pdftoppm draws it (PPM): lines of "letters", and with `streak`
+/// a yellow-green line 2 pixels thick across the whole page, through a line of text.
+fn scanned_letter(streak: bool) -> Vec<u8> {
+    let (w, h) = (600usize, 850usize);
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            let (tx, ty) = (x.wrapping_sub(100), y.wrapping_sub(140));
+            let (cx, cy) = (tx % 11, ty % 30);
+            let letter = tx < 400 && ty < 600 && cy < 14 && cx < 8 && (cx < 2 || cx == 7 || cy < 2 || cy == 13);
+            out.extend(match () {
+                _ if streak && (234..236).contains(&y) => [190, 215, 70],
+                _ if letter => [30, 30, 35],
+                _ => [246, 245, 242],
+            });
+        }
+    }
+    out
+}
+
+/// The document as listed, once `done` says so.
+async fn wait_for(t: &T, token: &str, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+    processed(t, token, id).await;
+    for _ in 0..3000 {
+        let docs = list(t, token, "/api/documents").await;
+        if let Some(d) = docs.into_iter().find(|d| d["id"] == id && done(d)) {
+            return d;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("document {id} never got there");
+}
+
+#[tokio::test]
+async fn scanner_streaks_are_wiped_out_and_can_be_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.ppm");
+    std::fs::write(&page, scanned_letter(true)).unwrap();
+    // One scanned page: its text layer is too short.
+    let t = setup_drawing("x\x0c", Some(&page));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let original = pdf(&["Brief"]);
+    let id = upload_file(&t, &token, "Brief.pdf", "application/pdf", original.clone()).await;
+    let d = wait_for(&t, &token, &id, |_| true).await;
+    assert_eq!(d["streaks"], json!([1]), "{d}");
+    assert_eq!(d["enhanced"], json!([1]));
+    assert_eq!(d["lightened"], json!([]), "a clean page is not made lighter");
+    let get = || authed("GET", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap();
+    assert_ne!(call(&t, get()).await.1, original, "the page is the cleaned picture now");
+    let bin = list(&t, &token, "/api/trash").await;
+    assert_eq!(bin[0]["filename"], "Brief (Original vor dem Aufbessern).pdf");
+
+    let undo = authed("POST", &format!("/api/documents/{id}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+    let d = wait_for(&t, &token, &id, |d| d["enhanced"] == json!([])).await;
+    assert_eq!(d["streaks"], json!([]));
+    assert_eq!(call(&t, get()).await.1, original);
+    assert!(list(&t, &token, "/api/trash").await.is_empty());
+}
+
+#[tokio::test]
+async fn documents_read_before_are_looked_at_for_streaks_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.ppm");
+    std::fs::write(&page, scanned_letter(false)).unwrap();
+    let t = setup_drawing("x\x0c", Some(&page));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let login = || post_json(&t, "/api/login", json!({"name": "mini", "password": PW}));
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    let id = upload_file(&t, &token, "Alt.pdf", "application/pdf", pdf(&["Alt"])).await;
+    assert_eq!(wait_for(&t, &token, &id, |_| true).await["streaks"], json!([]));
+    // As if read by an older UwUDocs, whose pages had streaks it did not look for.
+    std::fs::write(&page, scanned_letter(true)).unwrap();
+    let db = rusqlite::Connection::open(t.data.join("uwudocs.sqlite3")).unwrap();
+    db.execute("UPDATE documents SET streaks = 0", []).unwrap();
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    let d = wait_for(&t, &token, &id, |d| d["streaks"] == json!([1])).await;
+    assert_eq!(d["status"], "done");
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 1, "the original");
+    let checked: i64 = db.query_row("SELECT streaks FROM documents WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+    assert_eq!(checked, uwudocs_server::documents::STREAKS);
+}
+
+#[tokio::test]
+async fn streaks_wiped_out_after_the_bin_was_emptied_keep_an_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.ppm");
+    std::fs::write(&page, scanned_letter(true)).unwrap();
+    let t = setup_drawing("x\x0c", Some(&page));
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let login = || post_json(&t, "/api/login", json!({"name": "mini", "password": PW}));
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    let id = upload_file(&t, &token, "Brief.pdf", "application/pdf", pdf(&["Brief"])).await;
+    wait_for(&t, &token, &id, |_| true).await;
+    // The bin emptied after 30 days, then the document read again (as the backlog does).
+    let db = rusqlite::Connection::open(t.data.join("uwudocs.sqlite3")).unwrap();
+    db.execute("DELETE FROM documents WHERE trashed_at IS NOT NULL", []).unwrap();
+    db.execute("UPDATE documents SET prepared = 0", []).unwrap();
+    let token = login().await.1["token"].as_str().unwrap().to_owned();
+    for _ in 0..3000 {
+        let read: i64 = db.query_row("SELECT prepared FROM documents WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+        if read > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 1, "the file before this cleaning");
+    let undo = authed("POST", &format!("/api/documents/{id}/undo"), &token).body(Body::empty()).unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
 }

@@ -71,11 +71,14 @@ pub(crate) struct Extracted {
     pub(crate) photos: Option<crate::immich::Photos>,
     #[serde(default)]
     pub(crate) not_photo: bool,
-    /// Pages made readable (see `picture::enhance`); the original lies in the bin as this document.
+    /// Pages made readable (see `picture::enhance`) and pages with scanner streaks wiped out (see
+    /// `picture::find_streaks`); the original lies in the bin as this document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) enhanced_from: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) enhanced_pages: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) streak_pages: Vec<u32>,
     /// The person undid the enhancing: never again.
     #[serde(default)]
     pub(crate) no_enhance: bool,
@@ -131,6 +134,9 @@ const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600)
 /// Raised when scan preparation (turning, splitting, quality) changes: documents prepared by an
 /// older one go through it again after login.
 pub const PREPARED: i64 = 1;
+/// Raised when the search for scanner streaks changes: documents looked at by an older one are
+/// looked at again after login (see `check_streaks`).
+pub const STREAKS: i64 = 1;
 /// Days a document stays in the bin.
 const KEEP_TRASHED_DAYS: i64 = 30;
 
@@ -176,8 +182,8 @@ pub(crate) fn job_again(st: &AppState, key: (&'static str, i64)) -> bool {
 fn give_up(st: &AppState, id: &str) {
     tracing::warn!("document {id} cannot be decrypted, marking it unreadable");
     let res = st.db.lock().expect("db lock").execute(
-        "UPDATE documents SET status = 'unreadable', prepared = ?2 WHERE id = ?1",
-        rusqlite::params![id, PREPARED],
+        "UPDATE documents SET status = 'unreadable', prepared = ?2, streaks = ?3 WHERE id = ?1",
+        rusqlite::params![id, PREPARED, STREAKS],
     );
     if let Err(e) = res {
         tracing::error!("marking document unreadable: {e}");
@@ -275,17 +281,21 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         crate::immich::start(st, s);
         return;
     }
-    // Faint or grey scans: their pages made readable, the original kept in the bin.
+    // Faint or grey scans: their pages made readable, the original kept in the bin. Scanner
+    // streaks are wiped out too, also on pages enhanced before (the original stays the first one).
     let mut old = old;
     if pdf
         && !old.edited
         && !old.no_enhance
-        && old.enhanced_from.is_none()
         && meta.split_from.is_none()
         && meta.merged_from.is_empty()
         && meta.original_of.is_none()
-        && let Some((better, pages)) = enhance(st, &file, &mut read.pages).await
+        && let Some((better, lightened, streaks)) =
+            enhance(st, &file, &mut read.pages, old.enhanced_from.is_none()).await
     {
+        if !streaks.is_empty() {
+            tracing::info!("document {id}: scanner streaks wiped out on pages {streaks:?}");
+        }
         let created_at: i64 = st
             .db
             .lock()
@@ -301,18 +311,34 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             original_of: Some(id.to_owned()),
             ..Meta::default()
         };
-        match store(st, s, original, created_at, file.clone().into()).await {
-            Ok(orig) => {
-                let _ = trash(st, &[orig.as_str()]);
-                match replace_file(st, s, id, &better).await {
-                    Ok(()) => {
-                        file = better;
-                        old.enhanced_from = Some(orig);
-                        old.enhanced_pages = pages;
-                    }
-                    Err(e) => tracing::error!("storing the enhanced pages of {id}: {e:?}"),
-                }
+        // The earlier original only while it is still there (the bin empties after 30 days): its
+        // days in the bin start again. Otherwise the file as it is now becomes the original.
+        let kept = old.enhanced_from.clone().filter(|o| owned_meta(st, s.user_id, o).is_ok());
+        let orig = match kept {
+            Some(orig) => {
+                let _ = st.db.lock().expect("db lock").execute(
+                    "UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NOT NULL",
+                    rusqlite::params![crate::now(), orig],
+                );
+                Ok(orig)
             }
+            None => store(st, s, original, created_at, file.clone().into()).await.inspect(|orig| {
+                let _ = trash(st, &[orig.as_str()]);
+            }),
+        };
+        match orig {
+            Ok(orig) => match replace_file(st, s, id, &better).await {
+                Ok(()) => {
+                    file = better;
+                    old.enhanced_from = Some(orig);
+                    for (all, new) in [(&mut old.enhanced_pages, lightened), (&mut old.streak_pages, streaks)] {
+                        all.extend(new);
+                        all.sort_unstable();
+                        all.dedup();
+                    }
+                }
+                Err(e) => tracing::error!("storing the enhanced pages of {id}: {e:?}"),
+            },
             Err(e) => tracing::error!("keeping the original of {id}: {e:?}"),
         }
     }
@@ -366,37 +392,45 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
 }
 
-/// Pages with `extract::issues` made readable and read again; kept only where OCR reads them at
-/// least as surely. The new PDF and the page numbers, or `None` when nothing got better.
-async fn enhance(st: &AppState, pdf: &[u8], pages: &mut [crate::extract::Page]) -> Option<(Vec<u8>, Vec<u32>)> {
+/// Scanned pages with scanner streaks wiped out and, when `lighten`, those with `extract::issues`
+/// made readable, then read again; kept only where OCR reads them at least as surely. The new PDF,
+/// the pages made lighter and the pages without their streaks now, or `None` when nothing got better.
+async fn enhance(
+    st: &AppState,
+    pdf: &[u8],
+    pages: &mut [crate::extract::Page],
+    lighten: bool,
+) -> Option<(Vec<u8>, Vec<u32>, Vec<u32>)> {
     let mut better = Vec::new();
     for (i, p) in pages.iter().enumerate() {
-        if crate::extract::issues(p).is_empty() {
+        if !p.ocr || uwudocs_recognize::pages::blank(&p.text) {
             continue;
         }
         let n = u32::try_from(i + 1).ok()?;
-        if let Some((jpeg, w, h, page)) = st.extractor.enhance_page(pdf, n).await
+        let lighten = lighten && !crate::extract::issues(p).is_empty();
+        if let Some((jpeg, w, h, page, streaks)) = st.extractor.enhance_page(pdf, n, lighten).await
             && page.confidence.unwrap_or(0.0) + 1.0 >= p.confidence.unwrap_or(0.0)
             && !page.text.trim().is_empty()
         {
-            better.push((n, jpeg, w, h, page));
+            better.push((n, jpeg, w, h, page, lighten, streaks > 0));
         }
     }
     if better.is_empty() {
         return None;
     }
-    let spec: Vec<String> = better.iter().map(|(n, _, w, h, _)| format!("{n}:{w}:{h}")).collect();
+    let spec: Vec<String> = better.iter().map(|(n, _, w, h, ..)| format!("{n}:{w}:{h}")).collect();
     let mut input = Vec::new();
     for part in std::iter::once(pdf).chain(better.iter().map(|b| b.1.as_slice())) {
         input.extend_from_slice(&u32::try_from(part.len()).ok()?.to_le_bytes());
         input.extend_from_slice(part);
     }
     let out = st.extractor.pdf(&["images", &spec.join(",")], &input).await?;
-    let numbers = better.iter().map(|b| b.0).collect();
-    for (n, _, _, _, page) in better {
+    let lightened = better.iter().filter(|b| b.5).map(|b| b.0).collect();
+    let streaks = better.iter().filter(|b| b.6).map(|b| b.0).collect();
+    for (n, _, _, _, page, _, _) in better {
         pages[n as usize - 1] = page;
     }
-    Some((out, numbers))
+    Some((out, lightened, streaks))
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -411,13 +445,13 @@ fn save_processed(st: &AppState, s: &Session, id: &str, status: &str, ex: &Extra
     let db = st.db.lock().expect("db lock");
     let res = if fresh {
         db.execute(
-            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3 WHERE id = ?4 AND status = 'pending'",
-            rusqlite::params![status, sealed, PREPARED, id],
+            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3, streaks = ?5 WHERE id = ?4 AND status = 'pending'",
+            rusqlite::params![status, sealed, PREPARED, id, STREAKS],
         )
     } else {
         db.execute(
-            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3 WHERE id = ?4 AND extracted IS ?5",
-            rusqlite::params![status, sealed, PREPARED, id, old],
+            "UPDATE documents SET status = ?1, extracted = ?2, prepared = ?3, streaks = ?6 WHERE id = ?4 AND extracted IS ?5",
+            rusqlite::params![status, sealed, PREPARED, id, old, STREAKS],
         )
     };
     if let Err(e) = res {
@@ -700,6 +734,92 @@ pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
     });
 }
 
+/// After login, once per `STREAKS`: looks for scanner streaks on the scanned pages of documents
+/// read before (new ones are looked at while being read). One document at a time, holding a
+/// processing slot; one with streaks is read again (`prepared = 0`), which wipes them out the way
+/// enhancing does. Only the drawing and the search run here, no OCR.
+pub fn check_streaks(st: &AppState, s: &Arc<Session>) {
+    let key = ("streaks", s.user_id);
+    if !start_job(st, key) {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        let (mut tried, mut found) = (std::collections::HashSet::new(), 0);
+        loop {
+            while let Some(s) = session_of(&st, key.1)
+                && let Some(id) = next_unchecked(&st, key.1, &tried)
+            {
+                let streaked = {
+                    let Ok(_turn) = st.processing.clone().acquire_owned().await else { return };
+                    has_streaks(&st, &s, &id).await
+                };
+                tried.insert(id.clone());
+                // Logged out meanwhile: not looked at, the next login does it.
+                let Some(streaked) = streaked.filter(|_| session_of(&st, key.1).is_some()) else { continue };
+                let res = st.db.lock().expect("db lock").execute(
+                    "UPDATE documents SET streaks = ?1, prepared = CASE WHEN ?2 THEN 0 ELSE prepared END WHERE id = ?3",
+                    rusqlite::params![STREAKS, streaked, id],
+                );
+                if let Err(e) = res {
+                    tracing::error!("looking for scanner streaks: {e}");
+                } else if streaked {
+                    tracing::info!("document {id}: scanner streaks found, reading it again");
+                    found += 1;
+                    resume_pending(&st, &s);
+                }
+            }
+            if !job_again(&st, key) {
+                break;
+            }
+        }
+        if !tried.is_empty() {
+            tracing::info!("scanner streaks: {} documents looked at, {found} with streaks", tried.len());
+        }
+    });
+}
+
+/// The owner's oldest read document not looked at for streaks by this `STREAKS`, nor in this run.
+fn next_unchecked(st: &AppState, user_id: i64, tried: &std::collections::HashSet<String>) -> Option<String> {
+    let db = st.db.lock().expect("db lock");
+    let mut q = db
+        .prepare("SELECT id FROM documents WHERE owner = ?1 AND trashed_at IS NULL AND status = 'done' AND streaks < ?2 ORDER BY rowid")
+        .ok()?;
+    q.query_map(rusqlite::params![user_id, STREAKS], |r| r.get::<_, String>(0))
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|id| !tried.contains(id))
+}
+
+/// Whether a scanned page of the document has streaks to wipe out; false for documents enhancing
+/// leaves alone (see `process`), `None` when it cannot be told now.
+async fn has_streaks(st: &AppState, s: &Arc<Session>, id: &str) -> Option<bool> {
+    let meta = meta_of(st, s, id)?;
+    let (_, ex) = sealed_extracted(st, s, id)?;
+    if ex.edited
+        || ex.no_enhance
+        || ex.photos.is_some()
+        || meta.split_from.is_some()
+        || !meta.merged_from.is_empty()
+        || meta.original_of.is_some()
+    {
+        return Some(false);
+    }
+    let Ok(file) = plaintext(st, s, id).await else { return Some(false) };
+    if !crate::extract::is_pdf(&file) {
+        return Some(false);
+    }
+    // Read before pages were counted: as many as the text has.
+    let pages =
+        if ex.pages > 0 { ex.pages } else { u32::try_from(ex.text.split(crate::extract::PAGE_BREAK).count()).ok()? };
+    for n in st.extractor.scanned_pages(&file, pages).await {
+        if st.extractor.has_streaks(&file, n).await {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option<Extracted>, ApiError> {
     let Some(sealed) = sealed else { return Ok(None) };
     let plain = s.data_key.open(&extracted_aad(id), sealed).map_err(anyhow::Error::from)?;
@@ -892,7 +1012,15 @@ fn summary(
         "photos": e.and_then(|e| e.photos.as_ref()).map(|p| json!({
             "count": p.count, "note": p.note, "date": p.date, "done": p.done, "error": p.error,
         })),
-        "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
+        // Every page changed; of them the ones made lighter and the ones without streaks now.
+        "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or_else(Vec::new, |e| {
+            let mut all = [&e.enhanced_pages[..], &e.streak_pages[..]].concat();
+            all.sort_unstable();
+            all.dedup();
+            all
+        }),
+        "lightened": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
+        "streaks": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.streak_pages[..]),
         "trashed_at": trashed_at,
         "important": e.is_some_and(|e| e.important_by_hand.unwrap_or(e.important)),
     });
@@ -1418,6 +1546,7 @@ async fn undo_enhance(
     replace_file(st, s, id, &plain).await?;
     ex.enhanced_from = None;
     ex.enhanced_pages.clear();
+    ex.streak_pages.clear();
     ex.no_enhance = true;
     let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
     st.db

@@ -8,7 +8,7 @@ import { TextPage } from "../document/TextPage";
 import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
 import { toasts } from "../ui";
-import { FactChips, ITEM_BADGE, ItemActions, partRanges, useItemText } from "./items";
+import { FactChips, ITEM_BADGE, ItemActions, keepCopy, partRanges, useItemText } from "./items";
 
 /** Everything that wants a look, at one place, each with its action and a way to tick it off. */
 export function Inbox({ items, docs, suggestions }: { items: InboxItem[]; docs: api.Doc[]; suggestions: api.Suggestion[] }) {
@@ -144,11 +144,40 @@ function ItemCard({ item }: { item: InboxItem }) {
         <PageViewer
           title={merge ? "Beide Teile ansehen" : "Original und Kopie vergleichen"}
           docs={[original, item.doc]}
+          captions={merge ? undefined : [<Keep key="o" item={item} original={original} keep="original" onDone={() => setCompare(false)} />, <Keep key="c" item={item} original={original} keep="copy" onDone={() => setCompare(false)} />]}
           footer={<ItemActions item={item} onDone={() => setCompare(false)} />}
           onClose={() => setCompare(false)}
         />
       )}
     </article>
+  );
+}
+
+/** Under one side of the comparison: what it is, and a button to keep it (the other one goes to the bin). */
+function Keep({ item, original, keep, onDone }: { item: InboxItem; original: api.Doc; keep: "original" | "copy"; onDone: () => void }) {
+  const w = useWorkspace();
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    setBusy(true);
+    try {
+      if (keep === "original") await api.remove(item.doc.id);
+      else await keepCopy(item.doc, original);
+      toasts.show(keep === "original" ? "Original behalten, die Kopie liegt im Papierkorb." : "Kopie behalten, das Original liegt im Papierkorb.", { tone: "success" });
+      onDone();
+      w.changed(keep === "original" ? item.doc.id : original.id);
+    } catch (e) {
+      w.fail(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <span>{keep === "original" ? "Original" : "Kopie"}</span>
+      <Button size="sm" variant="primary" busy={busy} onClick={() => void go()}>
+        Dieses behalten
+      </Button>
+    </>
   );
 }
 
@@ -430,7 +459,8 @@ function Automatic({ docs }: { docs: api.Doc[] }) {
   const recent = docs.filter((d) => d.created_at >= since);
   const rows: [number, string][] = [
     [recent.filter((d) => d.turned).length, "Seiten gerade gedreht"],
-    [recent.reduce((n, d) => n + (d.enhanced?.length ?? 0), 0), "blasse Seiten aufgebessert"],
+    [recent.reduce((n, d) => n + ((d.lightened ?? d.enhanced)?.length ?? 0), 0), "blasse Seiten aufgebessert"],
+    [recent.reduce((n, d) => n + (d.streaks?.length ?? 0), 0), "Seiten von Scanner-Streifen befreit"],
     [recent.filter((d) => d.split_from).length, "Dokumente aus Sammelscans getrennt"],
     [recent.filter((d) => d.photos?.done).reduce((n, d) => n + (d.photos?.count ?? 0), 0), "Fotos nach Immich"],
   ];
