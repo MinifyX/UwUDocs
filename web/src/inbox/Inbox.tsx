@@ -459,7 +459,8 @@ function Automatic({ docs }: { docs: api.Doc[] }) {
   const recent = docs.filter((d) => d.created_at >= since);
   const rows: [number, string][] = [
     [recent.filter((d) => d.turned).length, "Seiten gerade gedreht"],
-    [recent.reduce((n, d) => n + (d.enhanced?.length ?? 0), 0), "blasse Seiten aufgebessert"],
+    [recent.reduce((n, d) => n + ((d.lightened ?? d.enhanced)?.length ?? 0), 0), "blasse Seiten aufgebessert"],
+    [recent.reduce((n, d) => n + (d.streaks?.length ?? 0), 0), "Seiten von Scanner-Streifen befreit"],
     [recent.filter((d) => d.split_from).length, "Dokumente aus Sammelscans getrennt"],
     [recent.filter((d) => d.photos?.done).reduce((n, d) => n + (d.photos?.count ?? 0), 0), "Fotos nach Immich"],
   ];

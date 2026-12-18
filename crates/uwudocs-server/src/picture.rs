@@ -235,6 +235,211 @@ pub fn enhance(img: &Rgb) -> Rgb {
     Rgb { w, h, px: out }
 }
 
+/// A scanner streak: rows `start..end` across the page, or columns when `vertical`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Streak {
+    pub vertical: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// More streaks than this on one page are a pattern (lined paper, a grid), not dirt.
+const MAX_STREAKS: usize = 6;
+/// Thickest streak in pixels, also how far above and below a line its surroundings are looked
+/// at: 4 at 100 dpi, 7 on an A4 page drawn 3500 pixels high (about 0.6 mm).
+fn thickest(w: usize, h: usize) -> usize {
+    (w.max(h) / 500).max(4)
+}
+
+/// Brightness and colourfulness (brightest minus darkest channel) of every pixel.
+struct Plane {
+    w: usize,
+    h: usize,
+    reach: usize,
+    l: Vec<u8>,
+    c: Vec<u8>,
+}
+
+impl Plane {
+    fn of(img: &Rgb) -> Plane {
+        let (l, c) = img
+            .px
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| (luma(p[0], p[1], p[2]), p.iter().max().unwrap_or(&0) - p.iter().min().unwrap_or(&0)))
+            .unzip();
+        Plane { w: img.w, h: img.h, reach: thickest(img.w, img.h), l, c }
+    }
+
+    /// Columns as rows: vertical streaks are found like horizontal ones.
+    fn transposed(&self) -> Plane {
+        let mut t =
+            Plane { w: self.h, h: self.w, reach: self.reach, l: vec![0; self.l.len()], c: vec![0; self.c.len()] };
+        for y in 0..self.h {
+            for x in 0..self.w {
+                t.l[x * self.h + y] = self.l[y * self.w + x];
+                t.c[x * self.h + y] = self.c[y * self.w + x];
+            }
+        }
+        t
+    }
+
+    fn ink(&self, i: usize, paper: u8, tint: u8) -> bool {
+        u16::from(self.l[i]) + 60 < u16::from(paper) || u16::from(self.c[i]) > u16::from(tint) + 60
+    }
+
+    fn paper(&self, x: usize, y: usize, paper: u8, tint: u8) -> bool {
+        let i = y * self.w + x;
+        u16::from(self.l[i]) + 20 >= u16::from(paper) && u16::from(self.c[i]) <= u16::from(tint) + 20
+    }
+
+    /// Part of a thin line across (darker or more colourful than a little above or below it), or
+    /// ink, under which a line cannot be told apart. `y` at least `reach` from the top and bottom.
+    fn line(&self, x: usize, y: usize, paper: u8, tint: u8) -> bool {
+        let (i, up, down) = (y * self.w + x, (y - self.reach) * self.w + x, (y + self.reach) * self.w + x);
+        let lighter = self.l[up].max(self.l[down]);
+        let greyer = self.c[up].min(self.c[down]);
+        self.ink(i, paper, tint)
+            || u16::from(self.l[i]) + 20 <= u16::from(lighter)
+            || u16::from(self.c[i]) >= u16::from(greyer) + 25
+    }
+
+    /// Bands of rows (start, end) with a thin line across nearly the whole width, away from the
+    /// outermost hundredth of the page (where scans have dark borders).
+    fn candidates(&self, paper: u8, tint: u8) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let m = w / 100;
+        let (lo, hi) = ((h / 100).max(self.reach), h - (h / 100).max(self.reach + 3));
+        let along = w - 2 * m;
+        let row = |y: usize| {
+            (lo..hi).contains(&y) && (m..w - m).filter(|&x| self.line(x, y, paper, tint)).count() * 10 >= along * 6
+        };
+        let mut out = Vec::new();
+        let mut y = lo;
+        while y < hi {
+            if !row(y) {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < hi && row(y) {
+                y += 1;
+            }
+            let across = (m..w - m).filter(|&x| (start..y).any(|yy| self.line(x, yy, paper, tint))).count();
+            if y - start <= self.reach && across * 10 >= along * 9 {
+                out.push((start, y));
+            }
+        }
+        out
+    }
+
+    /// The band runs with paper above and below it through both empty margins (left and right of
+    /// `content`, the columns holding ink) up to the page's edges.
+    fn through_margins(&self, (y0, y1): (usize, usize), content: Option<(usize, usize)>, paper: u8, tint: u8) -> bool {
+        let (w, off) = (self.w, self.reach / 2);
+        let clean = |x: usize| {
+            (y0..y1).any(|y| self.line(x, y, paper, tint))
+                && self.paper(x, y0 - off - 1, paper, tint)
+                && self.paper(x, y1 + off, paper, tint)
+        };
+        let mostly = |a: usize, b: usize| b > a && (a..b).filter(|&x| clean(x)).count() * 10 >= (b - a) * 8;
+        let (edge, strip, gap, least) = (w / 200, w * 5 / 200, w / 200, w * 3 / 200);
+        let (left, right) = content.map_or((w / 2, w / 2), |(a, b)| (a.saturating_sub(gap), (b + gap).min(w)));
+        left >= edge + least
+            && right + least + edge <= w
+            && mostly(edge, edge + strip)
+            && mostly(w - edge - strip, w - edge)
+            && mostly(edge, left)
+            && mostly(right, w - edge)
+    }
+}
+
+/// Where most of the ink lies along one axis (from the 0.5 % to the 99.5 % point of its mass):
+/// a punched hole or a speck in the margin does not widen it. `None` for no ink.
+fn extent(mass: &[u32]) -> Option<(usize, usize)> {
+    let total: u64 = mass.iter().map(|&m| u64::from(m)).sum();
+    if total == 0 {
+        return None;
+    }
+    let at = |q: u64| {
+        let mut seen = 0;
+        mass.iter().position(|&m| {
+            seen += u64::from(m);
+            seen * 1000 > total * q
+        })
+    };
+    Some((at(5)?, at(995)?))
+}
+
+/// Scanner streaks: lines 1–4 pixels thick across the whole page (or down it), from dust or dirt
+/// on the scanner's glass. A printed line (a table, an underline, a signature line, a rule under
+/// the letterhead) ends where the text ends, at the latest where the printer stops a few
+/// millimetres before the paper's edge; a streak runs on through both empty margins to the edge
+/// of the scan. In doubt, none.
+pub fn find_streaks(img: &Rgb) -> Vec<Streak> {
+    if img.w < 200 || img.h < 200 {
+        return Vec::new();
+    }
+    let flat = Plane::of(img);
+    let (paper, tint) = (percentile(&flat.l, 0.9), percentile(&flat.c, 0.5));
+    let tall = flat.transposed();
+    let across = flat.candidates(paper, tint);
+    let down = tall.candidates(paper, tint);
+    // Where the ink lies, without the lines found.
+    let (w, h) = (flat.w, flat.h);
+    let mut skip_row = vec![false; h];
+    let mut skip_col = vec![false; w];
+    for (skip, bands) in [(&mut skip_row, &across), (&mut skip_col, &down)] {
+        let n = skip.len();
+        for &(a, b) in bands {
+            skip[a.saturating_sub(flat.reach)..(b + flat.reach).min(n)].fill(true);
+        }
+    }
+    let (mut cols, mut rows) = (vec![0u32; w], vec![0u32; h]);
+    for y in (0..h).filter(|&y| !skip_row[y]) {
+        for x in (0..w).filter(|&x| !skip_col[x]) {
+            if flat.ink(y * w + x, paper, tint) {
+                cols[x] += 1;
+                rows[y] += 1;
+            }
+        }
+    }
+    let (wide, high) = (extent(&cols), extent(&rows));
+    let mut found: Vec<Streak> = across
+        .into_iter()
+        .filter(|&b| flat.through_margins(b, wide, paper, tint))
+        .map(|(start, end)| Streak { vertical: false, start, end })
+        .collect();
+    found.extend(down.into_iter().filter(|&b| tall.through_margins(b, high, paper, tint)).map(|(start, end)| Streak {
+        vertical: true,
+        start,
+        end,
+    }));
+    if found.len() > MAX_STREAKS { Vec::new() } else { found }
+}
+
+/// The streaks wiped out, with the pixel or two beside them the scan blurred: each pixel in
+/// between from the ones just outside, so paper stays paper and a letter it crossed stays whole.
+/// Nothing else changes.
+pub fn remove_streaks(img: &mut Rgb, streaks: &[Streak]) {
+    let (w, blur) = (img.w, thickest(img.w, img.h).div_ceil(4));
+    for s in streaks {
+        let (along, a, b) = (if s.vertical { img.h } else { img.w }, s.start - blur - 1, s.end + blur);
+        for i in 0..along {
+            let at = |k: usize| if s.vertical { (i * w + k) * 3 } else { (k * w + i) * 3 };
+            let (pa, pb) = (at(a), at(b));
+            for k in a + 1..b {
+                let t = (k - a) as f32 / (b - a) as f32;
+                for c in 0..3 {
+                    let v = f32::from(img.px[pa + c]) * (1.0 - t) + f32::from(img.px[pb + c]) * t;
+                    img.px[at(k) + c] = v.round() as u8;
+                }
+            }
+        }
+    }
+}
+
 /// A rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
@@ -475,8 +680,9 @@ pub fn frames(mut b: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
-/// `uwudocs-server picture enhance | photos | faces`, a PNM on stdin.
-/// enhance: the page as JPEG, then as gray PGM (for OCR). photos: each photo as JPEG, upright.
+/// `uwudocs-server picture enhance | streaks | photos | faces`, a PNM on stdin.
+/// enhance: the page as JPEG, then as gray PGM (for OCR), then how many streaks were wiped out.
+/// streaks: the same without making it lighter, nothing when there are no streaks. photos: each photo as JPEG, upright.
 /// faces: the share of the largest face, as text.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
@@ -485,10 +691,17 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     drop(input);
     let mut out = Vec::new();
     match args.first().map(String::as_str) {
-        Some("enhance") => {
-            let better = enhance(&img);
-            frame(&mut out, &better.jpeg()?);
-            frame(&mut out, &better.pgm());
+        // Both with the streaks wiped out; `streaks` prints nothing when there are none.
+        Some(how @ ("enhance" | "streaks")) => {
+            let streaks = find_streaks(&img);
+            let mut img = img;
+            remove_streaks(&mut img, &streaks);
+            if how == "enhance" || !streaks.is_empty() {
+                let better = if how == "enhance" { enhance(&img) } else { img };
+                frame(&mut out, &better.jpeg()?);
+                frame(&mut out, &better.pgm());
+                frame(&mut out, streaks.len().to_string().as_bytes());
+            }
         }
         Some("photos") => {
             for area in find_photos(&img) {
@@ -498,7 +711,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             }
         }
         Some("faces") => out.extend(largest_face(&img).to_string().bytes()),
-        _ => anyhow::bail!("picture enhance | photos | faces"),
+        _ => anyhow::bail!("picture enhance | streaks | photos | faces"),
     }
     std::io::stdout().write_all(&out)?;
     Ok(())
@@ -571,6 +784,112 @@ mod tests {
         let l = out.luma();
         assert!(l[5 * 256 + 128] > 245, "paper {}", l[5 * 256 + 128]);
         assert!(l[16 * 256 + 128] < 100, "ink {}", l[16 * 256 + 128]);
+    }
+
+    const PAPER: [u8; 3] = [246, 245, 242];
+    const INK: [u8; 3] = [30, 30, 35];
+
+    /// A letter at 100 dpi: margins of 12 %, lines of "letters" (boxes with 2-pixel strokes),
+    /// `extra` drawn on top where it says so.
+    fn letter(extra: impl Fn(usize, usize) -> Option<[u8; 3]>) -> Rgb {
+        page(827, 1170, |x, y| {
+            if let Some(p) = extra(x, y) {
+                return p;
+            }
+            let (tx, ty) = (x.wrapping_sub(100), y.wrapping_sub(140));
+            let in_text = tx < 627 && ty < 900 && ty % 30 < 14;
+            let (cx, cy) = (tx % 11, ty % 30);
+            if in_text && (tx / 11) % 7 != 6 && (cx < 2 || cx == 7 || cy < 2 || cy == 13) && cx < 8 {
+                INK
+            } else {
+                PAPER
+            }
+        })
+    }
+
+    fn row(
+        y: std::ops::Range<usize>,
+        x: std::ops::Range<usize>,
+        c: [u8; 3],
+    ) -> impl Fn(usize, usize) -> Option<[u8; 3]> {
+        move |xx, yy| (y.contains(&yy) && x.contains(&xx)).then_some(c)
+    }
+
+    #[test]
+    fn a_streak_across_text_is_wiped_out_and_the_letters_stay() {
+        // Yellow-green, 2 pixels, edge to edge, through the text line at 230 (letters at 230–243).
+        let clean = letter(|_, _| None);
+        let mut img = letter(row(234..236, 0..827, [190, 215, 70]));
+        let found = find_streaks(&img);
+        assert_eq!(found, [Streak { vertical: false, start: 234, end: 236 }]);
+        remove_streaks(&mut img, &found);
+        for y in 0..img.h {
+            for x in 0..img.w {
+                if !(233..237).contains(&y) {
+                    assert_eq!(img.at(x, y), clean.at(x, y), "untouched at {x},{y}");
+                }
+            }
+        }
+        // In the margin paper again; a letter's upright stroke goes on through.
+        assert_eq!(img.at(20, 234), PAPER);
+        assert_eq!(img.at(100, 235), INK, "stroke of the first letter");
+        assert_eq!(img.at(104, 235), PAPER, "inside the letter");
+        assert!(find_streaks(&img).is_empty());
+    }
+
+    #[test]
+    fn a_grey_streak_down_the_page_is_found() {
+        let img = letter(row(0..1170, 400..401, [150, 150, 150]));
+        assert_eq!(find_streaks(&img), [Streak { vertical: true, start: 400, end: 401 }]);
+    }
+
+    fn none(extra: &dyn Fn(usize, usize) -> Option<[u8; 3]>, what: &str) {
+        assert!(find_streaks(&letter(extra)).is_empty(), "{what}");
+    }
+
+    // Several tests, not one: unoptimised the search takes a while, and tests run side by side.
+    #[test]
+    fn printed_lines_stay() {
+        // A table: lines from one side of the text to the other, and down between its columns.
+        none(
+            &|x, y| {
+                let inside = (90..740).contains(&x) && (500..700).contains(&y);
+                (inside && (y % 40 == 20 || x % 130 == 90 || y == 699 || x == 739)).then_some(INK)
+            },
+            "table",
+        );
+        none(&row(245..247, 100..400, INK), "underline");
+        none(&row(1080..1081, 450..700, INK), "signature line");
+        // A rule under the letterhead, as wide as the text, and one a printer draws as wide as it can.
+        none(&row(120..122, 100..727, [200, 30, 40]), "rule under the letterhead");
+        none(&row(120..122, 25..802, [200, 30, 40]), "rule up to where printing stops");
+    }
+
+    #[test]
+    fn bars_photos_borders_and_frames_are_no_streaks() {
+        // Not lines: a thick bar, a photo, a dark border of the scan, a frame round the page.
+        none(&row(1100..1120, 0..827, [90, 90, 90]), "thick bar");
+        none(
+            &|x, y| {
+                ((300..500).contains(&x) && (1050..1160).contains(&y)).then_some([(x % 90) as u8, 120, (y % 200) as u8])
+            },
+            "photo",
+        );
+        none(&|x, y| (x < 6 + y / 300 || y > 1164).then_some([20, 20, 20]), "dark border");
+        none(
+            &|x, y| {
+                let (a, b) = (x.abs_diff(413), y.abs_diff(585));
+                ((a == 388 && b <= 560) || (b == 560 && a <= 388)).then_some(INK)
+            },
+            "frame round the page",
+        );
+    }
+
+    #[test]
+    fn a_pattern_is_no_dirt() {
+        // Lined paper: ten lines edge to edge are a pattern.
+        none(&|_, y| (y % 100 == 50 && y < 1050).then_some([150, 170, 210]), "lined paper");
+        assert_eq!(find_streaks(&letter(|_, y| (y % 100 == 50 && y < 450).then_some([150, 170, 210]))).len(), 4);
     }
 
     #[test]

@@ -51,17 +51,19 @@ async fn inspect() -> anyhow::Result<()> {
         "Fotodokument {:?}",
         uwudocs_server::immich::photo_document(&read.pages).map(|p| (p.pages, p.count, p.date))
     );
-    // What enhancing would give, without the text.
-    for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| !uwudocs_server::extract::issues(p).is_empty()) {
+    // What enhancing would give (lighter, streaks wiped out), without the text.
+    for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| p.ocr) {
         let n = u32::try_from(i + 1)?;
-        match ex.enhance_page(&input, n).await {
-            Some((_, w, h, page)) => println!(
-                "Seite {n} aufgebessert ({w}×{h}): Sicherheit {:?} → {:?}, {:?}",
+        let lighten = !uwudocs_server::extract::issues(p).is_empty();
+        match ex.enhance_page(&input, n, lighten).await {
+            Some((_, w, h, page, streaks)) => println!(
+                "Seite {n} aufgebessert ({w}×{h}, {streaks} Streifen): Sicherheit {:?} → {:?}, {:?}",
                 p.confidence.map(|c| c.round()),
                 page.confidence.map(|c| c.round()),
                 uwudocs_server::extract::issues(&page)
             ),
-            None => println!("Seite {n}: Aufbessern gescheitert"),
+            None if lighten => println!("Seite {n}: Aufbessern gescheitert"),
+            None => {}
         }
     }
     let texts: Vec<&str> = read.pages.iter().map(|p| p.text.as_str()).collect();

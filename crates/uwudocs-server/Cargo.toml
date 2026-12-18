@@ -37,6 +37,8 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 uwudocs-core = { path = "../uwudocs-core" }
 tempfile.workspace = true
 tower.workspace = true
+# Setting up states in tests that only an older version leaves behind.
+rusqlite.workspace = true
 
 [[test]]
 name = "integration"

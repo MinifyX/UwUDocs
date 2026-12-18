@@ -80,6 +80,8 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL DEFAULT (unixepoch())
     ) STRICT;
     CREATE INDEX import_suggestions_owner ON import_suggestions(owner, created_at);",
+    // 11: how far the search for scanner streaks got (see `documents::STREAKS`).
+    "ALTER TABLE documents ADD COLUMN streaks INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

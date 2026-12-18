@@ -8,6 +8,7 @@ import { ITEM_BADGE, ItemActions, useItemText } from "../inbox/items";
 import { KINDS, label, subtitle, type InboxItem } from "../model";
 import { INLINE_TYPES, toasts } from "../ui";
 import { Facts } from "./Facts";
+import { enhancedText } from "./kind";
 import { Preview, type Decrypted } from "./Preview";
 
 /** One document: head with its actions, the open questions as one block, preview and facts. */
@@ -160,7 +161,7 @@ export function DocumentPanel({
         : null,
     doc.enhanced?.length
       ? {
-          text: `${doc.enhanced.length === 1 ? `Seite ${doc.enhanced[0]}` : `Seiten ${doc.enhanced.join(", ")}`} aufgebessert, das Original liegt im Papierkorb.`,
+          text: enhancedText(doc),
           undo: "Aufbessern rückgängig",
           gone: false,
         }
