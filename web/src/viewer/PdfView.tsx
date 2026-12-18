@@ -34,7 +34,9 @@ export function usePdf(bytes: Uint8Array | null) {
         setPdf({ doc, sizes });
       },
       () => live && setError(true),
-    );
+    )
+      // Closed while the sizes were read: getPage rejects then.
+      .catch(() => live && setError(true));
     return () => {
       live = false;
       setPdf(null);
