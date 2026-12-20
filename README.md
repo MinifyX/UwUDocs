@@ -29,6 +29,21 @@ sperren alle aus. Ein ungültiger Wert verhindert den Start.
 Steht vor Caddy noch ein Proxy (z. B. Cloudflare), setzt `header_up X-Forwarded-For {client_ip}` im
 `reverse_proxy`-Block die echte Adresse, die Caddy selbst ermittelt hat.
 
+## Sicherheit und Backup
+
+Alles liegt verschlüsselt im Datenverzeichnis, mit einem Datenschlüssel je Konto. Den Schlüssel
+entsperren dein Passwort, dein ausgedruckter Wiederherstellungsschlüssel und der Speicherschlüssel des
+Servers (`storage-key`, beim ersten Start erzeugt, nur für den Server lesbar). Mit dem Speicherschlüssel
+laufen Eingang, Erkennung und das Ablegen aus UwUMail auch ohne Anmeldung. Bestehende Konten sind ab
+ihrer nächsten Anmeldung dabei.
+
+- Wer Datenbank **und** `storage-key` hat, kann alles lesen. `storage-key` getrennt von der Datenbank
+  sichern (z. B. im Passwortmanager), nicht im selben Backup.
+- `server-key` (Transportschlüssel, von den Apps gepinnt) gehört ebenfalls ins Backup.
+- Fehlt `storage-key`, startet der Server nicht und ändert nichts: aus dem Backup zurücklegen. Ist er
+  endgültig weg, einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten. Dokumente gehen nicht verloren,
+  Eingang und Erkennung warten dann bis zur nächsten Anmeldung jeder Person.
+
 ## Import aus Immich und NAS-Ordnern
 
 Unter „Verbindungen“ sucht UwUDocs in Immich nach Fotos und Bildschirmfotos von Papieren (Smart-Suche
@@ -61,8 +76,8 @@ Papra werden nicht übernommen.
 ## Eingangs-Agent (NAS, Scanner)
 
 `uwudocs-agent` beobachtet einen Ordner und schickt jede neue Datei an dein Konto, versiegelt mit
-deinem Eingangsschlüssel: Der Server kann sie erst lesen, wenn du angemeldet bist. Der Agent kennt
-dein Passwort nicht, nur ein Upload-Token.
+deinem Eingangsschlüssel. Der Server übernimmt und liest sie sofort, auch wenn du nicht angemeldet
+bist. Der Agent kennt dein Passwort nicht, nur ein Upload-Token.
 
 ```sh
 uwudocs-agent pair agent.json https://docs.example.com <konto>   # einmal, fragt das Passwort

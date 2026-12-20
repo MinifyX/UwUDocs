@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (20.12.2026)
+
+- Eingang, Erkennung und Ablegen aus UwUMail laufen jetzt auch, wenn niemand angemeldet ist: Der Server hält jeden Datenschlüssel zusätzlich mit seinem eigenen Speicherschlüssel verpackt (`storage-key` im Datenverzeichnis, beim ersten Start erzeugt). Neue Konten sind sofort dabei, bestehende ab ihrer nächsten Anmeldung. Nach einem Neustart arbeitet der Server Wartendes von selbst ab.
+- Sicherheit: Wer Datenbank und `storage-key` hat, kann alle Dokumente lesen. `storage-key` getrennt von der Datenbank sichern. Fehlt die Datei, startet der Server nicht und ändert nichts; ist sie endgültig weg, einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten (siehe README, „Sicherheit und Backup“).
+- Migration 12 (`users.key_by_server`).
+
 ## 0.5.0 (18.12.2026)
 
 - Scanner-Streifen werden automatisch entfernt: dünne waagerechte oder senkrechte Linien von Staub auf dem Scannerglas, die über die ganze Seite bis in beide leeren Ränder und durch Text laufen. Gedruckte Linien (Tabellen, Unterstreichungen, Unterschriftslinien, Formulare, Leisten im Briefkopf oder in der Fußzeile) bleiben. Das Original liegt im Papierkorb, im Dokument steht „Scanner-Streifen entfernt“ mit Rückgängig. Vorhandene Dokumente werden nach dem Update einmal im Hintergrund durchgesehen.

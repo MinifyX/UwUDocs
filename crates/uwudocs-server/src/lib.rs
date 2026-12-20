@@ -54,6 +54,8 @@ pub struct AppState {
     /// Password checks running at once; each takes about 19 MiB.
     pub kdf_slots: Arc<tokio::sync::Semaphore>,
     pub transport: Arc<ServerKey>,
+    /// The server's own key: wraps each person's data key for work without a session (`accounts::held`).
+    pub storage: Arc<Key>,
     /// Encapsulated keys of recent sealed requests, against replays.
     pub seen_requests: Arc<Mutex<sealed::SeenRequests>>,
     /// Sealed requests older than this are refused: the replay memory starts empty on each start.
@@ -98,8 +100,10 @@ impl AppState {
         std::fs::set_permissions(data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
         let transport = Arc::new(load_or_create_server_key(&data_dir.join("server-key"))?);
+        let storage = Arc::new(load_or_create_storage_key(&data_dir.join("storage-key"), &conn)?);
         Ok(Self {
             transport,
+            storage,
             seen_requests: Arc::default(),
             started_at: now(),
             memory_budget: Arc::new(tokio::sync::Semaphore::new(MEMORY_BUDGET_KIB)),
@@ -199,12 +203,50 @@ fn load_or_create_server_key(path: &Path) -> anyhow::Result<ServerKey> {
         return ServerKey::from_secret_bytes(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
     }
     let key = ServerKey::generate();
+    write_secret(path, &key.secret_bytes())?;
+    Ok(key)
+}
+
+/// Loads the storage key, or creates it on first start. Missing while data keys are wrapped with
+/// it: refused, so a lost file is noticed instead of silently replaced; nothing is changed.
+fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection) -> anyhow::Result<Key> {
+    match std::fs::read(path) {
+        Ok(bytes) => return Key::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
+        }
+        Err(_) => {}
+    }
+    let in_use: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE key_by_server IS NOT NULL)", [], |r| r.get(0))?;
+    let replace = std::env::var_os("UWUDOCS_NEW_STORAGE_KEY").is_some_and(|v| v == "1");
+    anyhow::ensure!(
+        !in_use || replace,
+        "{} is missing: restore it from the backup (nothing was changed). If it is lost for good, start \
+         once with UWUDOCS_NEW_STORAGE_KEY=1: no document is lost, but intake and recognition wait until \
+         each person has logged in once more",
+        path.display()
+    );
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("system random number generator");
+    write_secret(path, &bytes)?;
+    let key = Key::from_bytes(&bytes)?;
+    bytes.fill(0);
+    if in_use {
+        // Wrapped with the lost key: useless now, wrapped again at each person's next login.
+        db.execute("UPDATE users SET key_by_server = NULL", [])?;
+    }
+    Ok(key)
+}
+
+/// Writes a new secret file readable only by the server (0600).
+fn write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    std::io::Write::write_all(&mut opts.open(path)?, &key.secret_bytes())?;
-    Ok(key)
+    std::io::Write::write_all(&mut opts.open(path)?, bytes)?;
+    Ok(())
 }
 
 /// The API itself. Only reachable through `/api/sealed`.

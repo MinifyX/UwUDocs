@@ -65,11 +65,11 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
     }
     let _slot = st.kdf_slots.acquire().await?;
     let kdf = st.kdf;
-    let (wrapped, recovery, recovery_sealed) = tokio::task::spawn_blocking(move || {
+    let (wrapped, recovery, recovery_sealed, data_key) = tokio::task::spawn_blocking(move || {
         let data_key = Key::generate();
         let recovery = RecoveryKey::generate();
         let sealed = recovery.wrap(&data_key);
-        PasswordWrapped::wrap(&data_key, c.password.as_bytes(), kdf).map(|w| (w, recovery, sealed))
+        PasswordWrapped::wrap(&data_key, c.password.as_bytes(), kdf).map(|w| (w, recovery, sealed, data_key))
     })
     .await??;
     let db = st.db.lock().expect("db lock");
@@ -81,6 +81,11 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
     if inserted == 0 {
         return Err(ApiError::Conflict("already set up"));
     }
+    let id = db.last_insert_rowid();
+    db.execute(
+        "UPDATE users SET key_by_server = ?1 WHERE id = ?2",
+        rusqlite::params![st.storage.wrap(&held_aad(id), &data_key), id],
+    )?;
     // Shown once; the server keeps only what it wraps.
     Ok(Json(json!({ "recovery_key": recovery.to_display().as_str() })))
 }
@@ -128,15 +133,62 @@ fn start_session(st: &AppState, user_id: i64, data_key: Key) -> Result<String, A
     Ok(token)
 }
 
-/// Work that waits for the owner's key: unfinished uploads, re-reading, the agent inbox.
+/// At login: the server keeps the key from now on (accounts from before, or a replaced storage
+/// key), then starts all work for the owner; the importer runs only while logged in.
 fn begin(st: &AppState, session: &Arc<Session>) {
-    crate::documents::resume_pending(st, session);
-    crate::documents::refresh_fields(st, session);
-    crate::documents::check_streaks(st, session);
-    crate::documents::purge_old(st, session);
+    if held(st, session.user_id).is_none() {
+        let res = st.db.lock().expect("db lock").execute(
+            "UPDATE users SET key_by_server = ?1 WHERE id = ?2",
+            rusqlite::params![st.storage.wrap(&held_aad(session.user_id), &session.data_key), session.user_id],
+        );
+        if let Err(e) = res {
+            tracing::error!("keeping the data key: {e}");
+        }
+    }
+    background(st, session);
     crate::immich::start(st, session);
     crate::imports::start(st, session);
-    crate::intake::take_in(st, session);
+}
+
+/// Work that needs the owner's key but nobody logged in: unfinished uploads, re-reading, the bin,
+/// the agent inbox.
+fn background(st: &AppState, s: &Arc<Session>) {
+    crate::documents::resume_pending(st, s);
+    crate::documents::refresh_fields(st, s);
+    crate::documents::check_streaks(st, s);
+    crate::documents::purge_old(st, s);
+    crate::intake::take_in(st, s);
+}
+
+/// After a start: the background work of every person whose key the server holds.
+pub fn resume_all(st: &AppState) -> Result<(), ApiError> {
+    let ids: Vec<i64> = {
+        let db = st.db.lock().expect("db lock");
+        let mut q = db.prepare("SELECT id FROM users WHERE key_by_server IS NOT NULL")?;
+        q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for s in ids.into_iter().filter_map(|id| held(st, id)) {
+        background(st, &s);
+    }
+    Ok(())
+}
+
+fn held_aad(user_id: i64) -> Vec<u8> {
+    format!("uwudocs data key held by server v1 {user_id}").into_bytes()
+}
+
+/// The owner's data key as the server holds it, wrapped with its storage key: a session without a
+/// token, for background work only, never for requests. None before the owner's next login.
+pub(crate) fn held(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
+    let sealed: Vec<u8> = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row("SELECT key_by_server FROM users WHERE id = ?1", [user_id], |r| r.get(0))
+        .ok()
+        .flatten()?;
+    let data_key = st.storage.unwrap(&held_aad(user_id), &sealed).ok()?;
+    Some(Arc::new(Session { user_id, data_key, last_used: now().into() }))
 }
 
 /// Unlocks a kept login after a restart with the token the browser sent.

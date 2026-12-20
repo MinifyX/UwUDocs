@@ -37,7 +37,7 @@ export function PairDialog({ onClose, onError }: { onClose: () => void; onError:
       <div className="flex flex-col gap-4">
         <p className="text-muted">
           Füge diesen Code in UwUMail unter Einstellungen → UwUDocs ein. Danach kann UwUMail Mails und Anhänge hier
-          ablegen, aber nichts lesen. Abgelegtes wird zum Dokument, sobald du hier angemeldet bist.
+          ablegen, aber nichts lesen. Abgelegtes wird sofort zum Dokument, auch wenn du nicht angemeldet bist.
         </p>
         {code ? (
           <SecretField value={code} label="Verbindungscode" onCopied={(m) => toasts.show(m, { tone: "success" })} />

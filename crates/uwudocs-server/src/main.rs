@@ -83,6 +83,7 @@ async fn serve(listen: &str) -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let state = AppState::open(&data_dir())?;
+    uwudocs_server::accounts::resume_all(&state).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let no_users: bool =
         state.db.lock().expect("db lock").query_row("SELECT NOT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?;
     if no_users {

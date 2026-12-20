@@ -82,6 +82,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX import_suggestions_owner ON import_suggestions(owner, created_at);",
     // 11: how far the search for scanner streaks got (see `documents::STREAKS`).
     "ALTER TABLE documents ADD COLUMN streaks INTEGER NOT NULL DEFAULT 0;",
+    // 12: the data key once more, wrapped with the server's storage key (`storage-key`), so intake
+    // and recognition run without a session. Filled at setup and at each person's next login.
+    "ALTER TABLE users ADD COLUMN key_by_server BLOB;",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

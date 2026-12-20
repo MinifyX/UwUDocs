@@ -151,9 +151,11 @@ fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
-/// A live session of the owner: a background job carries on with it after its own one ended.
+/// A live session of the owner, else the owner's key held by the server: background work runs
+/// without anybody logged in.
 pub(crate) fn session_of(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
-    st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == user_id).cloned()
+    let live = st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == user_id).cloned();
+    live.or_else(|| crate::accounts::held(st, user_id))
 }
 
 /// Marks the owner's job as running; when it already runs, asks it to run once more and says false.
@@ -240,8 +242,8 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             None => read().await.ok().flatten(),
         }
     };
-    // Logged out or expired meanwhile: leave it, the next login picks it up again.
-    if !st.sessions.lock().expect("sessions lock").values().any(|x| Arc::ptr_eq(x, s)) {
+    // No key any more (account gone): leave it.
+    if session_of(st, s.user_id).is_none() {
         return;
     }
     let mut file: Vec<u8> = plain.to_vec();

@@ -1,7 +1,8 @@
 //! Intake without a session (NAS folder, scanner): the agent seals each file to the owner's intake
-//! key. The server keeps it sealed in `inbox/` and turns it into a normal document as soon as the
-//! owner is logged in; only then can it read name or content. The intake secret key is stored
-//! sealed with the owner's data key, the agent holds only an upload token (stored as a hash).
+//! key. The server keeps it sealed in `inbox/` and turns it into a normal document right away with
+//! the owner's data key (from a live session or held by the server, see `accounts::held`). The
+//! intake secret key is stored sealed with the owner's data key, the agent holds only an upload
+//! token (stored as a hash).
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use uwudocs_crypto::transport::ServerKey;
 use crate::documents::{MAX_UPLOAD, Meta, store};
 use crate::{ApiError, AppState, Session, hex, now, random_token};
 
-/// Sealed files waiting per owner; more are refused until the owner logs in.
+/// Sealed files waiting per owner (before the owner's key is held); more are refused until the owner logs in.
 pub const MAX_WAITING: i64 = 1000;
 /// Bytes waiting per owner, so a leaked agent token cannot fill the disk.
 pub const MAX_WAITING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -110,9 +111,8 @@ pub async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes
         added?;
         return Err(ApiError::Conflict("inbox full, log in to take the waiting files"));
     }
-    // The owner is logged in right now: take it in at once.
-    let session = st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == owner).cloned();
-    if let Some(s) = session {
+    // Taken in at once; an account that never logged in since the update waits for its next login.
+    if let Some(s) = crate::documents::session_of(&st, owner) {
         take_in(&st, &s);
     }
     Ok(Json(json!({})))

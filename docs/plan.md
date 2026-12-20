@@ -38,22 +38,36 @@ Speicherung:
 
 - Jeder Nutzer hat einen eigenen Datenschlüssel. Er liegt nur verpackt auf dem Server:
   einmal mit dem Passwort (Argon2id bzw. OPAQUE beim eigenen Login), einmal mit dem
-  Wiederherstellungsschlüssel. Beim Anmelden entsperrt der Server ihn für die Sitzung, nur im
+  Wiederherstellungsschlüssel, und seit 0.6.0 ein drittes Mal mit dem Speicherschlüssel des
+  Servers (siehe unten). Beim Anmelden entsperrt der Server ihn für die Sitzung, nur im
   Arbeitsspeicher.
 - Dokumente, Metadaten (Titel, Betrag, Frist, Arzt, OCR-Text) und der Suchindex liegen mit
   diesem Schlüssel verschlüsselt (XChaCha20-Poly1305, große Dateien in Blöcken). Platte,
-  Datenbank und Backups enthalten keinen Klartext. Auch ein Admin kommt ohne Passwort nicht an
-  fremde Dokumente.
+  Datenbank und Backups enthalten keinen Klartext.
 - Geteilte Ordner haben einen eigenen Ordnerschlüssel, für jedes Mitglied mit dessen
   Schlüsselpaar verpackt. Entfernen = Ordnerschlüssel rotieren.
 - Wiederherstellungsschlüssel zum Ausdrucken bei der Einrichtung, mit klarem Hinweis: Ohne
   Passwort und ohne diesen Schlüssel sind die Daten weg **(M)**.
-- Grenze: Wer den laufenden Server übernimmt, während ein Nutzer angemeldet ist, kann dessen
-  Daten lesen.
+- Speicherschlüssel des Servers (Entscheidung **(M)** 20.12., „wie Space“): Der Server erzeugt
+  beim ersten Start `storage-key` im Datenverzeichnis (32 Byte, 0600) und verpackt damit jeden
+  Datenschlüssel (`users.key_by_server`, Migration 12). So laufen Eingang, Erkennung und das
+  Ablegen aus UwUMail, auch wenn niemand angemeldet ist. Neue Konten sind sofort dabei,
+  bestehende ab ihrer nächsten Anmeldung (oder Wiederherstellung). Das ist Verschlüsselung im
+  Ruhezustand: Wer Datenbank **und** `storage-key` hat, kann alle Dokumente lesen; ein Admin des
+  Servers also auch. Datenbank-Backups ohne `storage-key` bleiben unlesbar.
+- `storage-key` gehört ins Backup, getrennt von der Datenbank. Fehlt die Datei, startet der Server
+  nicht und ändert nichts. Ist sie endgültig weg: einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten.
+  Kein Dokument geht verloren (Passwort und Wiederherstellungsschlüssel entsperren weiter), nur
+  Eingang und Erkennung warten bis zur nächsten Anmeldung jeder Person.
+- Grenze: Wer den laufenden Server übernimmt, kann alle Daten lesen.
+- API-Anfragen brauchen weiter eine Sitzung des Besitzers; der gehaltene Schlüssel dient nur der
+  Arbeit im Hintergrund, nie Anfragen.
 
 Eingang ohne Sitzung (NAS-Ordner, Scanner, UwUMail automatisch): Der **Eingangs-Agent**
-**(M)** verschlüsselt neue Dateien mit dem öffentlichen Schlüssel des Nutzers. OCR und
-Erkennung macht der Server, sobald der Nutzer das nächste Mal angemeldet ist.
+**(M)** verschlüsselt neue Dateien mit dem öffentlichen Schlüssel des Nutzers. Der Server
+übernimmt sie sofort mit dem gehaltenen Schlüssel und liest sie (OCR, Erkennung). Nach einem
+Neustart arbeitet er Wartendes von selbst ab. Konten ohne gehaltenen Schlüssel warten bis zur
+nächsten Anmeldung. Der Import aus Immich läuft weiter nur, solange man angemeldet ist.
 
 Erinnerungen: Fristen-Erinnerungen per Mail/Push brauchen die Frist ohne Sitzung. Deshalb liegt
 nur das Fälligkeitsdatum (ohne Inhalt) zusätzlich im Klartext; die Apps erinnern außerdem lokal.
