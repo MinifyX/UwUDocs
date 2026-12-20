@@ -4,7 +4,9 @@
 
 - Eingang, Erkennung und Ablegen aus UwUMail laufen jetzt auch, wenn niemand angemeldet ist: Der Server hält jeden Datenschlüssel zusätzlich mit seinem eigenen Speicherschlüssel verpackt (`storage-key` im Datenverzeichnis, beim ersten Start erzeugt). Neue Konten sind sofort dabei, bestehende ab ihrer nächsten Anmeldung. Nach einem Neustart arbeitet der Server Wartendes von selbst ab.
 - Sicherheit: Wer Datenbank und `storage-key` hat, kann alle Dokumente lesen. `storage-key` getrennt von der Datenbank sichern. Fehlt die Datei, startet der Server nicht und ändert nichts; ist sie endgültig weg, einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten (siehe README, „Sicherheit und Backup“).
-- Migration 12 (`users.key_by_server`).
+- `UWUDOCS_STORAGE_KEY_FILE`: Speicherschlüssel außerhalb des Datenverzeichnisses (z. B. Docker-Secret), damit er nicht im Volume-Backup landet.
+- Agenten geben je Konto höchstens 1000 Dateien bzw. 4 GiB in 24 Stunden ab (der Eingang leert sich jetzt sofort, die alte Grenze für Wartendes griff nicht mehr).
+- Migration 12 (`users.key_by_server`, `intake_log`).
 
 ## 0.5.0 (18.12.2026)
 

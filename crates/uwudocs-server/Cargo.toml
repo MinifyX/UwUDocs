@@ -12,6 +12,7 @@ anyhow.workspace = true
 # Inline pictures of mails as data: URLs for the viewer.
 base64 = "0.22"
 getrandom = "0.4"
+zeroize = "1"
 # Text of filed mails (.eml), e.g. from UwUMail.
 mail-parser = "0.11"
 uwudocs-core = { path = "../uwudocs-core", default-features = false }

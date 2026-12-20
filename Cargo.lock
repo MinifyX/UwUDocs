@@ -1972,6 +1972,7 @@ dependencies = [
  "uwudocs-core",
  "uwudocs-crypto",
  "uwudocs-recognize",
+ "zeroize",
 ]
 
 [[package]]

@@ -38,7 +38,11 @@ laufen Eingang, Erkennung und das Ablegen aus UwUMail auch ohne Anmeldung. Beste
 ihrer nächsten Anmeldung dabei.
 
 - Wer Datenbank **und** `storage-key` hat, kann alles lesen. `storage-key` getrennt von der Datenbank
-  sichern (z. B. im Passwortmanager), nicht im selben Backup.
+  sichern (z. B. im Passwortmanager), nicht im selben Backup. Wer das ganze Datenverzeichnis oder
+  Docker-Volume sichert, legt den Schlüssel besser außerhalb ab: `UWUDOCS_STORAGE_KEY_FILE=/run/secrets/uwudocs-storage-key`
+  (Pfad frei wählbar, z. B. ein Docker-Secret; ohne die Variable liegt er unter `storage-key` im Datenverzeichnis).
+- Agenten (UwUMail, Scanner) können je Konto höchstens 1000 Dateien bzw. 4 GiB in 24 Stunden abgeben;
+  darüber versucht der Agent es später noch einmal.
 - `server-key` (Transportschlüssel, von den Apps gepinnt) gehört ebenfalls ins Backup.
 - Fehlt `storage-key`, startet der Server nicht und ändert nichts: aus dem Backup zurücklegen. Ist er
   endgültig weg, einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten. Dokumente gehen nicht verloren,

@@ -9,7 +9,13 @@ pub const PW: &str = "correct horse battery";
 /// Starts a server on a free port in its own runtime; returns its address and setup code.
 pub fn serve() -> (String, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::open(dir.path()).unwrap();
+    let (url, code) = serve_dir(dir.path());
+    (url, code, dir)
+}
+
+/// The same on an existing data directory (a restarted server).
+pub fn serve_dir(dir: &std::path::Path) -> (String, String) {
+    let mut st = AppState::open(dir).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
     let code = st.setup_code.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -21,7 +27,7 @@ pub fn serve() -> (String, String, tempfile::TempDir) {
             axum::serve(listener, app(st)).await.unwrap();
         })
     });
-    (format!("http://{addr}/"), code, dir)
+    (format!("http://{addr}/"), code)
 }
 
 #[test]

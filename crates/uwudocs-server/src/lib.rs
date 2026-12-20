@@ -100,7 +100,11 @@ impl AppState {
         std::fs::set_permissions(data_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let conn = db::open(&data_dir.join("uwudocs.sqlite3"))?;
         let transport = Arc::new(load_or_create_server_key(&data_dir.join("server-key"))?);
-        let storage = Arc::new(load_or_create_storage_key(&data_dir.join("storage-key"), &conn)?);
+        // A path outside the data volume (Docker secret) keeps it out of the volume's backups.
+        let storage_file =
+            std::env::var_os("UWUDOCS_STORAGE_KEY_FILE").map_or_else(|| data_dir.join("storage-key"), PathBuf::from);
+        let replace = std::env::var_os("UWUDOCS_NEW_STORAGE_KEY").is_some_and(|v| v == "1");
+        let storage = Arc::new(load_or_create_storage_key(&storage_file, &conn, replace)?);
         Ok(Self {
             transport,
             storage,
@@ -209,9 +213,14 @@ fn load_or_create_server_key(path: &Path) -> anyhow::Result<ServerKey> {
 
 /// Loads the storage key, or creates it on first start. Missing while data keys are wrapped with
 /// it: refused, so a lost file is noticed instead of silently replaced; nothing is changed.
-fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection) -> anyhow::Result<Key> {
+pub fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection, replace: bool) -> anyhow::Result<Key> {
     match std::fs::read(path) {
-        Ok(bytes) => return Key::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(bytes) => {
+            if replace {
+                tracing::warn!("{} exists: remove UWUDOCS_NEW_STORAGE_KEY again", path.display());
+            }
+            return Key::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+        }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
         }
@@ -219,7 +228,6 @@ fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection) -> anyhow:
     }
     let in_use: bool =
         db.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE key_by_server IS NOT NULL)", [], |r| r.get(0))?;
-    let replace = std::env::var_os("UWUDOCS_NEW_STORAGE_KEY").is_some_and(|v| v == "1");
     anyhow::ensure!(
         !in_use || replace,
         "{} is missing: restore it from the backup (nothing was changed). If it is lost for good, start \
@@ -227,11 +235,10 @@ fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection) -> anyhow:
          each person has logged in once more",
         path.display()
     );
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("system random number generator");
-    write_secret(path, &bytes)?;
-    let key = Key::from_bytes(&bytes)?;
-    bytes.fill(0);
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).expect("system random number generator");
+    write_secret(path, &*bytes)?;
+    let key = Key::from_bytes(&*bytes)?;
     if in_use {
         // Wrapped with the lost key: useless now, wrapped again at each person's next login.
         db.execute("UPDATE users SET key_by_server = NULL", [])?;
@@ -239,13 +246,20 @@ fn load_or_create_storage_key(path: &Path, db: &rusqlite::Connection) -> anyhow:
     Ok(key)
 }
 
-/// Writes a new secret file readable only by the server (0600).
+/// Writes a new secret file readable only by the server (0600). Via a temporary file, so a crash
+/// never leaves an empty key file that blocks every later start.
 fn write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    std::io::Write::write_all(&mut opts.open(path)?, bytes)?;
+    let mut file = opts.open(&tmp)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()?;
+    // Never over an existing key (a second server on the same directory).
+    std::fs::hard_link(&tmp, path)?;
+    std::fs::remove_file(&tmp)?;
     Ok(())
 }
 

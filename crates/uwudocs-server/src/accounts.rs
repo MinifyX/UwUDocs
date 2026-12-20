@@ -73,7 +73,9 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
     })
     .await??;
     let db = st.db.lock().expect("db lock");
-    let inserted = db.execute(
+    // One transaction: a half-made account would lose the recovery key and block a second try.
+    let tx = db.unchecked_transaction()?;
+    let inserted = tx.execute(
         "INSERT INTO users (name, is_admin, key_by_password, key_by_recovery)
          SELECT ?1, 1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM users)",
         rusqlite::params![name, serde_json::to_string(&wrapped)?, recovery_sealed],
@@ -81,11 +83,12 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Re
     if inserted == 0 {
         return Err(ApiError::Conflict("already set up"));
     }
-    let id = db.last_insert_rowid();
-    db.execute(
+    let id = tx.last_insert_rowid();
+    tx.execute(
         "UPDATE users SET key_by_server = ?1 WHERE id = ?2",
         rusqlite::params![st.storage.wrap(&held_aad(id), &data_key), id],
     )?;
+    tx.commit()?;
     // Shown once; the server keeps only what it wraps.
     Ok(Json(json!({ "recovery_key": recovery.to_display().as_str() })))
 }
@@ -187,7 +190,13 @@ pub(crate) fn held(st: &AppState, user_id: i64) -> Option<Arc<Session>> {
         .query_row("SELECT key_by_server FROM users WHERE id = ?1", [user_id], |r| r.get(0))
         .ok()
         .flatten()?;
-    let data_key = st.storage.unwrap(&held_aad(user_id), &sealed).ok()?;
+    let data_key = match st.storage.unwrap(&held_aad(user_id), &sealed) {
+        Ok(k) => k,
+        Err(_) => {
+            tracing::warn!("held data key of user {user_id} does not open with this storage key: waits for a login");
+            return None;
+        }
+    };
     Some(Arc::new(Session { user_id, data_key, last_used: now().into() }))
 }
 

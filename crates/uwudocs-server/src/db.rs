@@ -84,7 +84,14 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE documents ADD COLUMN streaks INTEGER NOT NULL DEFAULT 0;",
     // 12: the data key once more, wrapped with the server's storage key (`storage-key`), so intake
     // and recognition run without a session. Filled at setup and at each person's next login.
-    "ALTER TABLE users ADD COLUMN key_by_server BLOB;",
+    // What agents handed in lately, for the daily limit (see `intake::MAX_PER_DAY`).
+    "ALTER TABLE users ADD COLUMN key_by_server BLOB;
+    CREATE TABLE intake_log (
+        owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        bytes INTEGER NOT NULL,
+        at INTEGER NOT NULL DEFAULT (unixepoch())
+    ) STRICT;
+    CREATE INDEX intake_log_owner ON intake_log(owner, at);",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
