@@ -1,7 +1,8 @@
 //! Intake without a session (NAS folder, scanner): the agent seals each file to the owner's intake
-//! key. The server keeps it sealed in `inbox/` and turns it into a normal document as soon as the
-//! owner is logged in; only then can it read name or content. The intake secret key is stored
-//! sealed with the owner's data key, the agent holds only an upload token (stored as a hash).
+//! key. The server keeps it sealed in `inbox/` and turns it into a normal document right away with
+//! the owner's data key (from a live session or held by the server, see `accounts::held`). The
+//! intake secret key is stored sealed with the owner's data key, the agent holds only an upload
+//! token (stored as a hash).
 
 use std::sync::Arc;
 
@@ -17,10 +18,14 @@ use uwudocs_crypto::transport::ServerKey;
 use crate::documents::{MAX_UPLOAD, Meta, store};
 use crate::{ApiError, AppState, Session, hex, now, random_token};
 
-/// Sealed files waiting per owner; more are refused until the owner logs in.
+/// Sealed files waiting per owner (before the owner's key is held); more are refused until the owner logs in.
 pub const MAX_WAITING: i64 = 1000;
 /// Bytes waiting per owner, so a leaked agent token cannot fill the disk.
 pub const MAX_WAITING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Files and bytes per owner in 24 hours: taken in at once, the inbox no longer fills up, so this
+/// keeps a leaked agent token from filling the disk and the OCR queue. The agent tries again later.
+pub const MAX_PER_DAY: i64 = 1000;
+pub const MAX_BYTES_PER_DAY: i64 = 4 * 1024 * 1024 * 1024;
 /// Body limit of `POST /api/intake`: a file plus head and sealing.
 pub const MAX_INTAKE_BODY: usize = MAX_UPLOAD + 16 * 1024;
 const SECRET_AAD: &[u8] = b"intake-key";
@@ -99,20 +104,30 @@ pub async fn receive(State(st): State<AppState>, headers: HeaderMap, body: Bytes
         let waiting: Vec<String> = q.query_map([owner], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let bytes: u64 =
             waiting.iter().filter_map(|w| std::fs::metadata(inbox_path(&st, w)).ok()).map(|m| m.len()).sum();
-        if i64::try_from(waiting.len())? >= MAX_WAITING || bytes + body.len() as u64 > MAX_WAITING_BYTES {
+        db.execute("DELETE FROM intake_log WHERE at < ?1", [now() - 24 * 3600])?;
+        let (today, today_bytes): (i64, i64) =
+            db.query_row("SELECT count(*), coalesce(sum(bytes), 0) FROM intake_log WHERE owner = ?1", [owner], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let len = i64::try_from(body.len())?;
+        if i64::try_from(waiting.len())? >= MAX_WAITING
+            || bytes + body.len() as u64 > MAX_WAITING_BYTES
+            || today >= MAX_PER_DAY
+            || today_bytes + len > MAX_BYTES_PER_DAY
+        {
             return Ok(false);
         }
         db.execute("INSERT INTO inbox (id, owner) VALUES (?1, ?2)", rusqlite::params![id, owner])?;
+        db.execute("INSERT INTO intake_log (owner, bytes) VALUES (?1, ?2)", rusqlite::params![owner, len])?;
         Ok(true)
     })();
     if !matches!(added, Ok(true)) {
         let _ = tokio::fs::remove_file(inbox_path(&st, &id)).await;
         added?;
-        return Err(ApiError::Conflict("inbox full, log in to take the waiting files"));
+        return Err(ApiError::Conflict("inbox full or daily limit reached, try again later"));
     }
-    // The owner is logged in right now: take it in at once.
-    let session = st.sessions.lock().expect("sessions lock").values().find(|x| x.user_id == owner).cloned();
-    if let Some(s) = session {
+    // Taken in at once; an account that never logged in since the update waits for its next login.
+    if let Some(s) = crate::documents::session_of(&st, owner) {
         take_in(&st, &s);
     }
     Ok(Json(json!({})))

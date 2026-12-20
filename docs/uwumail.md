@@ -41,7 +41,9 @@ Referenz: `crates/uwudocs-core/src/client.rs` (`send_to_inbox`, `call`),
 `crates/uwudocs-crypto/src/{lib.rs,transport.rs}` (HPKE X25519-HKDF-SHA256 / HKDF-SHA256 /
 ChaCha20-Poly1305, Chunks mit XChaCha20-Poly1305).
 
-Die Datei bleibt versiegelt liegen und wird zum Dokument, sobald sich der Besitzer anmeldet.
+Die Datei wird sofort zum Dokument und gelesen, auch wenn der Besitzer nicht angemeldet ist (der
+Server hält seinen Datenschlüssel, siehe `docs/plan.md`, Sicherheitsmodell). Nur Konten, die sich
+seit 0.6.0 noch nicht angemeldet haben, warten versiegelt bis zur nächsten Anmeldung.
 Ganze Mails als `message/rfc822` (`.eml`) schicken: UwUDocs liest Von, An, Datum, Betreff und
 den Text (HTML als Text) für Erkennung und Suche, die `.eml` bleibt das Dokument.
 
