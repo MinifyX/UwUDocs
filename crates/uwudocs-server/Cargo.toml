@@ -31,9 +31,19 @@ tracing-subscriber.workspace = true
 lopdf = { version = "0.48.0", default-features = false }
 rustface = { version = "0.1.7", default-features = false }
 jpeg-encoder = "0.7.1"
+# CT, MRI, X-ray pictures (DICOM), also from the ZIP of a CD. CharLS (JPEG-LS) needs a C++ compiler and CMake.
+dicom-object = { version = "0.10.1", default-features = false }
+dicom-dictionary-std = "0.10.1"
+dicom-pixeldata = { version = "0.10.1", default-features = false, features = ["native", "openjp2", "charls", "image"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+# Doctor's letters (CDA) and FHIR as XML; no entities from elsewhere.
+roxmltree = "0.21.3"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
+dicom-core = { version = "0.10.1", default-features = false }
+dicom-encoding = { version = "0.10.1", default-features = false }
+dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false }
 # The apps' client against the real server, over a socket.
 uwudocs-core = { path = "../uwudocs-core" }
 tempfile.workspace = true

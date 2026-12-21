@@ -606,6 +606,8 @@ fn cut(mask: &[bool], w: usize, (x, y, bw, bh): (usize, usize, usize, usize)) ->
     vec![(x, y, bw, bh)]
 }
 
+/// Detector score of a face that is surely one.
+const CLEAR_FACE: f64 = 4.0;
 const FACE_MODEL: &[u8] = include_bytes!("../assets/seeta_fd_frontal_v1.0.bin");
 
 /// How far to turn a photo clockwise to stand it upright: where faces are found upright, else
@@ -631,7 +633,7 @@ pub fn upright(img: &Rgb) -> u16 {
             best = (deg, score);
         }
     }
-    if best.1 >= 4.0 && best.1 > upright_score * 1.5 {
+    if best.1 >= CLEAR_FACE && best.1 > upright_score * 1.5 {
         return best.0;
     }
     if upright_score > 0.0 { 0 } else { sky(&small) }
@@ -658,6 +660,40 @@ pub fn largest_face(img: &Rgb) -> f32 {
     let faces = detector.detect(&rustface::ImageData::new(&gray, small.w as u32, small.h as u32));
     let biggest = faces.iter().map(|f| f.bbox().width() as f32 * f.bbox().height() as f32).fold(0.0, f32::max);
     biggest / (small.w * small.h) as f32
+}
+
+/// Colour spread below this is a gray picture, also one with an even tint (yellowed paper, film).
+const MIN_COLOUR: f32 = 15.0;
+
+/// How much the colours vary, whatever the tint: X-rays, CT, MRI and ultrasound have next to none.
+fn colour_spread(img: &Rgb) -> f32 {
+    let small = img.shrunk(320);
+    let n = (small.w * small.h) as f32;
+    let axes = |p: &[u8; 3]| {
+        let [r, g, b] = p.map(f32::from);
+        [r - g, (r + g) / 2.0 - b]
+    };
+    let px = small.px.as_chunks::<3>().0;
+    let mut mean = [0f32; 2];
+    px.iter().map(axes).for_each(|a| (0..2).for_each(|i| mean[i] += a[i] / n));
+    let spread: f32 = px.iter().map(axes).map(|a| (0..2).map(|i| (a[i] - mean[i]).powi(2)).sum::<f32>() / n).sum();
+    spread.sqrt()
+}
+
+/// Surely an everyday photo: in colour and with a clear face. Everything else may be a medical
+/// picture (X-ray, CT, endoscopy, a wound), so the person decides whether it leaves UwUDocs.
+pub fn everyday(photo: &Rgb) -> bool {
+    if colour_spread(photo) < MIN_COLOUR {
+        return false;
+    }
+    let small = photo.shrunk(640);
+    if small.w.min(small.h) < 48 {
+        return false;
+    }
+    let Some(mut detector) = face_detector() else { return false };
+    let gray = small.luma();
+    let faces = detector.detect(&rustface::ImageData::new(&gray, small.w as u32, small.h as u32));
+    faces.iter().any(|f| f.score() >= CLEAR_FACE)
 }
 
 /// The edge that looks like sky, as the turn that puts it on top.
@@ -700,7 +736,8 @@ pub fn frames(mut b: &[u8]) -> Option<Vec<&[u8]>> {
 
 /// `uwudocs-server picture enhance | streaks | photos | faces`, a PNM on stdin.
 /// enhance: the page as JPEG, then as gray PGM (for OCR), then how many streaks were wiped out.
-/// streaks: the same without making it lighter, nothing when there are no streaks. photos: each photo as JPEG, upright.
+/// streaks: the same without making it lighter, nothing when there are no streaks. photos: each photo as JPEG, upright,
+/// then "1" when it is surely an everyday photo (see `everyday`), else "0".
 /// faces: the share of the largest face, as text.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
@@ -726,6 +763,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 let photo = img.crop(&area);
                 let photo = photo.turned(upright(&photo));
                 frame(&mut out, &photo.jpeg()?);
+                frame(&mut out, if everyday(&photo) { b"1" } else { b"0" });
             }
         }
         Some("faces") => out.extend(largest_face(&img).to_string().bytes()),
@@ -789,6 +827,28 @@ mod tests {
         assert_eq!(find_photos(&two).len(), 2, "{:?}", find_photos(&two));
         let text_only = page(600, 840, |x, y| if y % 20 < 3 && x % 6 < 2 { [20, 20, 20] } else { [250, 250, 250] });
         assert!(find_photos(&text_only).is_empty());
+    }
+
+    #[test]
+    fn medical_pictures_are_no_everyday_photos() {
+        // A CT slice: gray tissue on black; the same on yellowed film.
+        let slice = |x: usize, y: usize| {
+            let r = x.abs_diff(200).pow(2) + y.abs_diff(200).pow(2);
+            if r < 150 * 150 { 90 + ((x * 7 + y * 3) % 120) as u8 } else { 5 }
+        };
+        let ct = page(400, 400, |x, y| [slice(x, y); 3]);
+        let film = page(400, 400, |x, y| {
+            let v = slice(x, y);
+            [v, (u32::from(v) * 95 / 100) as u8, (u32::from(v) * 85 / 100) as u8]
+        });
+        assert!(colour_spread(&ct) < 1.0);
+        assert!(colour_spread(&film) < MIN_COLOUR, "{}", colour_spread(&film));
+        // In colour but without a face (endoscopy, a wound): still not sure.
+        let red = page(400, 400, |x, y| [180 + (x % 60) as u8, (y % 120) as u8, (x * y % 90) as u8]);
+        assert!(colour_spread(&red) > MIN_COLOUR);
+        for img in [&ct, &film, &red] {
+            assert!(!everyday(img));
+        }
     }
 
     #[test]

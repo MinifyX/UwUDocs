@@ -141,6 +141,11 @@ describe("inboxItems", () => {
     expect(inboxItems([p], { ...opts, immich: false }).map((i) => i.kind)).toEqual(["photo"]);
   });
 
+  it("asks before pictures that may be medical go to Immich", () => {
+    const p = doc("p", { photos: { count: 1, note: null, date: null, done: false, error: null, ask: true } });
+    expect(inboxItems([p], opts).map((i) => i.kind)).toEqual(["photo"]);
+  });
+
   it("does not offer a new document that has a question already", () => {
     const items = inboxItems([doc("q", { created_at: T, quality: ["blass"] })], opts);
     expect(items.map((i) => i.kind)).toEqual(["quality"]);

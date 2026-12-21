@@ -127,7 +127,7 @@ export function PageViewer({
           </Button>
         </div>
         {toggle && pages > 1 && <p className="-mb-1.5 text-meta text-muted">Klick zwischen zwei Seiten setzt oder entfernt einen Schnitt.</p>}
-        {docs.length === 1 && pages > 1 && <Strip doc={docs[0]!} pages={pages} page={page} cuts={cuts} onPage={go} onToggle={toggle} />}
+        {docs.length === 1 && pages > 1 && !docs[0]!.dicom && <Strip doc={docs[0]!} pages={pages} page={page} cuts={cuts} onPage={go} onToggle={toggle} />}
       </div>
     </Dialog>
   );

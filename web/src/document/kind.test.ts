@@ -14,6 +14,7 @@ describe("viewKind", () => {
     expect(k("text/csv")).toBe("office");
     expect(k("text/plain; charset=utf-8")).toBe("text");
     expect(k("application/zip", "a.zip")).toBe("other");
+    expect(viewKind({ content_type: "application/zip", filename: "ct.zip", dicom: true })).toBe("office");
   });
 });
 

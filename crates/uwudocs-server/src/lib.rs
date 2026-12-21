@@ -3,8 +3,10 @@
 pub mod accounts;
 pub mod areas;
 pub mod db;
+pub mod dicom;
 pub mod documents;
 pub mod extract;
+pub mod health;
 pub mod immich;
 pub mod imports;
 pub mod intake;
@@ -301,6 +303,7 @@ fn api(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(immich::MAX_BODY)),
         )
         .route("/api/immich/retry", post(immich::retry))
+        .route("/api/documents/{id}/immich", post(immich::send_anyway))
         .route("/api/imports", get(imports::status))
         .route(
             "/api/imports/immich",

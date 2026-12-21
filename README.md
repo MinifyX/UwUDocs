@@ -48,6 +48,15 @@ ihrer nächsten Anmeldung dabei.
   endgültig weg, einmal mit `UWUDOCS_NEW_STORAGE_KEY=1` starten. Dokumente gehen nicht verloren,
   Eingang und Erkennung warten dann bis zur nächsten Anmeldung jeder Person.
 
+## Medizinische Dateien
+
+- **DICOM** (CT, MRT, Röntgen, Ultraschall): einzelne Datei oder die ZIP der Patienten-CD, bis 100 MB. Gespeichert
+  wird das Original, angezeigt eine PDF daraus (ein Bild je Seite, JPEG, 8 Bit). Zum Befunden taugt nur das Original.
+- **CDA** (Arztbriefe als XML) und **FHIR** (JSON oder XML): als Text lesbar und durchsuchbar. Eingebettete
+  Dateien, etwa eine PDF im Arztbrief, zeigt UwUDocs noch nicht einzeln an; sie bleiben im Original.
+
+Solche Dateien gehen nie nach Immich.
+
 ## Import aus Immich und NAS-Ordnern
 
 Unter „Verbindungen“ sucht UwUDocs in Immich nach Fotos und Bildschirmfotos von Papieren (Smart-Suche
@@ -61,6 +70,11 @@ NAS-Ordner kommen über `UWUDOCS_IMPORT_FOLDERS` dazu: Pfade im Container, mit `
 JPEG und PNG in allen Unterordnern außer `@eaDir`, `#recycle` und Punktordnern; Links werden nicht
 verfolgt. Übernommene Dateien verschiebt UwUDocs nach `<ordner>/#recycle/UwUDocs/` (Synology-Papierkorb),
 der Ordner muss also für uid 10001 schreibbar eingehängt sein.
+
+Umgekehrt gehen gescannte Fotos nach Immich, von selbst aber nur farbige mit klarem Gesicht. CT-, Röntgen-
+und andere Bilder bleiben in UwUDocs, bis du sie im Eingang mit „Nach Immich“ freigibst. Die Erkennung ist
+nicht unfehlbar: Ein farbiges medizinisches Foto mit Gesicht kann als Alltagsfoto gelten, wenn nichts auf
+dem Scan oder im Dateinamen darauf hinweist.
 
 ## Aus Papra umziehen
 

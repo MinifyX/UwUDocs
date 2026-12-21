@@ -194,7 +194,7 @@ export function inboxItems(
     if (doc.merge_with) add("merge");
     if (doc.quality.length) add("quality");
     if (doc.status === "unreadable") add("unreadable");
-    if (doc.photos && !doc.photos.done && (doc.photos.error || !opts.immich)) add("photo");
+    if (doc.photos && !doc.photos.done && (doc.photos.ask || doc.photos.error || !opts.immich)) add("photo");
     for (const d of deadlines([doc], from, opts.done))
       if (d.date <= addDays(from, d.what === "due" ? 30 : 60)) add("due", { deadline: d }, deadlineKey(d));
     if (doc.created_at >= fresh && doc.status === "done" && !doc.photos) {

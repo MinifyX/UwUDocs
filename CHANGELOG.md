@@ -1,5 +1,12 @@
 # Changelog
 
+## Unveröffentlicht
+
+- CT-, MRT-, Röntgen- und Ultraschallbilder (DICOM): als einzelne Datei oder als ZIP der ganzen Patienten-CD hochladen (bis 100 MB). Das Original bleibt unverändert und verschlüsselt gespeichert; zum Ansehen macht der Server daraus eine PDF mit einem Bild je Seite, nach Serien sortiert und mit der Helligkeit, die das Gerät vorgibt. Titel, Datum und Einrichtung kommen aus den Bilddaten. Die Ansicht dient dem Nachschauen, nicht der Diagnose. Programme auf der CD werden nie ausgeführt.
+- Arztbriefe im CDA-Format (XML) und FHIR-Dateien (JSON, XML; z. B. Impfungen, Medikamente, Laborwerte) werden als lesbarer Text angezeigt und durchsucht.
+- Image: DCMTK kommt dazu (verlustbehaftetes JPEG mit 12 Bit), zum Bauen außerdem g++ und CMake (JPEG-LS).
+- Medizinische Bilder (CT, MRT, Röntgen, Ultraschall …) gehen nicht mehr von selbst nach Immich. Automatisch gesendet wird ein Foto-Scan nur noch, wenn jedes Bild darauf farbig ist und ein klares Gesicht zeigt und weder Text noch Dateiname medizinisch klingen. Alles andere, auch Schwarz-Weiß-Fotos und Landschaften, bleibt in UwUDocs und fragt im Eingang: „Hier behalten“ oder „Nach Immich“. Scans, die beim Update noch auf Immich warten, fragen ebenfalls. Was schon in Immich liegt, bleibt dort. API: `POST /api/documents/{id}/immich`, `photos` liefert `ask`.
+
 ## 0.6.0 (20.12.2026)
 
 - Eingang, Erkennung und Ablegen aus UwUMail laufen jetzt auch, wenn niemand angemeldet ist: Der Server hält jeden Datenschlüssel zusätzlich mit seinem eigenen Speicherschlüssel verpackt (`storage-key` im Datenverzeichnis, beim ersten Start erzeugt). Neue Konten sind sofort dabei, bestehende ab ihrer nächsten Anmeldung. Nach einem Neustart arbeitet der Server Wartendes von selbst ab.

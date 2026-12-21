@@ -17,11 +17,12 @@ fn main() -> anyhow::Result<()> {
         // PDF changes in a process of their own; see `pdf`.
         Some("pdf") => uwudocs_server::pdf::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("picture") => uwudocs_server::picture::main(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("dicom") => uwudocs_server::dicom::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         // Reads a file from stdin like the server does and prints what it found per page, without
         // the text: for checking rotation and quality thresholds on real scans.
         Some("inspect") => inspect(),
         None | Some("serve") => serve(&listen),
-        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health, pdf, picture, inspect)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (serve, health, pdf, picture, dicom, inspect)"),
     }
 }
 
@@ -45,11 +46,12 @@ async fn inspect() -> anyhow::Result<()> {
         );
     }
     for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| !p.photos.is_empty()) {
-        println!("Seite {}: {} Fotos", i + 1, p.photos.len());
+        let sure = p.photos.iter().filter(|f| f.everyday).count();
+        println!("Seite {}: {} Fotos, {sure} sicher Alltagsfotos", i + 1, p.photos.len());
     }
     println!(
         "Fotodokument {:?}",
-        uwudocs_server::immich::photo_document(&read.pages).map(|p| (p.pages, p.count, p.date))
+        uwudocs_server::immich::photo_document(&read.pages, "").map(|p| (p.pages, p.count, p.date))
     );
     // What enhancing would give (lighter, streaks wiped out), without the text.
     for (i, p) in read.pages.iter().enumerate().filter(|(_, p)| p.ocr) {

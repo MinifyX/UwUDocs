@@ -56,6 +56,8 @@ export function useItemText(item: InboxItem): string {
     case "unreadable":
       return "Der Server konnte keinen Text darin lesen.";
     case "photo":
+      if (d.photos?.ask)
+        return `${d.photos.count === 1 ? "Ein Bild" : `${d.photos.count} Bilder`} erkannt, vielleicht medizinisch (z. B. CT oder Röntgen). Nach Immich geht nichts davon, solange du es nicht sagst.`;
       return d.photos?.error
         ? `${d.photos.count === 1 ? "Ein Foto" : `${d.photos?.count} Fotos`} erkannt, nach Immich ging es nicht: ${d.photos.error}`
         : `${d.photos?.count === 1 ? "Ein Foto" : `${d.photos?.count} Fotos`} erkannt. Verbinde Immich, dann gehen sie dorthin.`;
@@ -278,6 +280,22 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
       );
       break;
     case "photo":
+      if (d.photos?.ask) {
+        buttons = (
+          <>
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(() => api.dismiss(d.id, "photo"), "Bleibt nur in UwUDocs.")}>
+              Hier behalten
+            </Button>
+            {w.immich?.connected && (
+              <Button size="sm" disabled={busy} onClick={() => void act(() => api.sendToImmich(d.id), "Geht nach Immich.")}>
+                Nach Immich
+              </Button>
+            )}
+            {open}
+          </>
+        );
+        break;
+      }
       buttons = (
         <>
           {!w.immich?.connected ? (

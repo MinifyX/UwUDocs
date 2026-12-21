@@ -149,7 +149,7 @@ export function DocumentPanel({
   const head = [
     f?.sender || f?.doctor,
     f?.date ? isoToDe(f.date) : null,
-    doc.pages > 1 ? `${doc.pages} Seiten` : null,
+    doc.pages > 1 ? `${doc.pages} ${doc.dicom ? "Bilder" : "Seiten"}` : null,
     f?.total_cents != null ? euro(f.total_cents) : null,
   ].filter(Boolean);
   // Cut out or merged, and on top of that pages enhanced: each can be undone on its own.

@@ -156,6 +156,7 @@ export function ImmichDialog({
         <p className="text-muted">
           Gescannte Fotos (Abzüge auf dem Scanner) schneidet UwUDocs aus, dreht sie richtig herum und legt sie in deinem
           Immich ins Album „{current?.album ?? "Gescannte Fotos"}“. Der Scan kommt danach in den Papierkorb.
+          Von selbst gehen nur farbige Fotos mit Gesicht dorthin. Bei allem anderen, z. B. CT- oder Röntgenbildern, fragt der Eingang.
         </p>
         <Field label="Adresse">
           {(id) => (

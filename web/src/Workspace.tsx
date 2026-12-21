@@ -586,7 +586,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       <input
         ref={scanInput}
         type="file"
-        accept="application/pdf,image/*"
+        accept="application/pdf,image/*,.zip,.dcm,.dicom,.xml,.json"
         multiple
         hidden
         onChange={(e) => {
