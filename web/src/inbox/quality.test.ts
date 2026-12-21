@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Quality } from "../api";
-import { compareQuality, qualityText } from "./quality";
+import { compareQuality, losesPages, qualityText } from "./quality";
 
 const q = (o: Partial<Quality>): Quality => ({ size: 1_258_291, sha256: JSON.stringify(o), width: null, height: null, dpi: null, text: false, ...o });
 const scan = q({ width: 2480, height: 3508, dpi: 300 });
@@ -18,5 +18,10 @@ describe("quality of two versions", () => {
     expect(compareQuality(scan, { ...scan, sha256: "x", text: true })).toBe("b");
     expect(compareQuality(scan, q({ width: 2500, height: 3500, dpi: 300 }))).toBeNull();
     expect(compareQuality(scan, q({}))).toBeNull();
+  });
+  it("warns when the only back would go", () => {
+    expect(losesPages(2, [1])).toBe(true);
+    expect(losesPages(2, [1, 2])).toBe(false);
+    expect(losesPages(1, [2])).toBe(false);
   });
 });

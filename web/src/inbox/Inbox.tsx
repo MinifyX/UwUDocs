@@ -8,8 +8,8 @@ import { TextPage } from "../document/TextPage";
 import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
 import { toasts } from "../ui";
-import { FactChips, ITEM_BADGE, ItemActions, RemoveOne, keepCopy, partRanges, useItemText } from "./items";
-import { compareQuality, qualityText } from "./quality";
+import { Compare } from "./Compare";
+import { FactChips, ITEM_BADGE, ItemActions, RemoveOne, partRanges, useItemText } from "./items";
 
 /** Everything that wants a look, at one place, each with its action and a way to tick it off. */
 export function Inbox({ items, docs, suggestions }: { items: InboxItem[]; docs: api.Doc[]; suggestions: api.Suggestion[] }) {
@@ -102,8 +102,8 @@ function ItemCard({ item }: { item: InboxItem }) {
   const otherId = merge ? item.doc.merge_with : item.kind === "duplicate" ? item.doc.duplicate_of : undefined;
   const original = otherId ? w.find(otherId) : undefined;
   const names = merge ? ["Vorher", "Geht weiter"] : ["Original", "Diese Kopie"];
-  const [compare, setCompare] = useState(false);
-  const quality = useQuality(compare && original ? original.id : null, item.doc.id);
+  // Open, perhaps with one already marked to go.
+  const [compare, setCompare] = useState<{ bin: string | null } | null>(null);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -128,133 +128,58 @@ function ItemCard({ item }: { item: InboxItem }) {
             [item.doc, names[1]],
           ].map(([d, what]) => (
             <li key={(d as api.Doc).id} className="flex flex-col gap-1">
-              <Thumb doc={d as api.Doc} page={1} onOpen={() => setCompare(true)} />
+              <Thumb doc={d as api.Doc} page={1} onOpen={() => setCompare({ bin: null })} count />
               <span className="text-caption text-muted">{what as string}</span>
-              {merge && <RemoveOne doc={d as api.Doc} />}
+              {merge && <RemoveOne doc={d as api.Doc} onPick={(bin) => setCompare({ bin })} />}
             </li>
           ))}
         </ul>
       )}
       <div className="flex flex-wrap gap-2">
         {original && (
-          <Button size="sm" onClick={() => setCompare(true)}>
+          <Button size="sm" onClick={() => setCompare({ bin: null })}>
             Nebeneinander ansehen
           </Button>
         )}
-        <ItemActions item={item} />
+        <ItemActions item={item} onPick={original && ((bin) => setCompare({ bin }))} />
       </div>
       {compare && original && (
-        <PageViewer
+        <Compare
           title={merge ? "Beide Teile ansehen" : "Original und Kopie vergleichen"}
+          item={item}
           docs={[original, item.doc]}
-          captions={
-            merge
-              ? [original, item.doc].map((d, i) => <One key={d.id} doc={d} what={names[i]!} quality={quality?.[i]} onDone={() => setCompare(false)} />)
-              : (["original", "copy"] as const).map((keep, i) => (
-                  <Keep key={keep} item={item} original={original} keep={keep} quality={quality?.[i]} better={quality && compareQuality(quality[0], quality[1]) === "ab"[i]} onDone={() => setCompare(false)} />
-                ))
-          }
-          footer={<ItemActions item={item} onDone={() => setCompare(false)} />}
-          onClose={() => setCompare(false)}
+          names={merge ? names : ["Original", "Kopie"]}
+          bin={compare.bin}
+          onClose={() => setCompare(null)}
         />
       )}
     </article>
   );
 }
 
-/** How good both versions are; `null` while loading, when not asked (`a` null) or when it cannot be told. */
-function useQuality(a: string | null, b: string) {
-  const [both, setBoth] = useState<{ key: string; q: [api.Quality, api.Quality] } | null>(null);
-  const key = `${a}:${b}`;
-  useEffect(() => {
-    if (!a) return;
-    let live = true;
-    // Only extra information: without it the comparison still works.
-    Promise.all([api.quality(a), api.quality(b)]).then(
-      (q) => live && setBoth({ key: `${a}:${b}`, q }),
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, [a, b]);
-  return both?.key === key ? both.q : null;
-}
-
-/** Under one side of the comparison: what it is, how good it is, and a button to keep it (the other one goes to the bin). */
-function Keep({
-  item,
-  original,
-  keep,
-  quality,
-  better,
-  onDone,
-}: {
-  item: InboxItem;
-  original: api.Doc;
-  keep: "original" | "copy";
-  quality?: api.Quality;
-  better: boolean | null;
-  onDone: () => void;
-}) {
-  const w = useWorkspace();
-  const [busy, setBusy] = useState(false);
-  async function go() {
-    setBusy(true);
-    try {
-      if (keep === "original") await api.remove(item.doc.id);
-      else await keepCopy(item.doc, original);
-      toasts.show(keep === "original" ? "Original behalten, die Kopie liegt im Papierkorb." : "Kopie behalten, das Original liegt im Papierkorb.", { tone: "success" });
-      onDone();
-      w.changed(keep === "original" ? item.doc.id : original.id);
-    } catch (e) {
-      w.fail(e);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <>
-      <span className="flex w-full min-w-0 flex-col items-center text-center">
-        <span className="max-w-full wrap-anywhere">
-          <b>{keep === "original" ? "Original" : "Kopie"}</b>: {(keep === "original" ? original : item.doc).filename}
-        </span>
-        {quality && <span className="text-caption">{qualityText(quality)}</span>}
-        {better && <span className="text-caption font-semibold text-success-ink">Bessere Qualität</span>}
-      </span>
-      <Button size="sm" variant="primary" busy={busy} onClick={() => void go()}>
-        Dieses behalten
-      </Button>
-    </>
-  );
-}
-
-/** Under one of several papers on show: which file it is, how good it is, and a button to delete only this one. */
-function One({ doc, what, quality, better, onDone }: { doc: api.Doc; what?: string; quality?: api.Quality; better?: boolean | null; onDone: () => void }) {
-  return (
-    <>
-      <span className="flex w-full min-w-0 flex-col items-center text-center">
-        <span className="max-w-full wrap-anywhere">
-          <b>{what ?? label(doc)}</b>: {doc.filename}
-        </span>
-        {quality && <span className="text-caption">{qualityText(quality)}</span>}
-        {better && <span className="text-caption font-semibold text-success-ink">Bessere Qualität</span>}
-      </span>
-      <RemoveOne doc={doc} onDone={onDone} />
-    </>
-  );
-}
-
 /** A page picture big enough to recognise the paper; a click opens it at reading size. */
-function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number; onOpen: () => void; size?: "md" | "lg" }) {
+function Thumb({
+  doc,
+  page,
+  onOpen,
+  size = "md",
+  count = false,
+}: {
+  doc: api.Doc;
+  page: number;
+  onOpen: () => void;
+  size?: "md" | "lg";
+  /** Says how many pages there are, so nobody takes the front for all of it. */
+  count?: boolean;
+}) {
   const pics = usePagePictures(doc.id, [page], false, doc.content_type);
   const box = size === "lg" ? "h-44 w-31 sm:h-52 sm:w-37" : "h-36 w-26";
   return (
     <button
       type="button"
       onClick={onOpen}
-      aria-label={`Seite ${page} von „${label(doc)}“ groß ansehen`}
-      className={`${box} shrink-0 overflow-hidden rounded-md border border-hairline bg-white shadow-sm transition hover:border-accent hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid`}
+      aria-label={`Seite ${page} von „${label(doc)}“ groß ansehen${count && doc.pages > 1 ? `, ${doc.pages} Seiten` : ""}`}
+      className={`${box} relative shrink-0 overflow-hidden rounded-md border border-hairline bg-white shadow-sm transition hover:border-accent hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid`}
     >
       {pics[page] ? (
         <img src={pics[page]} alt="" className="size-full object-cover object-top" />
@@ -262,6 +187,9 @@ function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number;
         <TextPage doc={doc} small />
       ) : (
         <span className="block size-full bg-elevated" />
+      )}
+      {count && doc.pages > 1 && (
+        <span className="absolute inset-x-1 bottom-1 rounded-full bg-elevated px-1.5 py-0.5 text-center text-caption font-bold shadow-sm">{doc.pages} Seiten</span>
       )}
     </button>
   );
@@ -357,11 +285,10 @@ function SplitCard({ item }: { item: InboxItem }) {
 /** Bill, payment receipt, order mail …: the papers of one purchase, side by side. */
 function PurchaseCard({ item }: { item: InboxItem }) {
   const w = useWorkspace();
-  const [viewing, setViewing] = useState(false);
+  const [viewing, setViewing] = useState<{ bin: string | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const all = [item.doc, ...(item.others ?? [])];
   const text = useItemText(item);
-  const quality = useQuality(viewing && all.length === 2 ? all[0]!.id : null, all[1]?.id ?? "");
   async function notPart(d: api.Doc) {
     setBusy(true);
     try {
@@ -386,7 +313,7 @@ function PurchaseCard({ item }: { item: InboxItem }) {
       <ul className="flex flex-col gap-2" aria-label="Belege">
         {all.map((d, i) => (
           <li key={d.id} className="flex items-center gap-3 rounded-xl bg-elevated p-2.5">
-            <Thumb doc={d} page={1} onOpen={() => setViewing(true)} />
+            <Thumb doc={d} page={1} onOpen={() => setViewing({ bin: null })} count />
             <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
               {i === 0 && <Tag tone="success">Betrag zählt hier</Tag>}
               <button
@@ -400,7 +327,7 @@ function PurchaseCard({ item }: { item: InboxItem }) {
                 {[subtitle(d), d.fields?.total_cents != null ? euro(d.fields.total_cents) : null].filter(Boolean).join(" · ")}
               </span>
               <span className="flex flex-wrap gap-2">
-                <RemoveOne doc={d} />
+                <RemoveOne doc={d} onPick={(bin) => setViewing({ bin })} />
                 {i > 0 && all.length > 2 && (
                   <Button size="sm" variant="ghost" disabled={busy} onClick={() => void notPart(d)}>
                     Gehört nicht dazu
@@ -412,22 +339,12 @@ function PurchaseCard({ item }: { item: InboxItem }) {
         ))}
       </ul>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" onClick={() => setViewing(true)}>
+        <Button size="sm" onClick={() => setViewing({ bin: null })}>
           Nebeneinander ansehen
         </Button>
         <ItemActions item={item} />
       </div>
-      {viewing && (
-        <PageViewer
-          title="Belege desselben Kaufs"
-          docs={all}
-          captions={all.map((d, i) => (
-            <One key={d.id} doc={d} quality={quality?.[i]} better={quality && compareQuality(quality[0], quality[1]) === "ab"[i]} onDone={() => setViewing(false)} />
-          ))}
-          footer={<ItemActions item={item} onDone={() => setViewing(false)} />}
-          onClose={() => setViewing(false)}
-        />
-      )}
+      {viewing && <Compare title="Belege desselben Kaufs" item={item} docs={all} bin={viewing.bin} onClose={() => setViewing(null)} />}
     </article>
   );
 }
