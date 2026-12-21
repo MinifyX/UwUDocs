@@ -64,13 +64,17 @@ const SIMILAR: f64 = 0.3;
 /// Reference-like numbers: 6+ letters and digits, 3+ of them digits, without separators. A file
 /// name ("Invoice-1234-5678.pdf") counts with and without its word in front.
 fn number_forms(raw: &str) -> Vec<String> {
+    forms(raw, 3)
+}
+
+fn forms(raw: &str, digits: usize) -> Vec<String> {
     let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
     if NOT_A_NUMBER.is_match(t) {
         return Vec::new();
     }
     let t = EXTENSION.replace(t, "");
     let norm = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
-    let ok = |s: &String| s.len() >= 6 && s.chars().filter(char::is_ascii_digit).count() >= 3;
+    let ok = |s: &String| s.len() >= 6 && s.chars().filter(char::is_ascii_digit).count() >= digits;
     let mut out: Vec<String> = [norm(&t), norm(&PREFIX.replace(&t, ""))].into_iter().filter(ok).collect();
     out.dedup();
     out
@@ -143,12 +147,11 @@ impl Paper {
         let mut invoice_numbers = HashSet::new();
         let mut refs = HashSet::new();
         for c in LABELLED.captures_iter(&head) {
-            for n in number_forms(&c[2]) {
-                if INVOICE_LABEL.is_match(&c[1]) {
-                    invoice_numbers.insert(n.clone());
-                }
-                refs.insert(n);
+            if INVOICE_LABEL.is_match(&c[1]) {
+                // Named as one, so mostly letters will do ("DE73ABCDEFGHI").
+                invoice_numbers.extend(forms(&c[2], 2));
             }
+            refs.extend(number_forms(&c[2]));
         }
         let numbers =
             head.split(|c: char| c.is_whitespace() || ",;:()<>[]\"'|".contains(c)).flat_map(number_forms).collect();
@@ -198,15 +201,42 @@ fn apart(a: &Paper, b: &Paper) -> Option<i64> {
     a.date.as_deref().zip(b.date.as_deref()).and_then(|(x, y)| days_between(x, y)).map(i64::abs)
 }
 
+/// Two bills, each with its own number. Letters and digits OCR takes for each other are one.
+pub fn other_bill(a: &Paper, b: &Paper) -> bool {
+    let read = |p: &Paper| -> HashSet<String> {
+        let one = |c| match c {
+            'O' | 'Q' | 'D' => '0',
+            'I' | 'L' => '1',
+            'Z' => '2',
+            'S' => '5',
+            'G' => '6',
+            'B' => '8',
+            c => c,
+        };
+        p.invoice_numbers.iter().map(|n| n.chars().map(one).collect()).collect()
+    };
+    let (a, b) = (read(a), read(b));
+    !a.is_empty() && !b.is_empty() && a.is_disjoint(&b)
+}
+
+/// Two bills over different amounts that share no bill number: one order sent in parts (or by several
+/// sellers) comes with a bill for each part, and every one of them counts.
+fn other_part(a: &Paper, b: &Paper) -> bool {
+    a.role == Role::Invoice
+        && b.role == Role::Invoice
+        && a.total.zip(b.total).is_some_and(|(x, y)| x != y)
+        && a.invoice_numbers.is_disjoint(&b.invoice_numbers)
+}
+
 /// Whether nothing rules out that two papers are one purchase: the person did not say no, and
-/// they are no two bills of a subscription (a month apart, or each with its own number).
+/// they are no two bills of a subscription (a month apart, or each with its own number) or of one
+/// order.
 fn may_be_one(a: &Paper, b: &Paper) -> bool {
     !(a.not_purchase.contains(&b.id)
         || b.not_purchase.contains(&a.id)
         || apart(a, b).is_some_and(|d| d >= MAX_DAYS)
-        || (!a.invoice_numbers.is_empty()
-            && !b.invoice_numbers.is_empty()
-            && a.invoice_numbers.is_disjoint(&b.invoice_numbers)))
+        || other_bill(a, b)
+        || other_part(a, b))
 }
 
 /// Whether two papers belong to one purchase.
@@ -282,6 +312,34 @@ mod tests {
 
     fn paper(id: &str, text: &str) -> Paper {
         Paper::new(id, text, &crate::recognize(text))
+    }
+
+    #[test]
+    fn two_bills_of_one_order() {
+        let bill = |number: &str, what: &str, total: &str| {
+            format!(
+                "Rechnung\nZahlungsreferenznummer ZREF47110815ABCD\nRechnungsdatum 06.02.2026\n{number}\nZahlbetrag {total} €\n\
+                 Bestellnummer 300-1111111-2222222\n{what}\nGesamtpreis {total} €"
+            )
+        };
+        let a = paper("a", &bill("Rechnungsnummer DE481ABCDEFGH", "Antenne", "21,50"));
+        let b = paper("b", &bill("Rechnungsnummer DE73ABCDEFGHI", "Router", "287,90"));
+        assert!(!same_purchase(&a, &b), "each with its own number");
+        // The same price twice is told apart by the number, a lost number by the price.
+        let c = paper("c", &bill("Rechnungsnummer DE73ABCDEFGHI", "Router", "21,50"));
+        assert!(!same_purchase(&a, &c));
+        let d = paper("d", &bill("", "Router", "287,90"));
+        assert!(!same_purchase(&a, &d));
+        let misread = paper("m", &bill("Rechnungsnummer DE481A8CDEFGH", "Antenne", "21,50"));
+        assert!(!other_bill(&a, &misread), "8 for B");
+        // The order confirmation belongs to one of them and does not tie the two together.
+        let order = paper(
+            "o",
+            "Bestellbestätigung\nBestellnummer 300-1111111-2222222\nDatum: 05.02.2026\nGesamtbetrag 309,40 €",
+        );
+        let (main, _) = group(&[a, b, order]);
+        assert_eq!((main[0], main[1]), (None, None));
+        assert!(main[2].is_some());
     }
 
     const INVOICE: &str = "Beispiel Software GmbH\nRechnung\nRechnungsnummer: AB12CD-0007\nRechnungsdatum: 03.11.2026\nPro-Abo November\nGesamtbetrag 12,00 €\nZahlbar bis 17.11.2026";

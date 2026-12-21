@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uwudocs_recognize::purchase::{self, Paper};
 
 use crate::documents::{Extracted, Meta, extracted_aad, job_again, meta_of, sealed_extracted, start_job};
+use crate::same::{Facts, Print, same_paper};
 use crate::{AppState, Session};
 
 /// Share of common words for "the same document scanned twice".
@@ -22,6 +23,9 @@ struct Doc {
     created_at: i64,
     pdf: bool,
     sha: String,
+    /// Text of the pages that have any.
+    pages: Vec<String>,
+    print: Print,
     words: HashSet<String>,
     sender: Option<String>,
     date: Option<String>,
@@ -45,6 +49,8 @@ fn doc(id: String, created_at: i64, ex: &Extracted, meta: &Meta) -> Doc {
         pdf: meta.content_type.eq_ignore_ascii_case("application/pdf")
             || meta.filename.to_lowercase().ends_with(".pdf"),
         sha: ex.sha256.clone(),
+        print: Print::new(&written(&pages)),
+        pages: written(&pages).into_iter().map(str::to_owned).collect(),
         words: crate::areas::words(&ex.text),
         sender: ex.fields.sender.as_deref().map(crate::areas::fold),
         date: ex.fields.date.clone(),
@@ -56,6 +62,11 @@ fn doc(id: String, created_at: i64, ex: &Extracted, meta: &Meta) -> Doc {
         not_together: ex.not_together.clone(),
         paper,
     }
+}
+
+/// A blank back is no page: the other scan may have left it out.
+fn written<'a>(pages: &[&'a str]) -> Vec<&'a str> {
+    pages.iter().copied().filter(|p| p.chars().filter(|c| c.is_alphanumeric()).count() >= 10).collect()
 }
 
 fn paper(id: &str, ex: &Extracted, created_at: i64) -> Paper {
@@ -88,15 +99,33 @@ fn same_document(a: &Doc, b: &Doc) -> bool {
     if !a.sha.is_empty() && a.sha == b.sha && a.sha != EMPTY_SHA {
         return true;
     }
-    if a.words.len() < 20 || b.words.len() < 20 || a.date != b.date || a.total != b.total {
+    // Bills each with its own number are never one, however alike.
+    if purchase::other_bill(&a.paper, &b.paper) {
         return false;
     }
     let common = a.words.intersection(&b.words).count() as f64;
-    common / a.words.union(&b.words).count() as f64 >= SAME_TEXT
+    let alike = common / a.words.union(&b.words).count().max(1) as f64;
+    if a.words.len() >= 20 && b.words.len() >= 20 && a.date == b.date && a.total == b.total && alike >= SAME_TEXT {
+        return true;
+    }
+    // Nothing alike: the closer look is not worth it. A copy with fewer pages has fewer words.
+    if common < 0.4 * a.words.len().min(b.words.len()) as f64 {
+        return false;
+    }
+    let facts = |d: &'_ Doc| (d.date.clone(), d.total);
+    let ((da, ta), (db, tb)) = (facts(a), facts(b));
+    let (fa, fb) = (Facts { date: da.as_deref(), total: ta }, Facts { date: db.as_deref(), total: tb });
+    if a.pages.len() == b.pages.len() {
+        return same_paper(&a.print, &fa, &b.print, &fb);
+    }
+    // One scan without the back: the same as the first pages of the other.
+    let n = a.pages.len().min(b.pages.len());
+    let first = |d: &Doc| Print::new(&d.pages.iter().take(n).map(String::as_str).collect::<Vec<_>>());
+    n > 0 && same_paper(&first(a), &fa, &first(b), &fb)
 }
 
-/// For each document, the copy it is of (`None` for originals): of two copies the worse scan, or
-/// the later one, is the copy.
+/// For each document, the copy it is of (`None` for originals): of two copies the one with fewer
+/// pages, the worse scan or the later one is the copy.
 fn duplicates(docs: &[Doc]) -> Vec<Option<String>> {
     let mut out = vec![None; docs.len()];
     for i in 0..docs.len() {
@@ -105,7 +134,8 @@ fn duplicates(docs: &[Doc]) -> Vec<Option<String>> {
             if a.not_duplicate.contains(&b.id) || b.not_duplicate.contains(&a.id) || !same_document(a, b) {
                 continue;
             }
-            let a_is_copy = (a.badness, a.created_at, &a.id) > (b.badness, b.created_at, &b.id);
+            let rank = |d: &Doc| (std::cmp::Reverse(d.pages.len().max(1)), d.badness, d.created_at, d.id.clone());
+            let a_is_copy = rank(a) > rank(b);
             let (copy, original) = if a_is_copy { (i, j) } else { (j, i) };
             if out[original].is_none() && out[copy].is_none() {
                 out[copy] = Some(docs[original].id.clone());
@@ -217,6 +247,8 @@ mod tests {
             created_at: at,
             pdf: true,
             sha: sha.into(),
+            print: Print::new(&written(&pages)),
+            pages: written(&pages).into_iter().map(str::to_owned).collect(),
             words: crate::areas::words(text),
             sender: None,
             date: None,
@@ -235,6 +267,21 @@ mod tests {
         assert_eq!(crate::documents::sha256_hex(b""), EMPTY_SHA);
         assert_eq!(duplicates(&[d("a", 1, "", EMPTY_SHA), d("b", 2, "", EMPTY_SHA)]), [None, None]);
         assert_eq!(duplicates(&[d("a", 1, "", "x"), d("b", 2, "", "x")]), [None, Some("a".into())]);
+    }
+
+    #[test]
+    fn a_scan_without_the_back_is_the_copy() {
+        let front = "Beispiel Prüfstelle Bescheinigung Hauptuntersuchung Fahrzeug Kennzeichen Hersteller Erstzulassung \
+                     Untersuchungsergebnis ohne festgestellte Mängel Prüfplakette wurde zugeteilt Scheinwerfer links \
+                     Einstellung behoben Hinweise stellen Zeitpunkt Bauteile Verkehrssicherheit besondere Aufmerksamkeit \
+                     nächsten Untersuchung erneut begrüßen Unterschrift Stempel 14.05.2024 184.306 118,07 140,50 47/123456";
+        let back = "Allgemeine Geschäftsbedingungen Haftung Gerichtsstand Datenschutz Widerspruch Fristen Zahlung";
+        let both = format!("{front}\x0c{back}");
+        let docs = [d("short", 1, &front.replace("Stempel", "Stempei"), "1"), d("long", 2, &both, "2")];
+        assert_eq!(duplicates(&docs), [Some("long".to_owned()), None]);
+        // A blank back does not count, then the earlier scan stays.
+        let docs = [d("a", 1, front, "1"), d("b", 2, &format!("{front}\x0c \n"), "2")];
+        assert_eq!(duplicates(&docs), [None, Some("a".to_owned())]);
     }
 
     #[test]

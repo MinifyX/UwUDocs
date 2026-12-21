@@ -15,6 +15,7 @@ pub mod pdf;
 pub mod picture;
 pub mod related;
 pub mod review;
+mod same;
 pub mod sealed;
 pub mod search;
 pub mod updates;
