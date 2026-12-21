@@ -73,6 +73,7 @@ function doc(
 const VIN = "WVWZZZ1JZXW004711";
 const docs: (Doc & { text: string })[] = [
   doc("Jahresabrechnung Strom 2026", { sender: "Stadtwerke Beispielstadt", total_cents: 12840, due: iso(16), iban: "DE89 3704 0044 0532 0130 00", invoice_number: "4711-2026" }, { areas: ["privat", "wohnung"], age: 3, pages: 2 }),
+  doc("Anleitung Beispiel Technik", { kind: "manual", sender: "Beispiel Technik" }, { age: 8, pages: 4, enhanced: [1, 2], lightened: [], straightened: [1, 2], removed: [3] }),
   doc("Rechnung Heizungswartung", { sender: "Heizungsbau Beispiel", total_cents: 18950, due: iso(-6) }, { age: 20 }),
   doc("Rechnung Zahnreinigung", { kind: "medical_invoice", sender: "Zahnarztpraxis Muster", doctor: "Dr. Beispiel", total_cents: 8612, due: iso(13) }, { age: 6 }),
   doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
@@ -176,7 +177,15 @@ export const restore = (i: string) => {
   return wait({});
 };
 export const purge = (i: string) => wait(bin.splice(bin.findIndex((x) => x.id === i), 1));
-export const undo = (_i: string) => wait({});
+export const undo = (i: string, what: "pages" | "made") => {
+  const d = find(i);
+  if (what === "pages") Object.assign(d, { pages: d.pages + (d.removed?.length ?? 0), removed: [], enhanced: [], straightened: [], file: id() });
+  return wait({});
+};
+export const removePages = (i: string, pages: number[]) => {
+  const d = find(i);
+  return wait(void Object.assign(d, { removed: pages, pages: d.pages - pages.length, file: id() }));
+};
 export const dismiss = (i: string, what: "quality" | "duplicate" | "merge" | "photo" | "split" | "purchase") => {
   const d = find(i);
   if (what === "purchase") d.same_purchase = null;

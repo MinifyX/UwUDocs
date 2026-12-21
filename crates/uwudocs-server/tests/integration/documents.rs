@@ -57,6 +57,15 @@ fn setup_drawing(layer: &str, page: Option<&std::path::Path>) -> T {
     T { code: st.setup_code.clone(), app: app(st), data: dir.path().join("data"), _dir: dir }
 }
 
+/// With stand-ins for pdftoppm and tesseract that are these shell scripts.
+fn setup_programs(layer: &str, pdftoppm: &str, tesseract: &str) -> T {
+    let t = setup_drawing(layer, Some(std::path::Path::new("/dev/null")));
+    for (name, script) in [("pdftoppm", pdftoppm), ("tesseract", tesseract)] {
+        std::fs::write(t._dir.path().join("bin").join(name), format!("#!/bin/sh\n{script}")).unwrap();
+    }
+    t
+}
+
 /// Sends `req` the way an app does: sealed to the server key through `/api/sealed`.
 pub(crate) async fn call(t: &T, req: Request<Body>) -> (StatusCode, Vec<u8>) {
     let (wire, rk) = seal(t, req).await;
@@ -935,6 +944,69 @@ async fn pages_are_cropped_by_hand_and_whole_again() {
     assert_eq!(status, StatusCode::OK);
     assert_ne!(media().await, Some(whole / 2.0));
     assert_eq!(wait_for(&t, &token, &id, |d| d["cropped"] == json!([])).await["status"], "done");
+}
+
+/// A program that prints `page<n>` for page n and fails past the last one, and an OCR that reads
+/// nothing on small pictures: small pages are empty ones.
+fn setup_pages(pages: &[Vec<u8>]) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, p) in pages.iter().enumerate() {
+        std::fs::write(dir.path().join(format!("page{}", i + 1)), p).unwrap();
+    }
+    let t = setup_programs(
+        &"x\x0c".repeat(pages.len()),
+        &format!("cat >/dev/null\nwhile [ \"$1\" != -f ]; do shift; done\ncat '{}/page'$2\n", dir.path().display()),
+        &format!("if [ $(wc -c) -gt 100000 ]; then printf '%s' '{SCANNED}'; fi\n"),
+    );
+    std::mem::forget(dir);
+    t
+}
+
+#[tokio::test]
+async fn empty_pages_are_left_out_and_others_by_hand() {
+    let bare = [b"P6\n100 140\n255\n".to_vec(), vec![250; 100 * 140 * 3]].concat();
+    let t = setup_pages(&[scanned_letter(false), bare, scanned_letter(false)]);
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let original = pdf(&["Eins", "Leer", "Drei"]);
+    let id = upload_file(&t, &token, "Brief.pdf", "application/pdf", original.clone()).await;
+    let d = wait_for(&t, &token, &id, |_| true).await;
+    assert_eq!((&d["removed"], &d["pages"]), (&json!([2]), &json!(2)), "{d}");
+    let file =
+        async || call(&t, authed("GET", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap()).await.1;
+    let left = async || {
+        let doc = lopdf::Document::load_mem(&file().await).unwrap();
+        let texts =
+            doc.get_pages().into_values().map(|p| String::from_utf8_lossy(&doc.get_page_content(p)).into_owned());
+        texts.map(|t| t.split(['(', ')']).nth(1).unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(left().await, ["Eins", "Drei"]);
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 1, "the original is kept");
+
+    let remove = async |pages: Value| {
+        let req = authed("POST", &format!("/api/documents/{id}/remove-pages"), &token)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "pages": pages }).to_string()))
+            .unwrap();
+        call(&t, req).await.0
+    };
+    for bad in [json!([]), json!([1, 2]), json!([3])] {
+        assert_eq!(remove(bad).await, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(remove(json!([1])).await, StatusCode::OK);
+    assert_eq!(left().await, ["Drei"]);
+    // As numbered in the original.
+    wait_for(&t, &token, &id, |d| d["removed"] == json!([1, 2])).await;
+    assert_eq!(list(&t, &token, "/api/trash").await.len(), 1, "still the first original");
+
+    let undo = authed("POST", &format!("/api/documents/{id}/undo"), &token)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"what":"pages"}"#))
+        .unwrap();
+    assert_eq!(call(&t, undo).await.0, StatusCode::OK);
+    assert_eq!(wait_for(&t, &token, &id, |d| d["removed"] == json!([])).await["status"], "done");
+    assert_eq!(file().await, original);
 }
 
 #[tokio::test]

@@ -17,6 +17,8 @@ export interface Workspace {
   split: (doc: api.Doc, cuts: number[]) => void;
   /** Opens the dialog to crop its pages. */
   crop: (doc: api.Doc) => void;
+  /** Opens the dialog to take pages out. */
+  removePages: (doc: api.Doc) => void;
   /** Ticks inbox entries off. */
   ack: (keys: string[]) => void;
   /** Something changed on the server: load again. `gone`: this document is no longer there. */

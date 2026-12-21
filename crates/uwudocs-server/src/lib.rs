@@ -303,6 +303,10 @@ fn api(state: AppState) -> Router {
             post(documents::split_document).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
         .route(
+            "/api/documents/{id}/remove-pages",
+            post(documents::remove_pages).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
+        .route(
             "/api/documents/{id}/crop",
             post(documents::crop)
                 .delete(documents::uncrop)

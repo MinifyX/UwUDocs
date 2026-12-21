@@ -24,6 +24,7 @@ export type Kind =
   | "insurance"
   | "certificate"
   | "vehicle"
+  | "manual"
   | "other";
 
 export interface Fields {
@@ -82,6 +83,9 @@ export interface Doc {
   enhanced?: number[];
   lightened?: number[];
   streaks?: number[];
+  /** Turned level; left out (as numbered in the original): empty ones and those taken out by hand. */
+  straightened?: number[];
+  removed?: number[];
   /** Pages (from 1) where another document may begin: a question to the person. */
   split_at?: number[];
   /** An important paper (certificate, ID, will …): found by the server or set by hand. */
@@ -265,7 +269,8 @@ export const restore = (id: string) => json("POST", `/api/documents/${id}/restor
 /** Deletes a document in the bin for good. */
 export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
 /** Undoes a split (from any part) or a merge. */
-export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
+/** "pages": what was done to its pages; "made": the split or merge it was made by. */
+export const undo = (id: string, what: "pages" | "made") => json("POST", `/api/documents/${id}/undo`, { what });
 /** The person says a note is wrong, for good. */
 export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo" | "split" | "purchase") =>
   json("POST", `/api/documents/${id}/dismiss`, { what });
@@ -279,6 +284,8 @@ export const split = (id: string, at?: number[]) =>
 /** Keeps only these parts of the pages (shares of the page, 0 to 1); `uncrop` shows them whole again. */
 export const crop = (id: string, pages: { page: number; x: number; y: number; w: number; h: number }[]) =>
   json("POST", `/api/documents/${id}/crop`, { pages });
+/** Takes these pages out; the original goes to the bin. */
+export const removePages = (id: string, pages: number[]) => json("POST", `/api/documents/${id}/remove-pages`, { pages });
 export const uncrop = (id: string) => json("DELETE", `/api/documents/${id}/crop`);
 
 export const pagePicture = async (id: string, n: number, large = false) =>

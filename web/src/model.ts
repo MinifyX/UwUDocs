@@ -13,6 +13,7 @@ export const KINDS: Record<Kind, string> = {
   insurance: "Versicherung",
   certificate: "Bescheinigung",
   vehicle: "Fahrzeug",
+  manual: "Anleitung",
   other: "Sonstiges",
 };
 
@@ -27,6 +28,7 @@ export const KIND_DOT: Record<Kind, string> = {
   insurance: "bg-account-coral",
   certificate: "bg-account-mint",
   vehicle: "bg-account-sky",
+  manual: "bg-account-amber",
   other: "bg-faint",
 };
 

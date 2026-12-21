@@ -95,6 +95,29 @@ pub fn append(a: &[u8], b: &[u8]) -> anyhow::Result<Vec<u8>> {
     save(doc)
 }
 
+/// Turns what is on these pages by a few degrees clockwise around the middle of the page; the page
+/// itself stays as it is, and so does the quality of a scan.
+pub fn straighten(bytes: &[u8], turns: &[(u32, f32)]) -> anyhow::Result<Vec<u8>> {
+    use lopdf::{Stream, dictionary};
+    let mut doc = load(bytes)?;
+    let pages = doc.get_pages();
+    for &(n, deg) in turns {
+        let id = *pages.get(&n).ok_or_else(|| anyhow::anyhow!("no page {n}"))?;
+        let b = rect(&doc, inherited(&doc, id, b"MediaBox")).unwrap_or([0.0, 0.0, 595.0, 842.0]);
+        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let (e, f) = (cx - cos * cx - sin * cy, cy + sin * cx - cos * cy);
+        let turn = format!("q {cos:.6} {:.6} {sin:.6} {cos:.6} {e:.3} {f:.3} cm\n", -sin);
+        let Ok(now) = doc.get_dictionary(id)?.get(b"Contents").cloned() else { continue };
+        let list = doc.dereference(&now).ok().and_then(|(_, o)| o.as_array().ok().cloned());
+        let mut contents = vec![doc.add_object(Stream::new(dictionary! {}, turn.into_bytes())).into()];
+        contents.extend(list.unwrap_or_else(|| vec![now]));
+        contents.push(doc.add_object(Stream::new(dictionary! {}, b"\nQ".to_vec())).into());
+        doc.get_dictionary_mut(id)?.set("Contents", contents);
+    }
+    save(doc)
+}
+
 /// The part of a page to keep: page number from 1, then left, top, width and height as shares (0
 /// to 1) of the page as it is shown, i.e. turned by its `Rotate`.
 pub type Crop = (u32, [f32; 4]);
@@ -281,7 +304,8 @@ pub fn page_count(bytes: &[u8]) -> anyhow::Result<usize> {
 }
 
 /// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of each but the last, comma-separated>
-/// | images … | crop 1:x:y:w:h,… | uncrop | count`. `append` takes PDFs and JPEGs.
+/// | images … | crop 1:x:y:w:h,… | uncrop |
+/// straighten 1:2.5,… | count`. `append` takes PDFs and JPEGs.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -323,6 +347,17 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 .collect::<anyhow::Result<Vec<Crop>>>()?;
             crop(&input, &crops)?
         }
+        // straighten 1:2.5,3:-0.8
+        (Some("straighten"), Some(spec)) => {
+            let turns = spec
+                .split(',')
+                .map(|t| {
+                    let (p, d) = t.split_once(':').ok_or_else(|| anyhow::anyhow!("page:degrees"))?;
+                    Ok((p.parse()?, d.parse()?))
+                })
+                .collect::<anyhow::Result<Vec<(u32, f32)>>>()?;
+            straighten(&input, &turns)?
+        }
         (Some("uncrop"), None) => uncrop(&input)?,
         (Some("count"), None) => page_count(&input)?.to_string().into_bytes(),
         // images 1:1654:2339,3:… ; stdin: the PDF, then each JPEG, as `picture::frames`.
@@ -341,7 +376,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             images(parts[0], &pics)?
         }
         _ => anyhow::bail!(
-            "pdf rotate <page:deg,…> | keep <pages> | append <len> | images <page:w:h,…> | crop <page:x:y:w:h,…> | uncrop | count"
+            "pdf rotate <page:deg,…> | keep <pages> | append <len> | images <page:w:h,…> | crop <page:x:y:w:h,…> | uncrop | straighten <page:deg,…> | count"
         ),
     };
     std::io::stdout().write_all(&out)?;

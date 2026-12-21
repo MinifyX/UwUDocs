@@ -34,6 +34,8 @@ pub enum Kind {
     Certificate,
     /// Car papers: registration, inspection report, car tax and insurance, leasing.
     Vehicle,
+    /// How to use or build a thing: Bedienungsanleitung, Montageanleitung.
+    Manual,
     Other,
 }
 
@@ -241,6 +243,27 @@ const RULES: &[(Kind, &[(&str, u32)])] = &[
             ("bestatigung", 1),
         ],
     ),
+    (
+        Kind::Manual,
+        &[
+            ("bedienungsanleitung", 5),
+            ("betriebsanleitung", 5),
+            ("gebrauchsanleitung", 5),
+            ("gebrauchsanweisung", 5),
+            ("montageanleitung", 5),
+            ("aufbauanleitung", 5),
+            ("installationsanleitung", 5),
+            ("einbauanleitung", 5),
+            ("kurzanleitung", 5),
+            ("schnellstartanleitung", 5),
+            ("benutzerhandbuch", 5),
+            ("user manual", 5),
+            ("instruction manual", 5),
+            ("owner's manual", 5),
+            ("quick start guide", 5),
+            ("sicherheitshinweise", 1),
+        ],
+    ),
 ];
 
 /// Words that only count as a whole word (`goa` would match inside many words).
@@ -311,7 +334,7 @@ fn classify(text: &str) -> Kind {
 }
 
 /// Raised whenever the rules change: stored documents read with an older version are sorted again.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 pub fn recognize(text: &str) -> Fields {
     let kind = classify(text);
@@ -657,6 +680,7 @@ fn fallback(f: &Fields) -> String {
         Some(Kind::Insurance) => "Versicherung",
         Some(Kind::Certificate) => "Bescheinigung",
         Some(Kind::Vehicle) => "Fahrzeug",
+        Some(Kind::Manual) => "Anleitung",
         _ => "Dokument",
     };
     named(kind, f)
@@ -1033,6 +1057,19 @@ IBAN DE89 3704 0044 0532 0130 00";
         assert_eq!(
             kind("Basisinformationsblatt\nWo bin ich versichert? Versicherungsschutz weltweit"),
             Kind::Insurance
+        );
+        assert_eq!(
+            kind(
+                "Kontakt\nMuster Technology CO., LTD\nBedienungsanleitung\nVielen Dank für Ihren Kauf. Um das Radio richtig zu verwenden, lesen Sie diese Bedienungsanleitung."
+            ),
+            Kind::Manual
+        );
+        // A bill for a thing that comes with its manual stays a bill.
+        assert_eq!(
+            kind(
+                "Beispiel GmbH\nRechnung\nRechnungsnummer 4711\nAutoradio mit Bedienungsanleitung\nGesamtbetrag 99,00 EUR inkl. MwSt"
+            ),
+            Kind::Invoice
         );
         assert_eq!(kind("Meldebescheinigung zur Sozialversicherung gemäß § 25 DEÜV"), Kind::Certificate);
         assert_eq!(kind("Einwilligungserklärung\nZahnarzt Beispiel\nSehr geehrte/r Patient/in"), Kind::MedicalReport);

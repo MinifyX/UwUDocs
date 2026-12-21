@@ -1,5 +1,5 @@
 import { Button, Dialog, ICONS, IconButton, Menu, Pill, Tag } from "@uwusuite/design";
-import { Crop, Star } from "lucide-react";
+import { ChevronDown, ChevronUp, Crop, FileMinus, Star } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
 import { useWorkspace } from "../context";
@@ -19,6 +19,7 @@ export function DocumentPanel({
   backLabel,
   backAlways,
   onClose,
+  around,
 }: {
   doc: api.Doc;
   /** Its open inbox entries. */
@@ -29,6 +30,8 @@ export function DocumentPanel({
   /** The back button on every width, not only where the list is hidden. */
   backAlways: boolean;
   onClose: () => void;
+  /** Its place in the list it was opened from, and the way to its neighbours. */
+  around: { at: number; of: number; step: (by: 1 | -1) => void } | null;
 }) {
   const w = useWorkspace();
   const [details, setDetails] = useState<api.Details | null>(null);
@@ -71,8 +74,8 @@ export function DocumentPanel({
     };
   }, [doc.id, doc.status, fieldsVersion, fail]);
 
-  // Undoing an enhancement and cropping keep the id but change the file.
-  const version = `${doc.enhanced?.join() ?? ""}|${doc.cropped?.length ? doc.file : ""}`;
+  // Undoing an enhancement, cropping and taking pages out keep the id but change the file.
+  const version = `${doc.enhanced?.join() ?? ""}|${doc.cropped?.length || doc.removed?.length ? doc.file : ""}`;
   useEffect(() => {
     let url = "";
     let live = true;
@@ -156,15 +159,15 @@ export function DocumentPanel({
   // Cut out or merged, and on top of that pages enhanced: each can be undone on its own.
   const history = [
     doc.split_from
-      ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", call: api.undo, gone: true }
+      ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", call: (id: string) => api.undo(id, "made"), gone: true }
       : doc.merged
-        ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", call: api.undo, gone: true }
+        ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", call: (id: string) => api.undo(id, "made"), gone: true }
         : null,
-    doc.enhanced?.length
+    doc.enhanced?.length || doc.removed?.length
       ? {
           text: enhancedText(doc),
-          undo: "Aufbessern rückgängig",
-          call: api.undo,
+          undo: "Original-Seiten wiederherstellen",
+          call: (id: string) => api.undo(id, "pages"),
           gone: false,
         }
       : null,
@@ -184,6 +187,15 @@ export function DocumentPanel({
         <Button variant="ghost" size="sm" icon={ICONS.back} onClick={onClose} className={`-ml-2 basis-full justify-start sm:basis-auto ${backAlways ? "" : "lg:hidden"}`}>
           {backLabel}
         </Button>
+        {around && (
+          <nav aria-label="In der Liste blättern" className="ml-auto flex items-center gap-1 sm:order-last sm:ml-0 sm:basis-full sm:justify-end lg:order-none lg:ml-0 lg:basis-auto">
+            <span className="mr-1 text-meta tabular-nums text-muted">
+              {around.at + 1} von {around.of}
+            </span>
+            <IconButton icon={ChevronUp} label="Vorheriges Dokument (K)" aria-keyshortcuts="K" disabled={around.at === 0} onClick={() => around.step(-1)} />
+            <IconButton icon={ChevronDown} label="Nächstes Dokument (J)" aria-keyshortcuts="J" disabled={around.at === around.of - 1} onClick={() => around.step(1)} />
+          </nav>
+        )}
         <div className="flex min-w-64 flex-1 flex-col gap-1">
           <span className="flex flex-wrap gap-1.5">
             {f?.kind && <Tag tone="pink">{KINDS[f.kind]}</Tag>}
@@ -219,7 +231,7 @@ export function DocumentPanel({
             </p>
           )}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {/* On phones the buttons keep one row: icons, the words for screen readers. */}
           <Button icon={ICONS.download} disabled={!file} onClick={saveFile}>
             <span className="max-sm:sr-only">Herunterladen</span>
@@ -241,6 +253,7 @@ export function DocumentPanel({
             trigger={({ toggle, open: _open, ...aria }) => <IconButton icon={ICONS.more} label="Mehr" {...aria} onClick={toggle} />}
             items={[
               { label: "Bearbeiten", icon: ICONS.edit, onSelect: () => setEditing(true) },
+              ...(canCrop && doc.pages > 1 ? [{ label: "Seiten entfernen", icon: FileMinus, onSelect: () => w.removePages(doc) }] : []),
               ...(inline ? [{ label: "In neuem Tab öffnen", icon: ICONS.openExternal, onSelect: () => file && window.open(file.url, "_blank", "noopener") }] : []),
               ...history.map((h) => ({ label: h.undo, icon: ICONS.undo, onSelect: () => void act(() => h.call(doc.id), "Rückgängig gemacht.", h.gone) })),
               "separator" as const,

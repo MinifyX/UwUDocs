@@ -717,6 +717,77 @@ fn sky(img: &Rgb) -> u16 {
     if deg != 0 && blue > 15.0 && l - opposite > 50.0 { deg } else { 0 }
 }
 
+/// Smaller tilts are not worth touching the page, larger ones are more likely a mistake.
+pub const TILT: std::ops::RangeInclusive<f32> = 0.5..=8.0;
+
+/// How far (degrees clockwise) the page has to be turned for its lines to lie level; 0 when they
+/// do or when that is not sure. Looks for the slope at which the lower edges of letters, rules and
+/// pictures fall into the fewest rows; every part of the page has to agree.
+pub fn tilt(img: &Rgb) -> f32 {
+    let small = img.shrunk(1200);
+    let (w, h, l) = (small.w, small.h, small.luma());
+    let (mx, my) = (w / 25, h / 25);
+    let mut edges: Vec<(f32, f32)> = Vec::new();
+    for y in my..h.saturating_sub(my + 2) {
+        for x in mx..w - mx {
+            if u16::from(l[y * w + x]) + 50 < u16::from(l[(y + 2) * w + x]) {
+                edges.push((x as f32, y as f32));
+            }
+        }
+    }
+    if edges.len() < 400 {
+        return 0.0;
+    }
+    // Sharpness of the rows when lines go down by `slope` degrees to the right.
+    let sharp = |points: &[(f32, f32)], slope: f32| -> f64 {
+        let t = slope.to_radians().tan();
+        let mut rows = vec![0u32; h + w];
+        for &(x, y) in points {
+            let row = (y - (x - w as f32 / 2.0) * t + w as f32 / 2.0) as usize;
+            rows[row.min(h + w - 1)] += 1;
+        }
+        rows.iter().map(|&n| f64::from(n) * f64::from(n)).sum()
+    };
+    let best = |points: &[(f32, f32)]| -> f32 {
+        let step = points.len().div_ceil(20_000);
+        let points: Vec<_> = points.iter().copied().step_by(step).collect();
+        let top = |it: &mut dyn Iterator<Item = f32>| {
+            it.map(|a| (a, sharp(&points, a))).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |a| a.0)
+        };
+        let rough = top(&mut (-36..=36).map(|i| i as f32 / 4.0));
+        top(&mut (-5..=5).map(|i| rough + i as f32 / 20.0))
+    };
+    let slope = best(&edges);
+    if !TILT.contains(&slope.abs()) || sharp(&edges, slope) < 1.25 * sharp(&edges, 0.0) {
+        return 0.0;
+    }
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    // Left, right, upper and lower half.
+    let agree = (0..4).all(|half| {
+        let inside = |p: &(f32, f32)| match half {
+            0 => p.0 < cx,
+            1 => p.0 >= cx,
+            2 => p.1 < cy,
+            _ => p.1 >= cy,
+        };
+        let part: Vec<_> = edges.iter().copied().filter(inside).collect();
+        // Too little on it to tell.
+        part.len() * 5 < edges.len() || part.len() < 300 || (best(&part) - slope).abs() <= 1.0
+    });
+    if agree { -slope } else { 0.0 }
+}
+
+/// Bare paper, but for specks, the shadow at its edges and what shines through from the front.
+/// A drawing, a photo or a few written words are more.
+pub fn empty(img: &Rgb) -> bool {
+    let (mx, my) = (img.w / 20, img.h / 20);
+    let inner = img.crop(&Area { x: mx, y: my, w: img.w - 2 * mx, h: img.h - 2 * my });
+    let l = inner.luma();
+    let paper = percentile(&l, 0.5);
+    let darker = |by: u8| l.iter().filter(|&&v| v < paper.saturating_sub(by)).count() as f64 / l.len() as f64;
+    paper > 170 && darker(70) < 0.0002 && darker(25) < 0.004
+}
+
 /// Length-prefixed parts on stdout: 4 bytes little endian, then the bytes.
 fn frame(out: &mut Vec<u8>, part: &[u8]) {
     out.extend_from_slice(&(part.len() as u32).to_le_bytes());
@@ -738,7 +809,8 @@ pub fn frames(mut b: &[u8]) -> Option<Vec<&[u8]>> {
 /// enhance: the page as JPEG, then as gray PGM (for OCR), then how many streaks were wiped out.
 /// streaks: the same without making it lighter, nothing when there are no streaks. photos: each photo as JPEG, upright,
 /// then "1" when it is surely an everyday photo (see `everyday`), else "0".
-/// faces: the share of the largest face, as text.
+/// faces: the share of the largest face, as text. look: `tilt`, `empty` (1 or 0) and the number of
+/// streaks, as text.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -766,8 +838,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 frame(&mut out, if everyday(&photo) { b"1" } else { b"0" });
             }
         }
+        Some("look") => {
+            out.extend(format!("{} {} {}", tilt(&img), u8::from(empty(&img)), find_streaks(&img).len()).bytes());
+        }
         Some("faces") => out.extend(largest_face(&img).to_string().bytes()),
-        _ => anyhow::bail!("picture enhance | streaks | photos | faces"),
+        _ => anyhow::bail!("picture enhance | streaks | photos | faces | look"),
     }
     std::io::stdout().write_all(&out)?;
     Ok(())
@@ -779,6 +854,59 @@ mod tests {
 
     fn page(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 3]) -> Rgb {
         Rgb { w, h, px: (0..w * h).flat_map(|i| f(i % w, i / w)).collect() }
+    }
+
+    /// Lines of "words" going down by `slope` degrees to the right.
+    fn sloping(slope: f32) -> Rgb {
+        let t = slope.to_radians().tan();
+        page(1000, 1400, |x, y| {
+            let row = y as f32 - (x as f32 - 500.0) * t;
+            let line = (row / 40.0).floor();
+            let ink = (150..850).contains(&x)
+                && (200.0..1200.0).contains(&row)
+                && row.rem_euclid(40.0) < 14.0
+                && (x + line as usize * 17) % 60 < 45
+                && x % 7 < 4;
+            if ink { [30; 3] } else { [250; 3] }
+        })
+    }
+
+    #[test]
+    fn tilted_pages_are_measured() {
+        for slope in [-5.0f32, -2.6, -0.8, 1.5, 4.0] {
+            let t = tilt(&sloping(slope));
+            assert!((t + slope).abs() < 0.3, "{slope}: {t}");
+        }
+        assert_eq!(tilt(&sloping(0.0)), 0.0);
+        assert_eq!(tilt(&sloping(0.2)), 0.0);
+        assert_eq!(tilt(&page(1000, 1400, |_, _| [250; 3])), 0.0);
+        // Two halves tilted differently: neither is right for all of it.
+        let (a, b) = (sloping(-3.0), sloping(3.0));
+        assert_eq!(tilt(&page(1000, 1400, |x, y| if x < 500 { a.at(x, y) } else { b.at(x, y) })), 0.0);
+        // Noise has no lines.
+        let noise = page(1000, 1400, |x, y| [((x * 7919 + y * 104_729 + x * y * 31) % 251) as u8; 3]);
+        assert_eq!(tilt(&noise), 0.0);
+    }
+
+    #[test]
+    fn empty_is_only_bare_paper() {
+        let bare = |x: usize, y: usize| -> [u8; 3] { [if (x + y).is_multiple_of(9) { 244 } else { 250 }; 3] };
+        assert!(empty(&page(1000, 1400, bare)));
+        // The edge of the sheet, a speck and faint letters from the other side.
+        assert!(empty(&page(1000, 1400, |x, y| match (x, y) {
+            (_, 0..=8) => [40; 3],
+            (600..=605, 700..=704) => [20; 3],
+            (300..=360, 900..=920) if x % 3 == 0 => [215; 3],
+            _ => bare(x, y),
+        })));
+        // A signature, a page of light pencil, a dark photo: something is on it.
+        assert!(!empty(&page(1000, 1400, |x, y| if (300..500).contains(&x) && (700..704).contains(&y) {
+            [40; 3]
+        } else {
+            bare(x, y)
+        })));
+        assert!(!empty(&page(1000, 1400, |x, y| if y % 50 < 3 && x > 200 && x < 800 { [205; 3] } else { bare(x, y) })));
+        assert!(!empty(&page(1000, 1400, |_, _| [90; 3])));
     }
 
     #[test]
