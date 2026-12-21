@@ -1,6 +1,7 @@
 //! UwUDocs server: HTTP API over an SQLite database and encrypted files in the data directory.
 
 pub mod accounts;
+pub mod anyview;
 pub mod areas;
 pub mod db;
 pub mod dicom;
@@ -16,6 +17,7 @@ pub mod related;
 pub mod review;
 pub mod sealed;
 pub mod search;
+pub mod updates;
 pub mod vehicles;
 pub mod view;
 
@@ -84,6 +86,8 @@ pub struct AppState {
     pub jobs: Arc<Mutex<HashMap<(&'static str, i64), bool>>>,
     /// Importer: NAS folders (UWUDOCS_IMPORT_FOLDERS) and its runs per owner.
     pub imports: Arc<imports::Shared>,
+    /// The newest version and the helper that installs it.
+    pub updates: Arc<updates::Updates>,
 }
 
 impl AppState {
@@ -128,6 +132,7 @@ impl AppState {
             web_dir: std::env::var_os("UWUDOCS_WEB_DIR").map(PathBuf::from),
             taking_in: Arc::default(),
             jobs: Arc::default(),
+            updates: Arc::default(),
             imports: Arc::new(imports::Shared::new(&std::env::var("UWUDOCS_IMPORT_FOLDERS").unwrap_or_default())),
         })
     }
@@ -189,8 +194,18 @@ fn web(dir: &Path) -> Router {
     use tower_http::set_header::SetResponseHeaderLayer as Set;
     let files =
         tower_http::services::ServeDir::new(dir).fallback(tower_http::services::ServeFile::new(dir.join("index.html")));
+    // Names with a hash in them: a file never changes, and one of an older version is gone (404), not
+    // the page in its place, which a browser would try to run.
+    let hashed = Router::new().fallback_service(tower_http::services::ServeDir::new(dir.join("assets"))).layer(
+        Set::if_not_present(header::CACHE_CONTROL, |r: &Response| {
+            r.status().is_success().then(|| HeaderValue::from_static("public, max-age=31536000, immutable"))
+        }),
+    );
     Router::new()
+        .nest("/assets", hashed)
         .fallback_service(files)
+        // Always asked for anew, so an update of the server reaches the browser at the next load.
+        .layer(Set::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
         .layer(Set::overriding(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(WEB_CSP)))
         .layer(Set::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(Set::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
@@ -288,6 +303,7 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/documents/{id}/pages/{n}", get(documents::page_picture))
         .route("/api/documents/{id}/pdf", get(view::pdf))
+        .route("/api/documents/{id}/quality", get(view::quality))
         .route("/api/documents/{id}/mail", get(view::mail))
         .route("/api/documents/{id}/mail/{index}", get(view::attachment))
         .route(
@@ -343,6 +359,9 @@ fn api(state: AppState) -> Router {
             "/api/export",
             post(documents::export).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
+        .route("/api/updates", get(updates::get))
+        .route("/api/updates/check", post(updates::check))
+        .route("/api/updates/run", post(updates::run))
         .route("/api/intake/pair", post(intake::pair))
         .route("/api/intake/revoke", post(intake::revoke))
         .route("/api/intake/status", get(intake::status))

@@ -239,9 +239,13 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         let old = old.unwrap_or_default();
         let sha256 = sha256_hex(&plain);
         drop(plain);
+        // What an earlier version made of it to look at, without knowing what it is.
+        if old.health.as_deref() != Some(h.format.as_str()) {
+            let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+        }
         // Now, not at the first look: a large CT takes a while. Failing here, the viewer tries again.
         if h.format == "dicom"
-            && let Err(e) = crate::view::office_pdf(st, s, id, "dicom").await
+            && let Err(e) = crate::view::shown_pdf(st, s, id, true).await
         {
             tracing::warn!("document {id}: DICOM pictures not converted: {e:?}");
         }
@@ -472,7 +476,7 @@ async fn enhance(
     Some((out, lightened, streaks))
 }
 
-fn sha256_hex(b: &[u8]) -> String {
+pub(crate) fn sha256_hex(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -1167,9 +1171,19 @@ pub async fn download(
     ))
 }
 
-/// Whether the document holds DICOM pictures.
-pub(crate) fn is_dicom(st: &AppState, s: &Session, id: &str) -> bool {
-    matches!(owned_extracted(st, s, id), Ok((_, Some(ex))) if ex.health.as_deref() == Some("dicom"))
+/// What was read from a document until now, for showing it.
+#[derive(Default)]
+pub(crate) struct ReadSoFar {
+    /// Which medical format it is in (see `health`).
+    pub(crate) health: Option<String>,
+    pub(crate) text: String,
+    pub(crate) done: bool,
+}
+
+pub(crate) fn read_so_far(st: &AppState, s: &Session, id: &str) -> ReadSoFar {
+    let Ok((status, ex)) = owned_extracted(st, s, id) else { return ReadSoFar::default() };
+    let ex = ex.unwrap_or_default();
+    ReadSoFar { health: ex.health, text: ex.text, done: status != "pending" }
 }
 
 fn owned_extracted(st: &AppState, s: &Session, id: &str) -> Result<(String, Option<Extracted>), ApiError> {
@@ -1896,15 +1910,21 @@ pub async fn page_picture(
     axum::extract::Query(size): axum::extract::Query<PageSize>,
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
-    let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
-    let pdf = match crate::view::converts(&st, &s, &id, &m) {
-        Some(ext) => crate::view::office_pdf(&st, &s, &id, ext).await?,
-        None => plaintext(&st, &s, &id).await?,
-    };
-    if !crate::extract::is_pdf(&pdf) || n == 0 {
+    meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    if n == 0 {
         return Err(ApiError::NotFound);
     }
-    let jpeg = st.extractor.thumbnail(&pdf, n, size.large).await.ok_or(ApiError::NotFound)?;
+    let plain = plaintext(&st, &s, &id).await?;
+    let own = if crate::extract::is_pdf(&plain) { st.extractor.thumbnail(&plain, n, size.large).await } else { None };
+    drop(plain);
+    let jpeg = match own {
+        Some(jpeg) => jpeg,
+        // Not a PDF, or one Poppler cannot draw: the page made for viewing.
+        None => {
+            let pdf = crate::view::shown_pdf(&st, &s, &id, false).await?;
+            st.extractor.thumbnail(&pdf, n, size.large).await.ok_or(ApiError::NotFound)?
+        }
+    };
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg))
 }
 

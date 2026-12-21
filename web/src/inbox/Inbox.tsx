@@ -3,12 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
 import { useWorkspace } from "../context";
 import { PageViewer, cutWhy } from "../document/PageViewer";
-import { pictured, range, usePagePictures } from "../document/pages";
+import { range, usePagePictures } from "../document/pages";
 import { TextPage } from "../document/TextPage";
 import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
 import { toasts } from "../ui";
 import { FactChips, ITEM_BADGE, ItemActions, keepCopy, partRanges, useItemText } from "./items";
+import { compareQuality, qualityText } from "./quality";
 
 /** Everything that wants a look, at one place, each with its action and a way to tick it off. */
 export function Inbox({ items, docs, suggestions }: { items: InboxItem[]; docs: api.Doc[]; suggestions: api.Suggestion[] }) {
@@ -102,6 +103,7 @@ function ItemCard({ item }: { item: InboxItem }) {
   const original = otherId ? w.find(otherId) : undefined;
   const names = merge ? ["Vorher", "Geht weiter"] : ["Original", "Diese Kopie"];
   const [compare, setCompare] = useState(false);
+  const quality = useQuality(compare && !merge && original ? original.id : null, item.doc.id);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -144,7 +146,13 @@ function ItemCard({ item }: { item: InboxItem }) {
         <PageViewer
           title={merge ? "Beide Teile ansehen" : "Original und Kopie vergleichen"}
           docs={[original, item.doc]}
-          captions={merge ? undefined : [<Keep key="o" item={item} original={original} keep="original" onDone={() => setCompare(false)} />, <Keep key="c" item={item} original={original} keep="copy" onDone={() => setCompare(false)} />]}
+          captions={
+            merge
+              ? undefined
+              : (["original", "copy"] as const).map((keep, i) => (
+                  <Keep key={keep} item={item} original={original} keep={keep} quality={quality?.[i]} better={quality && compareQuality(quality[0], quality[1]) === "ab"[i]} onDone={() => setCompare(false)} />
+                ))
+          }
           footer={<ItemActions item={item} onDone={() => setCompare(false)} />}
           onClose={() => setCompare(false)}
         />
@@ -153,8 +161,41 @@ function ItemCard({ item }: { item: InboxItem }) {
   );
 }
 
-/** Under one side of the comparison: what it is, and a button to keep it (the other one goes to the bin). */
-function Keep({ item, original, keep, onDone }: { item: InboxItem; original: api.Doc; keep: "original" | "copy"; onDone: () => void }) {
+/** How good both versions are; `null` while loading, when not asked (`a` null) or when it cannot be told. */
+function useQuality(a: string | null, b: string) {
+  const [both, setBoth] = useState<{ key: string; q: [api.Quality, api.Quality] } | null>(null);
+  const key = `${a}:${b}`;
+  useEffect(() => {
+    if (!a) return;
+    let live = true;
+    // Only extra information: without it the comparison still works.
+    Promise.all([api.quality(a), api.quality(b)]).then(
+      (q) => live && setBoth({ key: `${a}:${b}`, q }),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [a, b]);
+  return both?.key === key ? both.q : null;
+}
+
+/** Under one side of the comparison: what it is, how good it is, and a button to keep it (the other one goes to the bin). */
+function Keep({
+  item,
+  original,
+  keep,
+  quality,
+  better,
+  onDone,
+}: {
+  item: InboxItem;
+  original: api.Doc;
+  keep: "original" | "copy";
+  quality?: api.Quality;
+  better: boolean | null;
+  onDone: () => void;
+}) {
   const w = useWorkspace();
   const [busy, setBusy] = useState(false);
   async function go() {
@@ -173,7 +214,13 @@ function Keep({ item, original, keep, onDone }: { item: InboxItem; original: api
   }
   return (
     <>
-      <span>{keep === "original" ? "Original" : "Kopie"}</span>
+      <span className="flex w-full min-w-0 flex-col items-center text-center">
+        <span className="max-w-full wrap-anywhere">
+          <b>{keep === "original" ? "Original" : "Kopie"}</b>: {(keep === "original" ? original : item.doc).filename}
+        </span>
+        {quality && <span className="text-caption">{qualityText(quality)}</span>}
+        {better && <span className="text-caption font-semibold text-success-ink">Bessere Qualität</span>}
+      </span>
       <Button size="sm" variant="primary" busy={busy} onClick={() => void go()}>
         Dieses behalten
       </Button>
@@ -183,7 +230,7 @@ function Keep({ item, original, keep, onDone }: { item: InboxItem; original: api
 
 /** A page picture big enough to recognise the paper; a click opens it at reading size. */
 function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number; onOpen: () => void; size?: "md" | "lg" }) {
-  const pics = usePagePictures(doc.id, pictured(doc) ? [page] : [], false, doc.content_type);
+  const pics = usePagePictures(doc.id, [page], false, doc.content_type);
   const box = size === "lg" ? "h-44 w-31 sm:h-52 sm:w-37" : "h-36 w-26";
   return (
     <button
@@ -194,7 +241,7 @@ function Thumb({ doc, page, onOpen, size = "md" }: { doc: api.Doc; page: number;
     >
       {pics[page] ? (
         <img src={pics[page]} alt="" className="size-full object-cover object-top" />
-      ) : !pictured(doc) || pics[page] === "" ? (
+      ) : pics[page] === "" ? (
         <TextPage doc={doc} small />
       ) : (
         <span className="block size-full bg-elevated" />

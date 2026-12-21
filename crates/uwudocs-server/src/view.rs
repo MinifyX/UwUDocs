@@ -1,4 +1,4 @@
-//! What the web viewer needs beyond the stored file: Office files as PDF (LibreOffice, cached
+//! What the web viewer needs beyond the stored file: any document as PDF (see `anyview`; cached
 //! encrypted beside the blob) and mails taken apart (headers, bodies, inline pictures, attachments).
 
 use std::collections::HashSet;
@@ -12,47 +12,15 @@ use base64::Engine;
 use mail_parser::MimeHeaders;
 use serde_json::{Value, json};
 
-use crate::documents::{Meta, blob_path, is_mail_meta, meta_of, plaintext};
+use crate::documents::{blob_path, is_mail_meta, meta_of, plaintext};
 use crate::{ApiError, AppState, Session};
-
-/// Office formats shown as PDF: extension and content type.
-const OFFICE: &[(&str, &str)] = &[
-    ("doc", "application/msword"),
-    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-    ("odt", "application/vnd.oasis.opendocument.text"),
-    ("rtf", "application/rtf"),
-    ("rtf", "text/rtf"),
-    ("xls", "application/vnd.ms-excel"),
-    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
-    ("csv", "text/csv"),
-    ("ppt", "application/vnd.ms-powerpoint"),
-    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-    ("odp", "application/vnd.oasis.opendocument.presentation"),
-];
 
 /// Inline pictures of a mail larger than this are left out of its HTML.
 const MAX_INLINE_PICTURE: usize = 5 * 1024 * 1024;
 /// All inlined pictures of one mail together: the HTML may name the same picture any number of times.
 const MAX_INLINE_TOTAL: usize = 25 * 1024 * 1024;
 
-/// The Office extension of a document, by its name or else its type; None: no Office file.
-pub(crate) fn office_ext(m: &Meta) -> Option<&'static str> {
-    let name = m.filename.to_ascii_lowercase();
-    let ct = m.content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    OFFICE
-        .iter()
-        .find(|(ext, _)| name.rsplit_once('.').is_some_and(|(_, e)| e == *ext))
-        .or_else(|| OFFICE.iter().find(|(_, t)| *t == ct))
-        .map(|(ext, _)| *ext)
-}
-
-/// What the viewer needs turned into a PDF first: an Office file by its extension, or "dicom".
-pub(crate) fn converts(st: &AppState, s: &Session, id: &str, m: &Meta) -> Option<&'static str> {
-    office_ext(m).or_else(|| crate::documents::is_dicom(st, s, id).then_some("dicom"))
-}
-
-/// Where an Office file's PDF is cached, encrypted like the blob next to it.
+/// Where the PDF made for viewing is cached, encrypted like the blob next to it.
 pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
     blob_path(st, &format!("{id}.pdf"))
 }
@@ -60,9 +28,9 @@ pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
 /// One conversion at a time, checked against the cache once its turn comes: the viewer and a
 /// thumbnail asking at once convert once.
 static CONVERTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Requests waiting for their turn; past this many the next is refused (each holds its file).
+/// Requests waiting for their turn; past this many the next is refused.
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_WAITING: usize = 8;
+const MAX_WAITING: usize = 64;
 
 async fn cached_pdf(s: &Arc<Session>, path: &std::path::Path, aad: &str) -> Option<Vec<u8>> {
     let sealed = tokio::fs::read(path).await.ok()?;
@@ -72,8 +40,9 @@ async fn cached_pdf(s: &Arc<Session>, path: &std::path::Path, aad: &str) -> Opti
     Some(pdf.to_vec())
 }
 
-/// The Office file (or DICOM pictures, see `converts`) as PDF: from the cache, else converted now and cached.
-pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &str) -> Result<Vec<u8>, ApiError> {
+/// Any document as a PDF to look at (see `anyview`): from the cache, else converted now and
+/// cached. `dicom`: just found to be CT, MRI or X-ray pictures, not yet noted with the document.
+pub(crate) async fn shown_pdf(st: &AppState, s: &Arc<Session>, id: &str, dicom: bool) -> Result<Vec<u8>, ApiError> {
     use std::sync::atomic::Ordering;
     // Its own associated data: the cached PDF can never pass for the document itself.
     let aad = format!("{id}.pdf");
@@ -91,12 +60,32 @@ pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &
         return Ok(pdf);
     }
     let plain = plaintext(st, s, id).await?;
-    let pdf = match ext {
-        "dicom" => st.extractor.dicom_pdf(&plain).await,
-        _ => st.extractor.office_pdf(&plain, ext).await,
-    }
-    .map_err(ApiError::Unprocessable)?;
+    let m = meta_of(st, s, id).ok_or(ApiError::NotFound)?;
+    let read = crate::documents::read_so_far(st, s, id);
+    let health = if dicom { Some("dicom") } else { read.health.as_deref() };
+    let pictures = if health == Some("dicom") {
+        let made = st.extractor.dicom_pdf(&plain).await;
+        made.inspect_err(|e| tracing::warn!("document {id}: DICOM pictures not converted: {e}")).ok()
+    } else {
+        None
+    };
+    let (pdf, keep) = match (pictures, health) {
+        (Some(pdf), _) => (pdf, true),
+        // Doctor's letters and records: the readable text, not the XML or JSON around it.
+        (None, Some("cda" | "fhir")) => {
+            crate::anyview::pdf(&st.extractor, read.text.as_bytes(), "", "text/plain", "").await
+        }
+        (None, _) => {
+            let (pdf, keep) =
+                crate::anyview::pdf(&st.extractor, &plain, &m.filename, &m.content_type, &read.text).await;
+            // Not read yet, it may still turn out to be something better.
+            (pdf, keep && read.done && health.is_none())
+        }
+    };
     drop(plain);
+    if !keep {
+        return Ok(pdf);
+    }
     let (k, p) = (s.clone(), pdf.clone());
     let sealed = tokio::task::spawn_blocking(move || k.data_key.encrypt_chunked(aad.as_bytes(), &p)).await?;
     let tmp = blob_path(st, &format!("{id}.pdf.tmp"));
@@ -110,17 +99,42 @@ pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &
     Ok(pdf)
 }
 
-/// An Office file (see `OFFICE`) or DICOM pictures as PDF; 404 for anything else.
+/// Any document as a PDF, for the viewer.
 pub async fn pdf(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
-    let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
-    let ext = converts(&st, &s, &id, &m).ok_or(ApiError::NotFound)?;
-    let pdf = office_pdf(&st, &s, &id, ext).await?;
+    meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let pdf = shown_pdf(&st, &s, &id, false).await?;
     Ok(([(header::CONTENT_TYPE, "application/pdf"), (header::CACHE_CONTROL, "no-store")], pdf))
+}
+
+/// How good a file is, to compare two of them: its size and hash, the pixels and dots per inch of a
+/// scan or photo, and whether a PDF has text.
+pub async fn quality(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let plain = plaintext(&st, &s, &id).await?;
+    let (scan, words) = if crate::extract::is_pdf(&plain) {
+        tokio::join!(st.extractor.scan_size(&plain), st.extractor.has_words(&plain))
+    } else {
+        let size = imagesize::blob_size(&plain).ok();
+        (size.and_then(|s| Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?, 0))), false)
+    };
+    Ok(Json(json!({
+        "size": plain.len(),
+        "sha256": crate::documents::sha256_hex(&plain),
+        "width": scan.map(|p| p.0),
+        "height": scan.map(|p| p.1),
+        "dpi": scan.map(|p| p.2).filter(|d| *d > 0),
+        "text": words,
+    })))
 }
 
 /// The plaintext of a filed mail; 404 for other documents.

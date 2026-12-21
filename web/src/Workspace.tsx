@@ -5,6 +5,7 @@ import * as api from "./api";
 import { WorkspaceContext, type Workspace as Ctx } from "./context";
 import { AreasDialog } from "./dialogs/AreasDialog";
 import { ImmichDialog, PairDialog, RevokeDialog } from "./dialogs/Connections";
+import { UpdateDialog } from "./dialogs/UpdateDialog";
 import { DocumentPanel } from "./document/DocumentPanel";
 import { SplitDialog } from "./document/SplitDialog";
 import { euro } from "./format";
@@ -74,7 +75,12 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const [open, setOpen] = useState<{ doc: api.Doc; edit: boolean } | null>(null);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
   const [splitting, setSplitting] = useState<{ doc: api.Doc; cuts: number[] } | null>(null);
-  const [link, setLink] = useState<"pair" | "revoke" | "immich" | null>(null);
+  const [link, setLink] = useState<"pair" | "revoke" | "immich" | "update" | null>(null);
+  const [updates, setUpdates] = useState<api.Updates | null>(null);
+  useEffect(() => {
+    // Only the admin gets an answer; nobody misses it otherwise.
+    api.updates().then(setUpdates, () => undefined);
+  }, []);
   const [editAreas, setEditAreas] = useState(false);
   const [uploading, setUploading] = useState<{ name: string; done: number; total: number } | null>(null);
   const [uploadError, setUploadError] = useState("");
@@ -260,6 +266,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     () => ({
       areas,
       immich,
+      updates,
       intake,
       find,
       open: openDoc,
@@ -271,7 +278,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       connectImmich: () => setLink("immich"),
       editAreas: () => setEditAreas(true),
     }),
-    [areas, immich, intake, find, openDoc, ack, changed, fail],
+    [areas, immich, updates, intake, find, openDoc, ack, changed, fail],
   );
 
   // Deep link `#/d/<id>` (e.g. from UwUMail) opens that document once it is in the list.
@@ -645,6 +652,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
           onError={fail}
         />
       )}
+      {link === "update" && updates && <UpdateDialog updates={updates} onChange={setUpdates} onClose={() => setLink(null)} />}
       {link === "immich" && (
         <ImmichDialog
           current={immich}

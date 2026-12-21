@@ -1,0 +1,2 @@
+# Runs on Linux, in the image and on the server.
+*.sh text eol=lf

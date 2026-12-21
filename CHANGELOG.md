@@ -2,6 +2,11 @@
 
 ## Unveröffentlicht
 
+- Updates aus der Weboberfläche: Unter „Version“ (links unten, nur für den Admin) steht, ob es etwas Neues gibt und was. Ein Klick und dein Passwort, dann holt der Server die neue Version. Vorher wird die Datenbank gesichert; kommt die neue Version nicht hoch, läuft danach wieder die alte mit ihrer Datenbank. Dafür braucht der Server einmal einen kleinen Helfer, den Befehl zeigt UwUDocs an (siehe README, „Updates“). Der Container bekommt weder Root-Rechte noch den Docker-Socket. `UWUDOCS_UPDATE_CHECK=0` schaltet die tägliche Nachfrage bei GitHub ab. API: `GET /api/updates`, `POST /api/updates/check`, `POST /api/updates/run`.
+- Jedes Dokument lässt sich ansehen. Was der Browser nicht selbst kann, macht der Server zu PDF oder Seitenbildern: HEIC, AVIF, TIFF mit mehreren Seiten, JPEG 2000, Outlook-Mails (`.msg`), ZIP (Inhaltsverzeichnis), Texte in alten Zeichensätzen, CSV mit Semikolon, beschädigte PDFs und Dateien mit falscher Endung. Entscheidend ist der Inhalt, nicht der Name. PDFs mit Passwort fragen danach. Ist eine Datei ganz kaputt oder unbekannt, zeigt eine Seite, was sie ist und was sich daraus lesen lässt.
+- Nach einem Update des Servers blieb in noch offenen Tabs die Ansicht leer; die Seite lädt sich jetzt einmal neu. PDFs gehen auch in älteren Browsern.
+- Doppelt: Im Vergleich stehen Dateiname, Auflösung (dpi), Größe und ob die Datei echten Text hat, und welche Fassung die bessere Qualität hat. API: `GET /api/documents/{id}/quality`.
+- Image: libtiff-tools und libheif kommen dazu.
 - CT-, MRT-, Röntgen- und Ultraschallbilder (DICOM): als einzelne Datei oder als ZIP der ganzen Patienten-CD hochladen (bis 100 MB). Das Original bleibt unverändert und verschlüsselt gespeichert; zum Ansehen macht der Server daraus eine PDF mit einem Bild je Seite, nach Serien sortiert und mit der Helligkeit, die das Gerät vorgibt. Titel, Datum und Einrichtung kommen aus den Bilddaten. Die Ansicht dient dem Nachschauen, nicht der Diagnose. Programme auf der CD werden nie ausgeführt.
 - Arztbriefe im CDA-Format (XML) und FHIR-Dateien (JSON, XML; z. B. Impfungen, Medikamente, Laborwerte) werden als lesbarer Text angezeigt und durchsucht.
 - Image: DCMTK kommt dazu (verlustbehaftetes JPEG mit 12 Bit), zum Bauen außerdem g++ und CMake (JPEG-LS).

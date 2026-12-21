@@ -38,6 +38,10 @@ dicom-pixeldata = { version = "0.10.1", default-features = false, features = ["n
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 # Doctor's letters (CDA) and FHIR as XML; no entities from elsewhere.
 roxmltree = "0.21.3"
+# Outlook mails and old Office files: which kind, and what a mail says.
+cfb = "0.10"
+# Width and height of a picture from its header.
+imagesize = "0.14"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]

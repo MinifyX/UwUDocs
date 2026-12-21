@@ -39,6 +39,14 @@ pub struct Extractor {
     running: Semaphore,
     /// LibreOffice, for showing Office files as PDF (UWUDOCS_SOFFICE).
     pub soffice: String,
+    /// Poppler's program that writes a PDF anew, for damaged ones (UWUDOCS_PDFTOCAIRO).
+    pub pdftocairo: String,
+    /// What a PDF's pictures are like (UWUDOCS_PDFIMAGES).
+    pub pdfimages: String,
+    /// HEIC and AVIF photos (UWUDOCS_HEIF_DEC).
+    pub heif_dec: String,
+    /// TIFF, also with several pages (UWUDOCS_TIFF2PDF).
+    pub tiff2pdf: String,
     /// Office conversions at once, apart from `running`: one takes up to `OFFICE_TIMEOUT`.
     converting: Semaphore,
 }
@@ -80,6 +88,10 @@ impl Default for Extractor {
             timeout: Duration::from_secs(60),
             running: Semaphore::new(AT_ONCE),
             soffice: env("UWUDOCS_SOFFICE", "soffice"),
+            pdftocairo: env("UWUDOCS_PDFTOCAIRO", "pdftocairo"),
+            pdfimages: env("UWUDOCS_PDFIMAGES", "pdfimages"),
+            heif_dec: env("UWUDOCS_HEIF_DEC", "heif-dec"),
+            tiff2pdf: env("UWUDOCS_TIFF2PDF", "tiff2pdf"),
             converting: Semaphore::new(1),
         }
     }
@@ -263,6 +275,23 @@ fn looks(pgm: &[u8]) -> Option<Looks> {
     })
 }
 
+/// The largest picture in `pdfimages -list`: width, height, dpi.
+fn largest_picture(list: &str) -> Option<(u32, u32, u32)> {
+    list.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let n = |i: usize| f.get(i)?.parse::<u32>().ok();
+            if *f.get(2)? != "image" {
+                return None;
+            }
+            let (w, h, x, y) = (n(3)?, n(4)?, n(12)?, n(13)?);
+            // Square inches on the paper: a logo or stamp is no scan.
+            let area = f64::from(w) / f64::from(x.max(1)) * f64::from(h) / f64::from(y.max(1));
+            (area >= 12.0).then_some((w, h, x))
+        })
+        .max_by_key(|p| u64::from(p.0) * u64::from(p.1))
+}
+
 /// Tesseract's OSD: how far to turn the picture clockwise to stand it upright.
 fn turn_from_osd(osd: &str) -> Option<i64> {
     let value = |key: &str| osd.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
@@ -310,6 +339,11 @@ impl Extractor {
     async fn layer(&self, pdf: &[u8]) -> String {
         let layer = self.run(&self.pdftotext, &["-layout", "-enc", "UTF-8", "-", "-"], pdf, MAX_OUTPUT).await;
         layer.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
+
+    /// Whether a PDF has a text layer: words that can be searched and copied.
+    pub async fn has_words(&self, pdf: &[u8]) -> bool {
+        self.layer(pdf).await.split_whitespace().nth(4).is_some()
     }
 
     async fn read_pdf(&self, pdf: &[u8]) -> Option<Read> {
@@ -391,6 +425,13 @@ impl Extractor {
         parts.as_chunks::<2>().0.iter().map(|[j, sure]| Photo { jpeg: j.to_vec(), everyday: *sure == b"1" }).collect()
     }
 
+    /// Width, height and dots per inch of the largest picture on the first pages of a PDF, i.e. of
+    /// a scan; None for a PDF without pictures.
+    pub async fn scan_size(&self, pdf: &[u8]) -> Option<(u32, u32, u32)> {
+        let out = self.run(&self.pdfimages, &["-list", "-l", "3", "-"], pdf, MAX_OUTPUT).await?;
+        largest_picture(&String::from_utf8_lossy(&out))
+    }
+
     /// The JPEG as a one-page PDF.
     pub async fn jpeg_pdf(&self, jpeg: &[u8]) -> Option<Vec<u8>> {
         crate::pdf::jpeg_size(jpeg)?;
@@ -465,6 +506,11 @@ impl Extractor {
     /// An Office file (`ext`: its extension, which LibreOffice needs for CSV) as PDF. LibreOffice
     /// reads only files, so the plaintext lies in a private temporary directory while it runs.
     pub async fn office_pdf(&self, input: &[u8], ext: &str) -> Result<Vec<u8>, &'static str> {
+        self.office_pdf_as(input, ext, None).await
+    }
+
+    /// `filter`: LibreOffice's import filter with its options, where the file alone does not say enough.
+    pub async fn office_pdf_as(&self, input: &[u8], ext: &str, filter: Option<&str>) -> Result<Vec<u8>, &'static str> {
         const FAILED: &str = "Umwandlung fehlgeschlagen";
         let _turn = self.converting.acquire().await.map_err(|_| FAILED)?;
         let dir = TempDir::new().map_err(|e| {
@@ -480,7 +526,9 @@ impl Extractor {
         tokio::fs::write(&file, input).await.map_err(|_| FAILED)?;
         let mut cmd = tokio::process::Command::new(&self.soffice);
         cmd.arg(format!("-env:UserInstallation=file://{}/profile", dir.0.display()))
-            .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
+            .args(["--headless", "--norestore"])
+            .args(filter.map(|f| format!("--infilter={f}")))
+            .args(["--convert-to", "pdf", "--outdir"])
             .arg(&dir.0)
             .arg(&file)
             // Fontconfig's cache and the like go to the temporary directory, not the data volume.
@@ -539,6 +587,45 @@ impl Extractor {
         let limit = crate::documents::MAX_UPLOAD as u64;
         let pdf = self.run_for(DICOM_TIMEOUT, &self.pdftool, &["dicom", "pdf"], input, limit).await;
         pdf.filter(|b| is_pdf(b)).ok_or(FAILED)
+    }
+
+    /// The PDF written anew by Poppler, which reads many damaged ones; None when it cannot either.
+    pub async fn repaired_pdf(&self, pdf: &[u8]) -> Option<Vec<u8>> {
+        let limit = crate::documents::MAX_UPLOAD as u64;
+        self.run(&self.pdftocairo, &["-pdf", "-", "-"], pdf, limit).await.filter(|b| is_pdf(b))
+    }
+
+    /// A HEIC or AVIF photo as a one-page PDF.
+    pub async fn heif_pdf(&self, photo: &[u8]) -> Option<Vec<u8>> {
+        let jpeg = self.run_on_files(&self.heif_dec, &["-q", "90", "in", "out.jpg"], photo, "out.jpg").await?;
+        self.jpeg_pdf(&jpeg).await.filter(|b| is_pdf(b))
+    }
+
+    /// A TIFF as a PDF with all its pages.
+    pub async fn tiff_pdf(&self, tiff: &[u8]) -> Option<Vec<u8>> {
+        // Unpacked and packed again (-n -z): JPEG data taken over as it is can come out as an empty page.
+        let args = ["-n", "-z", "-o", "out.pdf", "in"];
+        self.run_on_files(&self.tiff2pdf, &args, tiff, "out.pdf").await.filter(|b| is_pdf(b))
+    }
+
+    /// For programs that only take files: runs in a directory of its own (see `TempDir`) with the
+    /// input as `in`, and returns the file `out`.
+    async fn run_on_files(&self, program: &str, args: &[&str], input: &[u8], out: &str) -> Option<Vec<u8>> {
+        let _turn = self.converting.acquire().await.ok()?;
+        let dir = TempDir::new().ok()?;
+        tokio::fs::write(dir.0.join("in"), input).await.ok()?;
+        let mut cmd = tokio::process::Command::new(program);
+        limit_memory(&mut cmd);
+        cmd.args(args).current_dir(&dir.0).env("TMPDIR", &dir.0).kill_on_drop(true);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // Its exit code says little: tiff2pdf also complains about files it converted.
+        tokio::time::timeout(self.timeout, cmd.status()).await.ok()?.ok()?;
+        let out = dir.0.join(out);
+        let size = tokio::fs::metadata(&out).await.ok()?.len();
+        if size == 0 || size > crate::documents::MAX_UPLOAD as u64 {
+            return None;
+        }
+        tokio::fs::read(&out).await.ok()
     }
 
     async fn run_for(
@@ -770,6 +857,17 @@ mod tests {
         assert!(is_pdf(b"%PDF-1.7\n"));
         assert!(is_pdf(b"\r\n\xef\xbb\xbf%PDF-1.4\n"));
         assert!(!is_pdf(b"Hallo %PD"));
+    }
+
+    #[test]
+    fn the_scan_is_the_largest_picture() {
+        let list = "page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio\n\
+                    ----\n   1     0 image    2480  3508  rgb     3   8  jpeg   no         8  0   300   300 1200K 4.7%\n   \
+                    1     1 image     100   100  gray    1   8  image  no         9  0    72    72  1K 10%\n";
+        assert_eq!(super::largest_picture(list), Some((2480, 3508, 300)));
+        let logo = "   1     0 image     600   300  rgb     3   8  jpeg   no         8  0   300   300 10K 4.7%\n";
+        assert_eq!(super::largest_picture(logo), None);
+        assert_eq!(super::largest_picture(""), None);
     }
 
     #[test]

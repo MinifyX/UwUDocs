@@ -213,6 +213,29 @@ export async function pagePicture(_i: string, n: number) {
   return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
 }
 
+let update: real.Updates = {
+  version: "0.6.0",
+  commit: "ca243e1",
+  release: false,
+  found: { checked_at: NOW, error: null, version: null, behind: 2, commits: ["Jedes Dokument lässt sich ansehen", "Updates direkt aus der Weboberfläche"] },
+  helper: true,
+  command: "docker run --rm --entrypoint cat ghcr.io/minifyx/uwudocs-server:edge /usr/local/share/uwudocs-host.sh | sudo bash -s install",
+  job: null,
+  log: "",
+};
+let looks = 0;
+export const updates = () => {
+  // Each look moves the pretend update on.
+  if (update.job && ++looks > 1) update = { ...update, job: { ...update.job, state: looks > 5 ? "rolledBack" : "running", reason: looks > 3 ? "restart" : "pull" }, log: "Lade das neue Image …" };
+  return wait(update);
+};
+export const checkUpdates = () => wait(update);
+export const runUpdate = (password: string) => {
+  if (password !== "test") return wait<{ ok: boolean; error?: string }>({ ok: false, error: "Das Passwort stimmt nicht." });
+  looks = 0;
+  update = { ...update, job: { id: "1", state: "waiting", reason: "", at: NOW } };
+  return wait<{ ok: boolean; error?: string }>({ ok: true });
+};
 export const immich = () => wait(immichState);
 
 const importState: Imports = {
@@ -323,6 +346,10 @@ export const officePdf = async (i: string) => {
   const d = find(i);
   await new Promise((r) => setTimeout(r, 600)); // the server's LibreOffice takes a moment
   return pdf(d.fields?.title ?? d.filename, 3);
+};
+export const quality = async (i: string): Promise<real.Quality> => {
+  const copy = !!find(i).duplicate_of;
+  return wait({ size: copy ? 410_000 : 1_840_000, sha256: i, width: copy ? 1240 : 2480, height: copy ? 1754 : 3508, dpi: copy ? 150 : 300, text: !copy });
 };
 export const mail = async (i: string): Promise<real.Mail> => {
   const d = find(i);

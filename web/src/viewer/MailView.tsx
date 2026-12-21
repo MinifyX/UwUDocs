@@ -19,19 +19,19 @@ const date = (iso: string) => {
 };
 
 /** A mail: its head, the body (HTML in a locked frame, or the plain text) and the attachments. */
-export function MailView({ id, frame }: { id: string; frame: Frame }) {
+export function MailView({ id, frame, onFail }: { id: string; frame: Frame; onFail: () => void }) {
   const [mail, setMail] = useState<api.Mail | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     let live = true;
     api.mail(id).then(
       (m) => live && setMail(m),
-      (e: unknown) => live && setError(message(e)),
+      () => live && onFail(),
     );
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [id, onFail]);
 
   async function save(a: api.Mail["attachments"][number]) {
     try {

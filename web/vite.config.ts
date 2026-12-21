@@ -4,10 +4,10 @@ import react from "@vitejs/plugin-react";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig, loadEnv, type Plugin } from "vite";
+import { defineConfig, loadEnv, normalizePath, type Plugin } from "vite";
 
-const REAL_API = fileURLToPath(new URL("src/api.ts", import.meta.url));
-const MOCK_API = fileURLToPath(new URL("src/mock/api.ts", import.meta.url));
+const REAL_API = normalizePath(fileURLToPath(new URL("src/api.ts", import.meta.url)));
+const MOCK_API = normalizePath(fileURLToPath(new URL("src/mock/api.ts", import.meta.url)));
 
 /** `pnpm dev:mock`: made-up documents instead of the server, for looking at the screens. Never in a build. */
 const mockApi = (): Plugin => ({

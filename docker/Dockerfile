@@ -8,6 +8,9 @@ RUN tar xzf /tmp/wasm-bindgen.tgz -C /usr/local/bin --strip-components 1 wasm-bi
 # CharLS (JPEG-LS pictures in DICOM) is C++.
 RUN apt-get update && apt-get install -y --no-install-recommends g++ cmake make && rm -rf /var/lib/apt/lists/*
 COPY . .
+# Which state of the repository this is, for the version shown and the search for updates; set by CI.
+ARG UWUDOCS_GIT_SHA=""
+ARG UWUDOCS_RELEASE=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     touch crates/*/src/lib.rs crates/*/src/main.rs; \
@@ -33,13 +36,16 @@ RUN pnpm build
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-osd \
-      poppler-utils dcmtk libstdc++6 libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
+      poppler-utils dcmtk libstdc++6 libtiff-tools \
+      libheif-examples libheif-plugin-libde265 libheif-plugin-aomdec libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
       fonts-dejavu-core fonts-liberation2 \
  && rm -rf /var/lib/apt/lists/* \
  && tesseract --list-langs \
  && install -d -o 10001 -g 10001 /data
 COPY --from=build --chmod=755 /usr/local/bin/uwudocs-server /usr/local/bin/uwudocs-agent /usr/local/bin/
 COPY --from=web /web/dist /web
+# Runs on the server, not in here: installs updates asked for in the web interface.
+COPY --chmod=755 deploy/uwudocs-host.sh /usr/local/share/uwudocs-host.sh
 USER 10001:10001
 ENV UWUDOCS_DATA_DIR=/data HOME=/data UWUDOCS_WEB_DIR=/web
 VOLUME /data

@@ -7,4 +7,5 @@ mod health;
 mod imports;
 mod intake;
 mod medical;
+mod updates;
 mod view;

@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import * as api from "../api";
-import { INLINE_TYPES } from "../ui";
-import { viewKind } from "./kind";
+import { showsImage } from "./kind";
 
-/** Whether the browser gets pictures of its pages: PDFs and office files (rendered by the server) and the photos it shows itself. */
-export const pictured = (d: { content_type: string; filename: string; dicom?: boolean }) =>
-  ["pdf", "office"].includes(viewKind(d)) || (d.content_type.startsWith("image/") && INLINE_TYPES.includes(d.content_type));
+/** A photo as a picture the browser shows; throws when the file is something else or damaged. */
+async function photo(id: string, type: string) {
+  const blob = new Blob([(await api.download(id)) as Uint8Array<ArrayBuffer>], { type });
+  (await createImageBitmap(blob)).close();
+  return URL.createObjectURL(blob);
+}
 
-/** Pictures of these pages of a PDF, loaded one after the other (each is a decrypt and a render on the server);
- * `large` at reading size. A photo (`type` image/…) is its own one page. A page that has none is `""`. */
+/** Pictures of these pages of a document, loaded one after the other (each is a decrypt and a render on the server);
+ * `large` at reading size. A photo the browser shows (`type`) is its own one page. A page that has none is `""`. */
 export function usePagePictures(id: string, pages: readonly number[], large = false, type = "application/pdf") {
   const [pics, setPics] = useState<Record<number, string>>({});
   const key = pages.join(",");
@@ -18,12 +20,8 @@ export function usePagePictures(id: string, pages: readonly number[], large = fa
     void (async () => {
       for (const n of key.split(",").map(Number)) {
         if (!live || !n) break;
-        const url = await (type.startsWith("image/")
-          ? n === 1
-            ? api.download(id).then((b) => URL.createObjectURL(new Blob([b as Uint8Array<ArrayBuffer>], { type })))
-            : Promise.resolve(null)
-          : api.pagePicture(id, n, large)
-        ).catch(() => null);
+        const own = n === 1 && showsImage(type) ? await photo(id, type).catch(() => null) : null;
+        const url = own ?? (await api.pagePicture(id, n, large).catch(() => null));
         if (!url) {
           if (live) setPics((p) => ({ ...p, [n]: "" }));
           continue;
