@@ -13,6 +13,9 @@ export const qualityText = (q: Quality) =>
     .filter(Boolean)
     .join(" · ");
 
+/** Whether the paper that goes has more pages than every one that stays, e.g. the only scan of the back. */
+export const losesPages = (going: number, staying: number[]) => staying.every((n) => n < going);
+
 /** Which of two versions is the better one, and whether they are the very same file; `null` where nothing decides. */
 export function compareQuality(a: Quality, b: Quality): "a" | "b" | "same" | null {
   if (a.sha256 === b.sha256) return "same";

@@ -105,25 +105,10 @@ export async function keepCopy(copy: api.Doc, original: api.Doc) {
   await api.remove(original.id);
 }
 
-/** Puts this one paper of several into the bin, the others stay. */
-export function RemoveOne({ doc, onDone }: { doc: api.Doc; onDone?: () => void }) {
-  const w = useWorkspace();
-  const [busy, setBusy] = useState(false);
-  async function go() {
-    setBusy(true);
-    try {
-      await api.remove(doc.id);
-      toasts.show(`„${label(doc)}“ liegt im Papierkorb, der Rest bleibt.`, { tone: "success" });
-      onDone?.();
-      w.changed(doc.id);
-    } catch (e) {
-      w.fail(e);
-    } finally {
-      setBusy(false);
-    }
-  }
+/** Picks this one paper of several to go; the comparison then shows what goes and what stays. */
+export function RemoveOne({ doc, onPick }: { doc: api.Doc; onPick: (bin: string) => void }) {
   return (
-    <Button size="sm" busy={busy} onClick={() => void go()} aria-label={`Nur „${label(doc)}“ (${doc.filename}) löschen`}>
+    <Button size="sm" onClick={() => onPick(doc.id)} aria-label={`Nur „${label(doc)}“ (${doc.filename}) löschen`}>
       Nur dieses löschen
     </Button>
   );
@@ -142,8 +127,24 @@ export async function mergePurchase(main: api.Doc, others: api.Doc[]) {
 /**
  * The buttons for one entry. `onEdit`: shown in the open document, which opens its form itself, so
  * "Öffnen" is left out. `onDone`: after an action went through (a viewer around it closes).
+ * `onPick`: which of two versions goes is shown first, side by side. `compared`: already side by
+ * side, each version has its own button.
  */
-export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: InboxItem; onEdit?: () => void; onDone?: () => void; cuts?: number[] }) {
+export function ItemActions({
+  item,
+  onEdit,
+  onDone,
+  onPick,
+  compared = false,
+  cuts: edited,
+}: {
+  item: InboxItem;
+  onEdit?: () => void;
+  onDone?: () => void;
+  onPick?: (bin: string) => void;
+  compared?: boolean;
+  cuts?: number[];
+}) {
   const inDoc = !!onEdit;
   const w = useWorkspace();
   const [busy, setBusy] = useState(false);
@@ -229,12 +230,23 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
       const o = d.duplicate_of ? w.find(d.duplicate_of) : undefined;
       buttons = (
         <>
-          <Button size="sm" variant="primary" disabled={busy} onClick={() => void act(() => api.remove(d.id), "Kopie in den Papierkorb gelegt.", true)}>
-            {o ? "Original behalten" : "Diese Kopie löschen"}
-          </Button>
-          {o && (
-            <Button size="sm" disabled={busy} onClick={() => void act(() => keepCopy(d, o), "Original in den Papierkorb gelegt, die Kopie bleibt.", true)}>
-              Kopie behalten
+          {!compared && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => (o && onPick ? onPick(d.id) : void act(() => api.remove(d.id), "Kopie in den Papierkorb gelegt, das Original bleibt.", true))}
+            >
+              {inDoc && o ? "Diese Kopie löschen, Original behalten" : o ? "Original behalten" : "Diese Kopie löschen"}
+            </Button>
+          )}
+          {o && !compared && (
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => (onPick ? onPick(o.id) : void act(() => keepCopy(d, o), "Original in den Papierkorb gelegt, die Kopie bleibt.", true))}
+            >
+              {inDoc ? "Diese Kopie behalten, Original löschen" : "Kopie behalten"}
             </Button>
           )}
           <Button size="sm" disabled={busy} onClick={() => void act(() => api.dismiss(d.id, "duplicate"), "Gemerkt: kein Duplikat.")}>
