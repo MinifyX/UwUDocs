@@ -20,9 +20,9 @@ const MAX_FILE: u64 = 256 * 1024 * 1024;
 /// Longer sides are shrunk to this (X-rays have up to 4000 pixels).
 const MAX_SIDE: usize = 2500;
 /// Files decoded at once.
-const THREADS: usize = 4;
+pub(crate) const THREADS: usize = 4;
 /// The table of contents of a DICOM CD, no picture.
-const DICOMDIR: &str = "1.2.840.10008.1.3.10";
+pub(crate) const DICOMDIR: &str = "1.2.840.10008.1.3.10";
 
 /// Whether it is worth looking for DICOM pictures: a DICOM file or a ZIP.
 pub fn maybe(b: &[u8]) -> bool {
@@ -35,13 +35,13 @@ fn is_dicom(b: &[u8]) -> bool {
 
 /// One file or the DICOM files of a ZIP.
 #[derive(Clone)]
-enum Source<'a> {
+pub enum Source<'a> {
     File(&'a [u8]),
     Zip(zip::ZipArchive<Cursor<&'a [u8]>>),
 }
 
 impl<'a> Source<'a> {
-    fn open(b: &'a [u8]) -> anyhow::Result<Self> {
+    pub fn open(b: &'a [u8]) -> anyhow::Result<Self> {
         if is_dicom(b) { Ok(Self::File(b)) } else { Ok(Self::Zip(zip::ZipArchive::new(Cursor::new(b))?)) }
     }
 
@@ -53,7 +53,7 @@ impl<'a> Source<'a> {
     }
 
     /// File `i` when it is DICOM; others (a viewer program, texts) are read no further than their start.
-    fn get(&mut self, i: usize) -> Option<Vec<u8>> {
+    pub fn get(&mut self, i: usize) -> Option<Vec<u8>> {
         match self {
             Self::File(b) => Some(b.to_vec()),
             Self::Zip(z) => {
@@ -70,12 +70,12 @@ impl<'a> Source<'a> {
     }
 }
 
-fn text(o: &DefaultDicomObject, tag: Tag) -> String {
+pub(crate) fn text(o: &DefaultDicomObject, tag: Tag) -> String {
     let v = o.get(tag).and_then(|e| e.to_str().ok()).unwrap_or_default();
     v.split(['^', '_', '\0']).flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ")
 }
 
-fn numbers(o: &DefaultDicomObject, tag: Tag) -> Vec<f64> {
+pub(crate) fn numbers(o: &DefaultDicomObject, tag: Tag) -> Vec<f64> {
     o.get(tag).and_then(|e| e.to_multi_float64().ok()).unwrap_or_default()
 }
 
@@ -98,7 +98,7 @@ struct Study {
     health: Health,
 }
 
-fn modality(code: &str) -> &str {
+pub(crate) fn modality(code: &str) -> &str {
     match code {
         "MR" => "MRT",
         "US" => "Ultraschall",
@@ -145,33 +145,39 @@ impl Head {
     }
 }
 
+/// What every DICOM file says about itself, without its pixels.
+pub(crate) fn heads(src: &mut Source, mut each: impl FnMut(usize, &DefaultDicomObject)) {
+    for file in 0..src.len() {
+        let Some(bytes) = src.get(file) else { continue };
+        if let Ok(o) = OpenFileOptions::new().read_until(tags::PIXEL_DATA).from_reader(Cursor::new(bytes)) {
+            each(file, &o);
+        }
+    }
+}
+
 /// Looks through all files; an error when none holds pictures.
 fn study(src: &mut Source) -> anyhow::Result<Study> {
     let mut images = Vec::new();
     let mut head = None;
-    for file in 0..src.len() {
-        let Some(bytes) = src.get(file) else { continue };
-        let Ok(o) = OpenFileOptions::new().read_until(tags::PIXEL_DATA).from_reader(Cursor::new(bytes)) else {
-            continue;
-        };
+    heads(src, |file, o| {
         let class = o.meta().media_storage_sop_class_uid();
         if class.trim_end_matches('\0') == DICOMDIR || o.get(tags::ROWS).is_none() {
-            continue;
+            return;
         }
-        let int = |tag| numbers(&o, tag).first().map_or(0, |v| *v as i64);
-        let spacing = Some(numbers(&o, tags::PIXEL_SPACING)).filter(|s| s.len() == 2 && s[0] > 0.0 && s[1] > 0.0);
+        let int = |tag| numbers(o, tag).first().map_or(0, |v| *v as i64);
+        let spacing = Some(numbers(o, tags::PIXEL_SPACING)).filter(|s| s.len() == 2 && s[0] > 0.0 && s[1] > 0.0);
         images.push(Info {
             file,
             frames: u32::try_from(int(tags::NUMBER_OF_FRAMES)).unwrap_or(1).max(1),
-            series: text(&o, tags::SERIES_INSTANCE_UID),
+            series: text(o, tags::SERIES_INSTANCE_UID),
             series_number: int(tags::SERIES_NUMBER),
             number: int(tags::INSTANCE_NUMBER),
-            z: numbers(&o, tags::IMAGE_POSITION_PATIENT).get(2).copied().unwrap_or(0.0),
-            name: text(&o, tags::SERIES_DESCRIPTION),
+            z: numbers(o, tags::IMAGE_POSITION_PATIENT).get(2).copied().unwrap_or(0.0),
+            name: text(o, tags::SERIES_DESCRIPTION),
             ratio: spacing.map_or(1.0, |s| (s[0] / s[1]).clamp(0.1, 10.0)),
         });
-        head.get_or_insert_with(|| Head::of(&o));
-    }
+        head.get_or_insert_with(|| Head::of(o));
+    });
     let head = head.ok_or_else(|| anyhow::anyhow!("no DICOM pictures"))?;
     images.sort_by(|a, b| {
         (a.series_number, &a.series, a.number)
@@ -240,6 +246,15 @@ fn dcmdjpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         child.stdout.take()?.take(MAX_FILE).read_to_end(&mut out).ok()
     })?;
     child.wait().ok()?.success().then_some(out)
+}
+
+/// `f` on the unpacked pixels of a file; `None` when they cannot be unpacked.
+pub(crate) fn with_pixels<T>(bytes: Vec<u8>, f: impl Fn(&dicom_pixeldata::DecodedPixelData) -> Option<T>) -> Option<T> {
+    let run = |b: &[u8]| {
+        let o = OpenFileOptions::new().from_reader(Cursor::new(b)).ok()?;
+        f(&o.decode_pixel_data().ok()?)
+    };
+    run(&bytes).or_else(|| run(&dcmdjpeg(&bytes)?))
 }
 
 /// The frames of one file, with the brightness window the file itself asks for.
@@ -389,14 +404,33 @@ pub(crate) fn win_ansi(s: &str) -> Vec<u8> {
     out
 }
 
-/// `uwudocs-server dicom info | pdf`, the file on stdin. info: `Health` as JSON.
+/// `uwudocs-server dicom info | pdf | series | volume <series> | slice <series> <n>`, the file on
+/// stdin. info: `Health` as JSON; series: `ct::Series` as a JSON list. volume and slice take one of
+/// them and print, as `picture::frames`, the shape as JSON and the values (see `ct`).
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     let out = match args.first().map(String::as_str) {
         Some("info") => serde_json::to_vec(&study(&mut Source::open(&input)?)?.health)?,
         Some("pdf") => pdf(&input)?,
-        _ => anyhow::bail!("dicom info | pdf"),
+        Some("series") => serde_json::to_vec(&crate::ct::list(&mut Source::open(&input)?))?,
+        Some(what @ ("volume" | "slice")) => {
+            let series = serde_json::from_str(args.get(1).map_or("", String::as_str))?;
+            let mut src = Source::open(&input)?;
+            let mut out = Vec::new();
+            let (shape, values) = if what == "volume" {
+                let (shape, values) = crate::ct::volume(&src, &series)?;
+                (serde_json::to_vec(&shape)?, values)
+            } else {
+                let n = args.get(2).map_or("", String::as_str).parse()?;
+                let (w, h, values) = crate::ct::single(&mut src, &series, n)?;
+                (serde_json::to_vec(&serde_json::json!({ "size": [w, h] }))?, values)
+            };
+            crate::picture::frame(&mut out, &shape);
+            crate::picture::frame(&mut out, &values);
+            out
+        }
+        _ => anyhow::bail!("dicom info | pdf | series | volume <series> | slice <series> <n>"),
     };
     std::io::stdout().write_all(&out)?;
     Ok(())

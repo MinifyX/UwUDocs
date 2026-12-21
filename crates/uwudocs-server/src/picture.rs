@@ -789,7 +789,7 @@ pub fn empty(img: &Rgb) -> bool {
 }
 
 /// Length-prefixed parts on stdout: 4 bytes little endian, then the bytes.
-fn frame(out: &mut Vec<u8>, part: &[u8]) {
+pub(crate) fn frame(out: &mut Vec<u8>, part: &[u8]) {
     out.extend_from_slice(&(part.len() as u32).to_le_bytes());
     out.extend_from_slice(part);
 }

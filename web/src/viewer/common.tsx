@@ -1,5 +1,5 @@
 import { Dialog, ICONS, IconButton, Menu, type MenuItem } from "@uwusuite/design";
-import { HelpCircle, Minimize2, PanelTopOpen, ZoomIn, ZoomOut } from "lucide-react";
+import { HelpCircle, Layers, Minimize2, PanelTopOpen, ZoomIn, ZoomOut } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
 /** What the frame around every view offers: saving the original, full screen, the big view, help. */
@@ -9,6 +9,8 @@ export interface Frame {
   /** Opens the big view; only in the small preview. */
   expand?: () => void;
   help: () => void;
+  /** Back from the pages to the slices of a CT. */
+  slices?: () => void;
 }
 
 export interface Prefs {
@@ -222,6 +224,7 @@ export function ZoomTools({ zoom, onZoom }: { zoom: number; onZoom: (by: 1 | -1)
 export function EndTools({ frame, items = [] }: { frame: Frame; items?: (MenuItem & { icon: NonNullable<MenuItem["icon"]>; pressed?: boolean })[] }) {
   const all: (MenuItem & { icon: NonNullable<MenuItem["icon"]>; pressed?: boolean })[] = [
     ...items,
+    ...(frame.slices ? [{ label: "Schichten und 3D zeigen", icon: Layers, onSelect: frame.slices }] : []),
     { label: "Herunterladen", icon: ICONS.download, onSelect: frame.download },
     ...(frame.fullscreen.can
       ? [{ label: frame.fullscreen.on ? "Vollbild beenden (F)" : "Vollbild (F)", icon: frame.fullscreen.on ? Minimize2 : ICONS.fullscreen, onSelect: frame.fullscreen.toggle }]

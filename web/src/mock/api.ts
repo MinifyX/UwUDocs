@@ -2,6 +2,7 @@
 // and screenshotted without a server. vite.config.ts swaps it in for ../api in mode "mock"; the
 // production build never imports it. Every name and number here is invented.
 import type * as real from "../api";
+import { PLANES, cut, type Picture, type Vec, type Volume } from "../viewer/ct";
 import type { Area, Details, Doc, Fields, Immich, Imports, Suggestion, Vehicle } from "../api";
 
 export class ApiError extends Error {
@@ -74,6 +75,7 @@ const VIN = "WVWZZZ1JZXW004711";
 const docs: (Doc & { text: string })[] = [
   doc("Jahresabrechnung Strom 2026", { sender: "Stadtwerke Beispielstadt", total_cents: 12840, due: iso(16), iban: "DE89 3704 0044 0532 0130 00", invoice_number: "4711-2026" }, { areas: ["privat", "wohnung"], age: 3, pages: 2 }),
   doc("Anleitung Beispiel Technik", { kind: "manual", sender: "Beispiel Technik" }, { age: 8, pages: 4, enhanced: [1, 2], lightened: [], straightened: [1, 2], removed: [3] }),
+  doc("CT: Beispielkörper", { kind: "medical_report", sender: "Radiologie Beispielstadt" }, { age: 7, pages: 162, dicom: true, filename: "ct.zip", content_type: "application/zip" }),
   doc("Rechnung Heizungswartung", { sender: "Heizungsbau Beispiel", total_cents: 18950, due: iso(-6) }, { age: 20 }),
   doc("Rechnung Zahnreinigung", { kind: "medical_invoice", sender: "Zahnarztpraxis Muster", doctor: "Dr. Beispiel", total_cents: 8612, due: iso(13) }, { age: 6 }),
   doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
@@ -354,6 +356,31 @@ export const download = async (i: string) => {
   const d = find(i);
   return pdf(d.fields?.title ?? d.filename, d.pages);
 };
+// An invented body: skin, a ring of ribs, a spine, two lungs and a heart.
+function density(x: number, y: number, z: number) {
+  const [a, b] = [(x - 64) / 56, (y - 48) / 40];
+  const r = Math.hypot(a, b);
+  if (Math.hypot((x - 64) / 7, (y - 76) / 7) < 1) return z % 12 < 9 ? 700 : 60;
+  if (r > 1) return -1000;
+  if (r > 0.86) return -90;
+  if (r > 0.76) return z > 30 && z < 140 && (z + Math.round(b * 10) + 16) % 16 < 6 ? 600 : 50;
+  if (Math.hypot((x - 76) / 16, (y - 38) / 14, (z - 80) / 18) < 1) return 45;
+  if (Math.hypot((x - 64 - Math.sign(x - 64) * 24) / 20, (y - 46) / 24, (z - 90) / 48) < 1) return -820;
+  return 40;
+}
+export const ct = (_i: string) =>
+  wait<real.CtSeries[]>([
+    { name: "Übersicht", modality: "CT", volume: false, count: 2, along: 2, window: [40, 400], invert: false },
+    { name: "Weichteile 1,5 mm", modality: "CT", volume: true, count: 160, along: 2, window: [40, 400], invert: false },
+  ]);
+export const ctVolume = (_i: string, n: number) => {
+  const size: Vec = n ? [128, 96, 160] : [128, 160, 2];
+  const data = new Int16Array(size[0] * size[1] * size[2]);
+  for (let z = 0, o = 0; z < size[2]; z++)
+    for (let y = 0; y < size[1]; y++) for (let x = 0; x < size[0]; x++) data[o++] = n ? density(x, y, z) : z ? density(x, 76, 159 - y) : density(64, x * 0.75, 159 - y);
+  return wait<Volume>({ size, spacing: [2.8, 2.8, 2.4], data });
+};
+export const ctSlice = async (i: string, n: number, k: number): Promise<Picture> => cut(await ctVolume(i, n), PLANES[0], k);
 export const officePdf = async (i: string) => {
   const d = find(i);
   await new Promise((r) => setTimeout(r, 600)); // the server's LibreOffice takes a moment

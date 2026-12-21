@@ -277,7 +277,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         drop(plain);
         // What an earlier version made of it to look at, without knowing what it is.
         if old.health.as_deref() != Some(h.format.as_str()) {
-            let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+            crate::view::forget(st, id).await;
         }
         // Now, not at the first look: a large CT takes a while. Failing here, the viewer tries again.
         if h.format == "dicom"
@@ -662,7 +662,7 @@ async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -
     tokio::fs::write(&tmp, &blob).await?;
     tokio::fs::rename(&tmp, blob_path(st, id)).await?;
     // An Office file's PDF (view.rs) was made from the old file.
-    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+    crate::view::forget(st, id).await;
     st.db
         .lock()
         .expect("db lock")
@@ -1674,7 +1674,7 @@ fn untrash(st: &AppState, ids: &[&str]) -> Result<(), ApiError> {
 async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
     st.db.lock().expect("db lock").execute("DELETE FROM documents WHERE id = ?1", [id])?;
     let _ = tokio::fs::remove_file(blob_path(st, id)).await;
-    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+    crate::view::forget(st, id).await;
     Ok(())
 }
 

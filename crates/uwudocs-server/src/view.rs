@@ -25,6 +25,17 @@ pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
     blob_path(st, &format!("{id}.pdf"))
 }
 
+/// Where the series of a CT or MRI study are cached, encrypted too: `list` and one file each.
+fn ct_cache(st: &AppState, id: &str) -> std::path::PathBuf {
+    blob_path(st, &format!("{id}.ct"))
+}
+
+/// Drops everything made of a document for viewing: it changed or is gone.
+pub(crate) async fn forget(st: &AppState, id: &str) {
+    let _ = tokio::fs::remove_file(pdf_cache(st, id)).await;
+    let _ = tokio::fs::remove_dir_all(ct_cache(st, id)).await;
+}
+
 /// One conversion at a time, checked against the cache once its turn comes: the viewer and a
 /// thumbnail asking at once convert once.
 static CONVERTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -109,6 +120,105 @@ pub async fn pdf(
     meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
     let pdf = shown_pdf(&st, &s, &id, false).await?;
     Ok(([(header::CONTENT_TYPE, "application/pdf"), (header::CACHE_CONTROL, "no-store")], pdf))
+}
+
+/// A part of a CT or MRI study (`name`), from the cache or made now by `dicom <args>`.
+async fn ct_part(st: &AppState, s: &Arc<Session>, id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>, ApiError> {
+    // One at a time, so two views asking at once make it once.
+    static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const FAILED: ApiError = ApiError::Unprocessable("Die Schichten lassen sich nicht lesen");
+    let aad = format!("{id}.ct.{name}");
+    let dir = ct_cache(st, id);
+    let path = dir.join(name);
+    if let Some(made) = cached_pdf(s, &path, &aad).await {
+        return Ok(made);
+    }
+    let _turn = MAKING.lock().await;
+    if let Some(made) = cached_pdf(s, &path, &aad).await {
+        return Ok(made);
+    }
+    let plain = plaintext(st, s, id).await?;
+    let made = st.extractor.dicom_ct(args, &plain).await.ok_or(FAILED)?;
+    drop(plain);
+    let (k, p) = (s.clone(), made.clone());
+    let sealed = tokio::task::spawn_blocking(move || k.data_key.encrypt_chunked(aad.as_bytes(), &p)).await?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    tokio::fs::write(&tmp, &sealed).await?;
+    tokio::fs::rename(&tmp, &path).await?;
+    if meta_of(st, s, id).is_none() {
+        forget(st, id).await;
+    }
+    Ok(made)
+}
+
+/// The series of a study (see `ct::Series`); an empty list for other documents.
+async fn ct_series(st: &AppState, s: &Arc<Session>, id: &str) -> Result<Vec<crate::ct::Series>, ApiError> {
+    meta_of(st, s, id).ok_or(ApiError::NotFound)?;
+    if crate::documents::read_so_far(st, s, id).health.as_deref() != Some("dicom") {
+        return Ok(Vec::new());
+    }
+    let list = ct_part(st, s, id, "list", &["series"]).await?;
+    serde_json::from_slice(&list).map_err(|_| ApiError::Unprocessable("Die Schichten lassen sich nicht lesen"))
+}
+
+/// The gray series of a CT, MRI or X-ray study.
+pub async fn ct(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let series: Vec<Value> = ct_series(&st, &s, &id)
+        .await?
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "modality": s.modality,
+                "volume": s.volume,
+                "count": s.slices.len(),
+                // The axis (0 x, 1 y, 2 z) the slices were taken along.
+                "along": s.axes.iter().position(|a| *a == 2),
+                "window": s.window,
+                "invert": s.invert,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "series": series })))
+}
+
+/// One series as a volume (see `ct::volume`).
+pub async fn ct_volume(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, n)): Path<(String, usize)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let s = st.session(&headers)?;
+    let list = ct_series(&st, &s, &id).await?;
+    let series = serde_json::to_string(list.get(n).ok_or(ApiError::NotFound)?).map_err(anyhow::Error::from)?;
+    let volume = ct_part(&st, &s, &id, &n.to_string(), &["volume", &series]).await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], volume))
+}
+
+/// One slice in full (see `ct::single`). Not cached: asked for when a person stops at it.
+pub async fn ct_slice(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((id, n, slice)): Path<(String, usize, usize)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let s = st.session(&headers)?;
+    let list = ct_series(&st, &s, &id).await?;
+    let mut series = list.into_iter().nth(n).filter(|l| slice < l.slices.len()).ok_or(ApiError::NotFound)?;
+    // Only this slice goes along, however many there are.
+    let along = series.axes.iter().position(|a| *a == 2).unwrap_or(2);
+    let stored = if series.flip[along] { series.slices.len() - 1 - slice } else { slice };
+    series.slices = vec![series.slices[stored]];
+    let series = serde_json::to_string(&series).map_err(anyhow::Error::from)?;
+    let plain = plaintext(&st, &s, &id).await?;
+    let out = st.extractor.dicom_ct(&["slice", &series, "0"], &plain).await;
+    let out = out.ok_or(ApiError::Unprocessable("Die Schicht lässt sich nicht lesen"))?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], out))
 }
 
 /// How good a file is, to compare two of them: its size and hash, the pixels and dots per inch of a

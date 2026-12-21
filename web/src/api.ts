@@ -1,5 +1,6 @@
 // The sealed API from the browser. Sealing and opening run in uwudocs-wasm, the same Rust code
 // as the apps; this file only fetches, keeps the pinned server key and the session.
+import { int16, parts, type Picture, type Volume } from "./viewer/ct";
 import init, { seal } from "./wasm/uwudocs_wasm.js";
 
 const PIN_KEY = "uwudocs.serverKey";
@@ -363,6 +364,31 @@ export const rejectSuggestion = (id: string) => json("POST", `/api/imports/sugge
 export const intakeStatus = () => json<{ connections: number }>("GET", "/api/intake/status");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
+/** Slices of a CT, MRI or X-ray study that belong together. */
+export interface CtSeries {
+  name: string;
+  modality: string;
+  /** They fill a body and can be cut in every direction. */
+  volume: boolean;
+  count: number;
+  /** The axis they were taken along: 0 to the left side, 1 to the back, 2 to the head. */
+  along: number;
+  window: [number, number] | null;
+  invert: boolean;
+}
+export const ct = (id: string) => json<{ series: CtSeries[] }>("GET", `/api/documents/${id}/ct`).then((r) => r.series);
+/** A series as a volume, small enough for the browser. */
+export async function ctVolume(id: string, series: number): Promise<Volume> {
+  const [head, packed] = parts(await call("GET", `/api/documents/${id}/ct/${series}`));
+  const raw = new Blob([packed as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return { ...(JSON.parse(head) as Pick<Volume, "size" | "spacing">), data: new Int16Array(await new Response(raw).arrayBuffer()) };
+}
+/** One slice in full. */
+export async function ctSlice(id: string, series: number, slice: number): Promise<Picture> {
+  const [head, values] = parts(await call("GET", `/api/documents/${id}/ct/${series}/${slice}`));
+  const [w, h] = (JSON.parse(head) as { size: [number, number] }).size;
+  return { w, h, data: int16(values) };
+}
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
 /** Any document as a PDF the server makes of it (cached there). */
 export const officePdf = (id: string) => call("GET", `/api/documents/${id}/pdf`);

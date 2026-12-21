@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod anyview;
 pub mod areas;
+pub mod ct;
 pub mod db;
 pub mod dicom;
 pub mod documents;
@@ -314,6 +315,9 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/documents/{id}/pages/{n}", get(documents::page_picture))
         .route("/api/documents/{id}/pdf", get(view::pdf))
+        .route("/api/documents/{id}/ct", get(view::ct))
+        .route("/api/documents/{id}/ct/{series}", get(view::ct_volume))
+        .route("/api/documents/{id}/ct/{series}/{slice}", get(view::ct_slice))
         .route("/api/documents/{id}/quality", get(view::quality))
         .route("/api/documents/{id}/mail", get(view::mail))
         .route("/api/documents/{id}/mail/{index}", get(view::attachment))

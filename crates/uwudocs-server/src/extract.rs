@@ -605,6 +605,13 @@ impl Extractor {
         pdf.filter(|b| is_pdf(b)).ok_or(FAILED)
     }
 
+    /// Runs `dicom <args>` (see `ct`) on a study; one after the other with other conversions.
+    pub async fn dicom_ct(&self, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+        let _turn = self.converting.acquire().await.ok()?;
+        let args: Vec<&str> = std::iter::once("dicom").chain(args.iter().copied()).collect();
+        self.run_for(DICOM_TIMEOUT, &self.pdftool, &args, input, crate::documents::MAX_UPLOAD as u64).await
+    }
+
     /// The PDF written anew by Poppler, which reads many damaged ones; None when it cannot either.
     pub async fn repaired_pdf(&self, pdf: &[u8]) -> Option<Vec<u8>> {
         let limit = crate::documents::MAX_UPLOAD as u64;
