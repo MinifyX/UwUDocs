@@ -3,7 +3,9 @@
 
 #[cfg(feature = "http")]
 mod client;
+mod whole;
 pub mod wire;
 
 #[cfg(feature = "http")]
 pub use client::{Area, Client, Document, Error};
+pub use whole::whole;

@@ -80,8 +80,12 @@ fn purchases(docs: &[Doc], copies: &[Option<String>]) -> (Vec<Option<String>>, V
     (same, out_paid)
 }
 
+/// SHA-256 of an empty file.
+const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 fn same_document(a: &Doc, b: &Doc) -> bool {
-    if !a.sha.is_empty() && a.sha == b.sha {
+    // Two empty files are equal, but no copies of one paper.
+    if !a.sha.is_empty() && a.sha == b.sha && a.sha != EMPTY_SHA {
         return true;
     }
     if a.words.len() < 20 || b.words.len() < 20 || a.date != b.date || a.total != b.total {
@@ -224,6 +228,13 @@ mod tests {
             not_together: vec![],
             paper: Paper::new(id, text, &uwudocs_recognize::recognize(text)),
         }
+    }
+
+    #[test]
+    fn empty_files_are_no_copies() {
+        assert_eq!(crate::documents::sha256_hex(b""), EMPTY_SHA);
+        assert_eq!(duplicates(&[d("a", 1, "", EMPTY_SHA), d("b", 2, "", EMPTY_SHA)]), [None, None]);
+        assert_eq!(duplicates(&[d("a", 1, "", "x"), d("b", 2, "", "x")]), [None, Some("a".into())]);
     }
 
     #[test]

@@ -725,6 +725,10 @@ async fn folder_run(st: &AppState, s: &Arc<Session>, salt: &str, root: &Path) ->
             continue;
         }
         let Ok(bytes) = read_same(&f) else { continue };
+        // Still being written: a later run takes it. After a day it is broken, not unfinished.
+        if uwudocs_core::whole(&bytes) == Some(false) && now() - f.modified < 24 * 3600 {
+            continue;
+        }
         let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(v) = judge(st, &bytes, is_screenshot(&name)).await else {
             failed(st, s, &h).map_err(db)?;

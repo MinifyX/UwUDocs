@@ -112,12 +112,14 @@ fn a_lost_or_odd_agent_file_does_not_block_the_others() {
         source: Some("uwumail:\n".into()),
         ..head("Brief.txt")
     };
+    agent.send_to_inbox(&token, &key, &head("Leer.pdf"), b"").unwrap();
     agent.send_to_inbox(&token, &key, &odd, b"Hallo").unwrap();
 
     c.login("mini", PW).unwrap();
     let docs = wait_for(&c, 1);
     assert_eq!((docs[0].filename.as_str(), docs[0].content_type.as_str()), ("Brief.txt", "application/octet-stream"));
     assert_eq!(docs[0].source, None);
+    assert_eq!(docs.len(), 1, "the empty one is no document");
     assert_eq!(&**c.download(&docs[0].id).unwrap(), b"Hallo");
     assert_eq!(std::fs::read_dir(dir.path().join("inbox")).unwrap().count(), 0);
 }

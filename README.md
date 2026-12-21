@@ -121,5 +121,11 @@ uwudocs-agent pair agent.json https://docs.example.com <konto>   # einmal, fragt
 uwudocs-agent watch agent.json /pfad/zum/eingang
 ```
 
+Gesendet wird eine Datei erst, wenn sie fertig geschrieben ist: Sie muss 30 Sekunden ruhen, und bei
+PDF, JPEG, PNG und Office muss das Dateiende da sein. Fehlt es nach einer Stunde immer noch, gilt sie
+als beschädigt und geht so raus. Andere Typen müssen 5 Minuten ruhen. Leere Dateien werden nie
+gesendet und bleiben liegen. Ändert sich eine Datei nach dem Senden noch (24 Stunden lang, solange
+der Agent läuft), kommt sie noch einmal.
+
 Gesendete Dateien wandern nach `fertig/`, abgelehnte nach `fehler/`. Im Server-Image ist der Agent
 enthalten (Beispiel in `compose.yaml`). Der Agent läuft dort als uid 1000: vorher `mkdir -p agent && sudo chown 1000:1000 agent`.

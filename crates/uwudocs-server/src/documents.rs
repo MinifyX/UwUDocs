@@ -923,6 +923,9 @@ fn valid_id(id: &str) -> bool {
 /// `Content-Type`. `X-Created-At` (Unix seconds, optional) keeps the date of an import.
 pub async fn upload(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
+    if body.is_empty() {
+        return Err(ApiError::BadRequest("empty file"));
+    }
     let filename = headers
         .get("x-filename")
         .and_then(|v| v.to_str().ok())
