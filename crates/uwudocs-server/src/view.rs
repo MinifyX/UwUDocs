@@ -47,6 +47,11 @@ pub(crate) fn office_ext(m: &Meta) -> Option<&'static str> {
         .map(|(ext, _)| *ext)
 }
 
+/// What the viewer needs turned into a PDF first: an Office file by its extension, or "dicom".
+pub(crate) fn converts(st: &AppState, s: &Session, id: &str, m: &Meta) -> Option<&'static str> {
+    office_ext(m).or_else(|| crate::documents::is_dicom(st, s, id).then_some("dicom"))
+}
+
 /// Where an Office file's PDF is cached, encrypted like the blob next to it.
 pub(crate) fn pdf_cache(st: &AppState, id: &str) -> std::path::PathBuf {
     blob_path(st, &format!("{id}.pdf"))
@@ -67,7 +72,7 @@ async fn cached_pdf(s: &Arc<Session>, path: &std::path::Path, aad: &str) -> Opti
     Some(pdf.to_vec())
 }
 
-/// The Office file as PDF: from the cache, else converted now and cached.
+/// The Office file (or DICOM pictures, see `converts`) as PDF: from the cache, else converted now and cached.
 pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &str) -> Result<Vec<u8>, ApiError> {
     use std::sync::atomic::Ordering;
     // Its own associated data: the cached PDF can never pass for the document itself.
@@ -86,7 +91,11 @@ pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &
         return Ok(pdf);
     }
     let plain = plaintext(st, s, id).await?;
-    let pdf = st.extractor.office_pdf(&plain, ext).await.map_err(ApiError::Unprocessable)?;
+    let pdf = match ext {
+        "dicom" => st.extractor.dicom_pdf(&plain).await,
+        _ => st.extractor.office_pdf(&plain, ext).await,
+    }
+    .map_err(ApiError::Unprocessable)?;
     drop(plain);
     let (k, p) = (s.clone(), pdf.clone());
     let sealed = tokio::task::spawn_blocking(move || k.data_key.encrypt_chunked(aad.as_bytes(), &p)).await?;
@@ -101,7 +110,7 @@ pub(crate) async fn office_pdf(st: &AppState, s: &Arc<Session>, id: &str, ext: &
     Ok(pdf)
 }
 
-/// An Office file (see `OFFICE`) as PDF; 404 for anything else.
+/// An Office file (see `OFFICE`) or DICOM pictures as PDF; 404 for anything else.
 pub async fn pdf(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -109,7 +118,7 @@ pub async fn pdf(
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
     let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
-    let ext = office_ext(&m).ok_or(ApiError::NotFound)?;
+    let ext = converts(&st, &s, &id, &m).ok_or(ApiError::NotFound)?;
     let pdf = office_pdf(&st, &s, &id, ext).await?;
     Ok(([(header::CONTENT_TYPE, "application/pdf"), (header::CACHE_CONTROL, "no-store")], pdf))
 }

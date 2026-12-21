@@ -45,6 +45,8 @@ pub struct Extractor {
 
 /// Longest an Office conversion may take before LibreOffice is killed.
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longest a DICOM study may take: a thousand compressed slices on a small machine.
+const DICOM_TIMEOUT: Duration = Duration::from_secs(300);
 /// LibreOffice settings for converting: no macros, links never updated, formulas not computed on
 /// load, every web request through a proxy that does not exist.
 const OFFICE_PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -105,6 +107,14 @@ pub struct Looks {
     pub sharpness: f32,
 }
 
+/// A photo cut out of a scan.
+#[derive(Debug, Clone, Default)]
+pub struct Photo {
+    pub jpeg: Vec<u8>,
+    /// Surely an everyday photo, no medical picture (see `picture::everyday`).
+    pub everyday: bool,
+}
+
 /// One page as read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Page {
@@ -117,9 +127,9 @@ pub struct Page {
     #[serde(default)]
     pub words: u32,
     pub looks: Option<Looks>,
-    /// Photos lying on this page (cut out, upright, JPEG), found only where OCR read no words.
+    /// Photos lying on this page (cut out, upright), found only where OCR read no words.
     #[serde(skip)]
-    pub photos: Vec<Vec<u8>>,
+    pub photos: Vec<Photo>,
     /// Degrees it lay turned clockwise; the PDF has it upright now, a picture only in the viewer.
     pub turned: i64,
 }
@@ -371,13 +381,14 @@ impl Extractor {
         self.run(&self.pdftoppm, &args, pdf, MAX_PICTURE).await.filter(|b| crate::picture::pnm(b).is_some())
     }
 
-    /// The photos lying on page `n`, cut out and upright, as JPEGs.
-    pub async fn photos_of(&self, pdf: &[u8], n: u32) -> Vec<Vec<u8>> {
+    /// The photos lying on page `n`, cut out and upright.
+    pub async fn photos_of(&self, pdf: &[u8], n: u32) -> Vec<Photo> {
         let Some(ppm) = self.render_colour(pdf, n).await else { return Vec::new() };
         let Some(out) = self.run(&self.pdftool, &["picture", "photos"], &ppm, MAX_PICTURE).await else {
             return Vec::new();
         };
-        crate::picture::frames(&out).unwrap_or_default().into_iter().map(<[u8]>::to_vec).collect()
+        let parts = crate::picture::frames(&out).unwrap_or_default();
+        parts.as_chunks::<2>().0.iter().map(|[j, sure]| Photo { jpeg: j.to_vec(), everyday: *sure == b"1" }).collect()
     }
 
     /// The JPEG as a one-page PDF.
@@ -511,6 +522,33 @@ impl Extractor {
     /// Runs a program with `input` on stdin. `None` when it is missing, fails or takes too long.
     async fn run(&self, program: &str, args: &[&str], input: &[u8], limit: u64) -> Option<Vec<u8>> {
         let _turn = self.running.acquire().await.ok()?;
+        self.run_for(self.timeout, program, args, input, limit).await
+    }
+
+    /// What a DICOM file or a ZIP of them says about itself; `None` when there are no pictures in it.
+    pub async fn dicom_info(&self, input: &[u8]) -> Option<crate::health::Health> {
+        let _turn = self.converting.acquire().await.ok()?;
+        let out = self.run_for(DICOM_TIMEOUT, &self.pdftool, &["dicom", "info"], input, MAX_OUTPUT).await?;
+        serde_json::from_slice(&out).ok()
+    }
+
+    /// Its pictures as a PDF (see `dicom::pdf`).
+    pub async fn dicom_pdf(&self, input: &[u8]) -> Result<Vec<u8>, &'static str> {
+        const FAILED: &str = "Die Bilder lassen sich nicht umwandeln";
+        let _turn = self.converting.acquire().await.map_err(|_| FAILED)?;
+        let limit = crate::documents::MAX_UPLOAD as u64;
+        let pdf = self.run_for(DICOM_TIMEOUT, &self.pdftool, &["dicom", "pdf"], input, limit).await;
+        pdf.filter(|b| is_pdf(b)).ok_or(FAILED)
+    }
+
+    async fn run_for(
+        &self,
+        longest: Duration,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+        limit: u64,
+    ) -> Option<Vec<u8>> {
         // Why a program failed, without its output: the server must not leak what it reads. The
         // first line of its error output names the error (poppler, Tesseract), not the content.
         let name = format!("{} {}", program.rsplit('/').next().unwrap_or(program), args.first().unwrap_or(&""));
@@ -551,14 +589,14 @@ impl Extractor {
             let status = child.wait().await.map_err(|e| e.to_string())?;
             if status.success() { Ok(out) } else { Err(format!("{status}: {errors}")) }
         };
-        match tokio::time::timeout(self.timeout, work).await {
+        match tokio::time::timeout(longest, work).await {
             Ok(Ok(out)) => Some(out),
             Ok(Err(why)) => {
                 tracing::debug!("{name}: {why}");
                 None
             }
             Err(_) => {
-                tracing::warn!("{name}: took longer than {} s", self.timeout.as_secs());
+                tracing::warn!("{name}: took longer than {} s", longest.as_secs());
                 None
             }
         }

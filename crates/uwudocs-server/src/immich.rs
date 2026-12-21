@@ -1,12 +1,13 @@
 //! Photos found on scans go to the person's Immich: cut out and upright (see `picture`), into the
-//! album "Gescannte Fotos", with what their back said. The scan then goes to the bin. The Immich
-//! address and API key are sealed with the person's data key, like everything else of theirs.
+//! album "Gescannte Fotos", with what their back said. The scan then goes to the bin. By themselves
+//! only sure everyday photos go: medical pictures (CT, X-ray …) and all in doubt wait for the
+//! person's word (`Photos::cleared`). The Immich address and API key are sealed with the person's data key, like everything else of theirs.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +22,13 @@ pub const MAX_BODY: usize = 8 * 1024;
 const MAX_BACK_WORDS: u32 = 40;
 /// What photo paper prints on its back: not a note.
 const PAPER_BRANDS: &[&str] = &["kodak", "fuji", "agfa", "konica", "ilford", "cewe", "archive", "lustre", "glossy"];
+/// Words on a scan, its backs or in its file name that make its pictures medical.
+static MEDICAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)(^|[^\p{L}])(ct|mrt?|mri|pet|eeg|ekg|dicom|opg)([^\p{L}]|$)|r(ö|oe|o\u{308})ntgen|x-?ray|tomogra|ultras|sonogra|szintigra|mammogra|endoskop|endoscop|gastroskop|koloskop|radiolog|befund|patient|diagnos|klinik|krankenh|hospital|praxis|thorax|abdomen",
+    )
+    .expect("regex")
+});
 
 /// The photos of a scan that is nothing but photos.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -32,6 +40,10 @@ pub struct Photos {
     pub note: Option<String>,
     /// The year ("2009") or month ("2009-07") the backs name.
     pub date: Option<String>,
+    /// May go to Immich: surely everyday photos, or the person said so. Missing in scans from before
+    /// 0.6.1, which then wait too.
+    #[serde(default)]
+    pub cleared: bool,
     /// In Immich (the scan is in the bin then).
     pub done: bool,
     /// Why the last upload failed, for the person.
@@ -39,8 +51,8 @@ pub struct Photos {
 }
 
 /// `Some` when the read scan is only photos: pages with photos, blank pages, and written backs
-/// right after a photo page.
-pub fn photo_document(pages: &[Page]) -> Option<Photos> {
+/// right after a photo page. `cleared` only when nothing hints at a medical picture.
+pub fn photo_document(pages: &[Page], filename: &str) -> Option<Photos> {
     let (mut found, mut backs, mut after_photo) = (Photos::default(), Vec::new(), false);
     for (i, p) in pages.iter().enumerate() {
         if !p.photos.is_empty() {
@@ -60,6 +72,8 @@ pub fn photo_document(pages: &[Page]) -> Option<Photos> {
         return None;
     }
     (found.note, found.date) = note_of(&backs);
+    found.cleared = pages.iter().all(|p| p.photos.iter().all(|f| f.everyday) && !MEDICAL.is_match(&p.text))
+        && !MEDICAL.is_match(filename);
     Some(found)
 }
 
@@ -301,7 +315,19 @@ pub async fn retry(State(st): State<AppState>, headers: HeaderMap) -> Result<Jso
     Ok(Json(json!({})))
 }
 
-/// Sends every waiting photo scan of the owner to Immich, one after the other, in the background.
+/// The person sends a scan that waits for their word.
+pub async fn send_anyway(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    crate::documents::clear_photos(&st, &s, &id)?;
+    start(&st, &s);
+    Ok(Json(json!({})))
+}
+
+/// Sends every cleared photo scan of the owner to Immich, one after the other, in the background.
 pub fn start(st: &AppState, s: &Arc<Session>) {
     let key = ("immich", s.user_id);
     if !crate::documents::start_job(st, key) {
@@ -349,11 +375,11 @@ async fn send(
     cfg: &mut Settings,
 ) -> Result<(), String> {
     let pdf = crate::documents::plaintext(st, s, id).await.map_err(|_| "Scan nicht lesbar.".to_owned())?;
-    let mut jpegs = Vec::new();
+    let mut found = Vec::new();
     for &n in &photos.pages {
-        jpegs.extend(st.extractor.photos_of(&pdf, n).await);
+        found.extend(st.extractor.photos_of(&pdf, n).await);
     }
-    if jpegs.is_empty() {
+    if found.is_empty() {
         return Err("Auf dem Scan sind keine Fotos mehr zu finden.".into());
     }
     let taken = photos.date.as_deref().map_or_else(|| iso(created_at), date_time);
@@ -361,8 +387,8 @@ async fn send(
     let (client, known, stem) = (Client::new(cfg), cfg.album.clone(), format!("scan-{}", &id[..8.min(id.len())]));
     let album = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let mut ids = Vec::new();
-        for (k, jpeg) in jpegs.iter().enumerate() {
-            let asset = client.upload(&format!("{stem}-{}.jpg", k + 1), jpeg, &taken)?;
+        for (k, photo) in found.iter().enumerate() {
+            let asset = client.upload(&format!("{stem}-{}.jpg", k + 1), &photo.jpeg, &taken)?;
             if note.is_some() || dated {
                 let mut change = json!({ "dateTimeOriginal": taken });
                 if let Some(n) = &note {
@@ -385,9 +411,16 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::Photo;
 
     fn page(text: &str, words: u32, photos: usize) -> Page {
-        Page { text: text.into(), ocr: true, words, photos: vec![vec![1]; photos], ..Page::default() }
+        Page {
+            text: text.into(),
+            ocr: true,
+            words,
+            photos: vec![Photo { jpeg: vec![1], everyday: true }; photos],
+            ..Page::default()
+        }
     }
 
     #[test]
@@ -398,16 +431,36 @@ mod tests {
             page("", 0, 0),
             page("~", 1, 1),
         ];
-        let p = photo_document(&pages).unwrap();
+        let p = photo_document(&pages, "scan.pdf").unwrap();
+        assert!(p.cleared);
         assert_eq!((p.pages, p.count), (vec![1, 4], 3));
         assert_eq!(p.note.as_deref(), Some("Sommer 07/2009 · Gardasee"));
         assert_eq!(p.date.as_deref(), Some("2009-07"));
         // A letter after the photos, or a flyer with a picture: a document.
         let letter = "Sehr geehrte Damen und Herren ".repeat(20);
-        assert!(photo_document(&[page("", 0, 1), page("x", 0, 0), page(&letter, 120, 0)]).is_none());
-        assert!(photo_document(&[page("", 0, 0)]).is_none());
+        assert!(photo_document(&[page("", 0, 1), page("x", 0, 0), page(&letter, 120, 0)], "").is_none());
+        assert!(photo_document(&[page("", 0, 0)], "").is_none());
         assert_eq!(note_of(&["Opa, 1987"]).1.as_deref(), Some("1987"));
         assert_eq!(note_of(&["Fujicolor"]), (None, None));
+    }
+
+    #[test]
+    fn medical_pictures_wait_for_the_person() {
+        let cleared = |pages: &[Page], name: &str| photo_document(pages, name).unwrap().cleared;
+        let family = page("", 0, 2);
+        assert!(cleared(std::slice::from_ref(&family), "Urlaub 2009.pdf"));
+        // One picture in doubt holds back the whole scan.
+        let mut ct = page("", 0, 1);
+        ct.photos[0].everyday = false;
+        assert!(!cleared(&[family.clone(), ct], "scan.pdf"));
+        for name in ["CT_Kopf.pdf", "mrt-knie.pdf", "Röntgen Hand.pdf", "Ro\u{308}ntgen.pdf", "Ultraschall.pdf"] {
+            assert!(!cleared(std::slice::from_ref(&family), name), "{name}");
+        }
+        assert!(cleared(std::slice::from_ref(&family), "Architektur Octavia.pdf"));
+        assert!(!cleared(&[family, page("Klinik Beispiel, Thorax", 3, 0)], "scan.pdf"));
+        // Waiting since before this rule: not cleared.
+        let old = r#"{"pages":[1],"count":1,"note":null,"date":null,"done":false,"error":null}"#;
+        assert!(!serde_json::from_str::<Photos>(old).unwrap().cleared);
     }
 
     #[test]

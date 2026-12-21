@@ -71,6 +71,8 @@ export interface Doc {
   /** Put together from two documents. */
   merged: boolean;
   trashed_at: number | null;
+  /** CT, MRI or X-ray pictures (DICOM), shown as the PDF the server makes of them. */
+  dicom?: boolean;
   /** A scan of photos only, on its way to Immich. */
   photos?: Photos | null;
   /** Pages changed on their own (the original lies in the bin): of them made readable, and with scanner streaks wiped out. */
@@ -99,6 +101,8 @@ export interface Photos {
   date: string | null;
   done: boolean;
   error: string | null;
+  /** Not surely everyday photos (maybe a CT or X-ray): stays here until the person sends it. */
+  ask?: boolean;
 }
 
 export interface Area {
@@ -281,6 +285,8 @@ export const saveImmich = (url: string, key: string) =>
   json<{ ok: boolean; error?: string }>("PUT", "/api/immich", { url, key });
 export const removeImmich = () => json("DELETE", "/api/immich");
 export const retryImmich = () => json("POST", "/api/immich/retry");
+/** Sends a photo scan that waits for the person (`photos.ask`). */
+export const sendToImmich = (id: string) => json("POST", `/api/documents/${id}/immich`);
 
 export interface Vehicle {
   id: string;

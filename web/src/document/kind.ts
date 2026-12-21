@@ -22,7 +22,8 @@ const OFFICE_TYPES = [
 const ext = (name: string) => name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? "";
 
 /** How the viewer shows a document, from its type and, failing that, its file name. */
-export function viewKind(d: { content_type: string; filename: string }): ViewKind {
+export function viewKind(d: { content_type: string; filename: string; dicom?: boolean }): ViewKind {
+  if (d.dicom) return "office";
   const type = d.content_type.toLowerCase().split(";")[0]!.trim();
   const e = ext(d.filename);
   if (type === "application/pdf" || e === "pdf") return "pdf";

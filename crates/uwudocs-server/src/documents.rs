@@ -103,6 +103,9 @@ pub(crate) struct Extracted {
     /// A paper to keep safe (see `uwudocs_recognize::important`); the person's choice wins.
     #[serde(default)]
     important: bool,
+    /// A medical data file: "dicom", "cda" or "fhir" (see `health`). It names its own fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     important_by_hand: Option<bool>,
 }
@@ -226,6 +229,40 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     };
     let Some(meta) = meta_of(st, s, id) else { return give_up(st, id) };
     let mail = is_mail_meta(&meta);
+    let health = if crate::dicom::maybe(&plain) {
+        st.extractor.dicom_info(&plain).await
+    } else {
+        let plain = plain.clone();
+        tokio::task::spawn_blocking(move || crate::health::read(&plain)).await.ok().flatten()
+    };
+    if let Some(h) = health {
+        let old = old.unwrap_or_default();
+        let sha256 = sha256_hex(&plain);
+        drop(plain);
+        // Now, not at the first look: a large CT takes a while. Failing here, the viewer tries again.
+        if h.format == "dicom"
+            && let Err(e) = crate::view::office_pdf(st, s, id, "dicom").await
+        {
+            tracing::warn!("document {id}: DICOM pictures not converted: {e:?}");
+        }
+        let fields = Fields {
+            kind: Some(uwudocs_recognize::Kind::MedicalReport),
+            title: Some(h.title),
+            sender: h.sender,
+            date: h.date,
+            ..Fields::default()
+        };
+        let ex = Extracted {
+            text: truncate(h.text, MAX_TEXT),
+            fields: if old.edited { old.fields.clone() } else { fields },
+            version: uwudocs_recognize::VERSION,
+            pages: h.pages,
+            sha256,
+            health: Some(h.format),
+            ..old
+        };
+        return save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+    }
     // No waiting inside the deadline (as many slots as extractor programs), so too slow stays too
     // slow: unreadable, instead of holding back the owner's newer documents in every later run.
     let read = if mail {
@@ -262,12 +299,12 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     };
     let old = old.unwrap_or_default();
     let pdf = crate::extract::is_pdf(&file);
-    // Photos on the scanner: they go to Immich, the scan to the bin.
+    // Photos on the scanner: they go to Immich (in doubt only once the person says so), the scan to the bin.
     if pdf
         && !old.edited
         && !old.not_photo
         && old.photos.is_none()
-        && let Some(photos) = crate::immich::photo_document(&read.pages)
+        && let Some(photos) = crate::immich::photo_document(&read.pages, &meta.filename)
     {
         let title = if photos.count == 1 { "Foto".to_owned() } else { format!("{} Fotos", photos.count) };
         let ex = Extracted {
@@ -563,14 +600,14 @@ pub fn refresh_fields(st: &AppState, s: &Arc<Session>) {
             }
             // Fields corrected by hand stay; whether it is an important paper is read anyway.
             let important = uwudocs_recognize::important(&ex.text);
-            let fields = if ex.edited {
+            let fields = if ex.edited || ex.health.is_some() {
                 ex.fields.clone()
             } else {
                 uwudocs_recognize::recognize(&truncate(ex.text.clone(), RECOGNIZE_CHARS))
             };
             // Older piles get the question too (only new scans are split without asking).
             let pages: Vec<&str> = ex.text.split(crate::extract::PAGE_BREAK).collect();
-            let (split_at, split_why) = if ex.edited {
+            let (split_at, split_why) = if ex.edited || ex.health.is_some() {
                 (ex.split_at.clone(), ex.split_why.clone())
             } else if ex.not_split || pages.len() < 2 || meta_of(&st, &s, &id).is_none_or(|m| !m.merged_from.is_empty())
             {
@@ -1013,6 +1050,7 @@ fn summary(
         "merged": !m.merged_from.is_empty(),
         "photos": e.and_then(|e| e.photos.as_ref()).map(|p| json!({
             "count": p.count, "note": p.note, "date": p.date, "done": p.done, "error": p.error,
+            "ask": !p.cleared && !p.done,
         })),
         // Every page changed; of them the ones made lighter and the ones without streaks now.
         "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or_else(Vec::new, |e| {
@@ -1024,6 +1062,7 @@ fn summary(
         "lightened": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
         "streaks": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.streak_pages[..]),
         "trashed_at": trashed_at,
+        "dicom": e.is_some_and(|e| e.health.as_deref() == Some("dicom")),
         "important": e.is_some_and(|e| e.important_by_hand.unwrap_or(e.important)),
     });
     Ok((v, ex))
@@ -1126,6 +1165,11 @@ pub async fn download(
         ],
         std::mem::take(&mut *plain),
     ))
+}
+
+/// Whether the document holds DICOM pictures.
+pub(crate) fn is_dicom(st: &AppState, s: &Session, id: &str) -> bool {
+    matches!(owned_extracted(st, s, id), Ok((_, Some(ex))) if ex.health.as_deref() == Some("dicom"))
 }
 
 fn owned_extracted(st: &AppState, s: &Session, id: &str) -> Result<(String, Option<Extracted>), ApiError> {
@@ -1560,7 +1604,7 @@ async fn undo_enhance(
     Ok(Json(json!({ "restored": [id] })))
 }
 
-/// The owner's photo scans not yet in Immich: id, when filed, and their photos.
+/// The owner's photo scans that may go to Immich and are not there yet: id, when filed, and their photos.
 pub(crate) fn waiting_photos(
     st: &AppState,
     s: &Session,
@@ -1576,12 +1620,29 @@ pub(crate) fn waiting_photos(
     for (id, at) in ids {
         if let (_, Some(ex)) = owned_extracted(st, s, &id)?
             && let Some(p) = ex.photos
+            && p.cleared
             && !p.done
         {
             out.push((id, at, p));
         }
     }
     Ok(out)
+}
+
+/// The person said that these photos may go to Immich.
+pub(crate) fn clear_photos(st: &AppState, s: &Session, id: &str) -> Result<(), ApiError> {
+    let (_, ex) = owned_extracted(st, s, id)?;
+    let Some((mut ex, mut photos)) = ex.and_then(|mut e| e.photos.take().map(|p| (e, p))) else {
+        return Err(ApiError::Conflict("no photo scan"));
+    };
+    photos.cleared = true;
+    ex.photos = Some(photos);
+    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
+    st.db
+        .lock()
+        .expect("db lock")
+        .execute("UPDATE documents SET extracted = ?1 WHERE id = ?2", rusqlite::params![sealed, id])?;
+    Ok(())
 }
 
 /// Stores how sending went; once in Immich, the scan goes to the bin.
@@ -1836,7 +1897,7 @@ pub async fn page_picture(
 ) -> Result<impl IntoResponse, ApiError> {
     let s = st.session(&headers)?;
     let m = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
-    let pdf = match crate::view::office_ext(&m) {
+    let pdf = match crate::view::converts(&st, &s, &id, &m) {
         Some(ext) => crate::view::office_pdf(&st, &s, &id, ext).await?,
         None => plaintext(&st, &s, &id).await?,
     };

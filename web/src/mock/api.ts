@@ -78,6 +78,7 @@ const docs: (Doc & { text: string })[] = [
   doc("Lohnabrechnung November", { kind: "payslip", sender: "Beispiel GmbH", total_cents: 241390 }, { areas: ["firma"], age: 12 }),
   doc("Beitragsrechnung Kfz 2027", { kind: "insurance", sender: "Versicherung Beispiel AG", total_cents: 41200, due: iso(15), plate: "AB-CD 123", vin: VIN }, { age: 14 }),
   doc("4 gescannte Fotos", { kind: "other", title: null }, { age: 0, filename: "scan-fotos.pdf", pages: 1, photos: { count: 4, note: "Urlaub", date: "2009", done: true, error: null } }),
+  doc("Foto", { kind: "other", title: null }, { age: 0, filename: "scan-0815.pdf", pages: 1, photos: { count: 1, note: null, date: null, done: false, error: null, ask: true } }),
   doc("Mobilfunk-Rechnung und Bußgeld", { sender: "Telefonanbieter Beispiel", total_cents: 3999 }, {
     age: 0,
     pages: 5,
@@ -183,6 +184,7 @@ export const dismiss = (i: string, what: "quality" | "duplicate" | "merge" | "ph
   if (what === "duplicate") d.duplicate_of = null;
   if (what === "merge") d.merge_with = null;
   if (what === "split") d.split_at = [];
+  if (what === "photo") d.photos = null;
   return wait({});
 };
 export async function merge(i: string, withId?: string) {
@@ -262,6 +264,11 @@ export const removeImmich = async () => {
   immichState = { ...immichState, connected: false };
 };
 export const retryImmich = async () => undefined;
+export const sendToImmich = (i: string) => {
+  const d = find(i);
+  if (d.photos) d.photos = { ...d.photos, ask: false, done: true };
+  return wait({});
+};
 export const vehicles = () => wait(cars);
 export const saveVehicles = async (v: Vehicle[]) => {
   cars = v;

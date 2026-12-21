@@ -47,7 +47,7 @@ fn tesseract(bin: &std::path::Path) -> String {
     path.to_str().unwrap().to_owned()
 }
 
-fn setup(folders: &str) -> T {
+pub(crate) fn setup(folders: &str) -> T {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::open(&dir.path().join("data")).unwrap();
     st.kdf = KdfParams::INSECURE_FAST;
@@ -64,7 +64,7 @@ fn setup(folders: &str) -> T {
     T { code: st.setup_code.clone(), app: app(st), data: dir.path().join("data"), _dir: dir }
 }
 
-async fn login(t: &T) -> String {
+pub(crate) async fn login(t: &T) -> String {
     post_json(t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
     let (_, r) = post_json(t, "/api/login", json!({"name": "mini", "password": PW})).await;
     r["token"].as_str().unwrap().to_owned()
@@ -131,6 +131,8 @@ fn immich(assets: Vec<(&'static str, &'static str, Vec<u8>)>, broken: &'static [
                 ("GET", "/api/server/version", _) => (200, br#"{"major":1,"minor":130,"patch":0}"#.to_vec()),
                 ("GET", "/api/albums", _) => (200, b"[]".to_vec()),
                 ("POST", "/api/albums", _) => (200, br#"{"id":"album"}"#.to_vec()),
+                ("POST", "/api/assets", _) => (201, br#"{"id":"new"}"#.to_vec()),
+                ("PUT", _, _) => (200, b"[]".to_vec()),
                 ("POST", "/api/search/smart", _) => found(assets.iter().map(item).collect()),
                 ("POST", "/api/search/metadata", _) => {
                     let q = serde_json::from_str::<Value>(&body).unwrap()["originalFileName"]
@@ -162,7 +164,7 @@ fn deletes(log: &Log) -> Vec<String> {
     log.lock().unwrap().iter().filter(|l| l.starts_with("DELETE")).cloned().collect()
 }
 
-async fn documents(t: &T, token: &str) -> Vec<Value> {
+pub(crate) async fn documents(t: &T, token: &str) -> Vec<Value> {
     serde_json::from_slice::<Value>(&get(t, token, "/api/documents").await.1).unwrap()["documents"]
         .as_array()
         .unwrap()
@@ -325,4 +327,61 @@ async fn folder_pictures_are_taken_into_recycle_or_suggested() {
     assert_eq!(documents(&t, &token).await.len(), 2);
     let (_, b) = get(&t, &token, "/api/imports/suggestions").await;
     assert_eq!(b, b"[]");
+}
+
+/// A scan that is only a CT slice: it stays, also with Immich connected, until the person sends it.
+#[tokio::test]
+async fn medical_pictures_go_to_immich_only_on_request() {
+    let t = setup("");
+    let bin = t._dir.path().join("bin");
+    // One white page with a gray picture on it; no second page.
+    let mut ppm = b"P6\n600 840\n255\n".to_vec();
+    for i in 0..600 * 840 {
+        let (x, y) = (i % 600, i / 600);
+        let gray = if (400..700).contains(&y) && (150..450).contains(&x) { 40 + (x * y % 90) as u8 } else { 250 };
+        ppm.extend([gray; 3]);
+    }
+    std::fs::write(bin.join("page.ppm"), ppm).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in *'-f 1 '*) cat {}/page.ppm;; *) exit 1;; esac\n",
+        bin.display()
+    );
+    std::fs::write(bin.join("pdftoppm"), script).unwrap();
+    let token = login(&t).await;
+    let (url, log) = immich(Vec::new(), &[]);
+    assert_eq!(put_json(&t, "/api/immich", &token, json!({"url": url, "key": "k"})).await, StatusCode::OK);
+    let req = authed("POST", "/api/documents", &token)
+        .header("content-type", "application/pdf")
+        .header("x-filename", "scan.pdf")
+        .body(Body::from("%PDF-1.4 scan"))
+        .unwrap();
+    assert!(call(&t, req).await.0.is_success());
+    let mut docs = Vec::new();
+    for _ in 0..1500 {
+        docs = documents(&t, &token).await;
+        if docs.iter().all(|d| d["status"] != "pending") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (docs[0]["photos"]["count"].as_u64(), docs[0]["photos"]["ask"].as_bool()),
+        (Some(1), Some(true)),
+        "{docs:?}"
+    );
+    let uploads = || log.lock().unwrap().iter().filter(|l| l.starts_with("POST /api/assets")).count();
+    // "Try again" does not send it either.
+    assert_eq!(post(&t, &token, "/api/immich/retry").await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(uploads(), 0);
+    let id = docs[0]["id"].as_str().unwrap();
+    assert_eq!(post(&t, &token, &format!("/api/documents/{id}/immich")).await.0, StatusCode::OK);
+    for _ in 0..1500 {
+        if documents(&t, &token).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(uploads(), 1);
+    assert!(documents(&t, &token).await.is_empty(), "the scan is in the bin");
 }
