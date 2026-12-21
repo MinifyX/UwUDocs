@@ -277,32 +277,56 @@ pub async fn login(
     Json(c): Json<Credentials>,
 ) -> Result<Json<Value>, ApiError> {
     let name = c.name.trim().to_owned();
-    check_lengths(&name, &c.password)?;
+    let (id, key) = unlock(&st, &headers, &name, c.password).await?.ok_or(ApiError::Unauthorized)?;
+    Ok(Json(json!({ "token": start_session(&st, id, key)? })))
+}
+
+/// Whether this is the password of a logged-in person, asked again before something far-reaching.
+pub(crate) async fn confirm(
+    st: &AppState,
+    headers: &HeaderMap,
+    user_id: i64,
+    password: String,
+) -> Result<bool, ApiError> {
+    let name: String =
+        st.db.lock().expect("db lock").query_row("SELECT name FROM users WHERE id = ?1", [user_id], |r| r.get(0))?;
+    Ok(unlock(st, headers, &name, password).await?.is_some())
+}
+
+/// The account and data key behind name and password; None when they do not match. Wrong ones count
+/// towards the lock.
+async fn unlock(
+    st: &AppState,
+    headers: &HeaderMap,
+    name: &str,
+    password: String,
+) -> Result<Option<(i64, Key)>, ApiError> {
+    check_lengths(name, &password)?;
     let _slot = tokio::time::timeout(KDF_WAIT, st.kdf_slots.acquire()).await.map_err(|_| ApiError::Busy)??;
     // Unknown names count too, so the lock does not reveal which names exist.
-    let keys = attempt_keys(&headers, &name);
+    let keys = attempt_keys(headers, name);
     for (key, free) in &keys {
-        reserve_attempt(&st, key, *free)?;
+        reserve_attempt(st, key, *free)?;
     }
-    let found = wrapped_key(&st, &name)?;
+    let found = wrapped_key(st, name)?;
     let kdf = st.kdf;
     let unlocked = tokio::task::spawn_blocking(move || match found {
-        Some((id, w)) => w.unwrap(c.password.as_bytes()).ok().map(|k| (id, k)),
+        Some((id, w)) => w.unwrap(password.as_bytes()).ok().map(|k| (id, k)),
         None => {
             // Same work for unknown names, so response time does not tell which names exist.
             let dummy = PasswordWrapped { kdf, salt: [0; 16], sealed: vec![0; 72] };
-            let _ = dummy.unwrap(c.password.as_bytes());
+            let _ = dummy.unwrap(password.as_bytes());
             None
         }
     })
     .await?;
-    let (id, key) = unlocked.ok_or(ApiError::Unauthorized)?;
-    let mut failures = st.login_failures.lock().expect("failures lock");
-    for (k, _) in &keys {
-        failures.remove(k);
+    if unlocked.is_some() {
+        let mut failures = st.login_failures.lock().expect("failures lock");
+        for (k, _) in &keys {
+            failures.remove(k);
+        }
     }
-    drop(failures);
-    Ok(Json(json!({ "token": start_session(&st, id, key)? })))
+    Ok(unlocked)
 }
 
 pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {

@@ -29,6 +29,25 @@ sperren alle aus. Ein ungültiger Wert verhindert den Start.
 Steht vor Caddy noch ein Proxy (z. B. Cloudflare), setzt `header_up X-Forwarded-For {client_ip}` im
 `reverse_proxy`-Block die echte Adresse, die Caddy selbst ermittelt hat.
 
+## Updates
+
+Links unten unter „Version“ steht, ob es etwas Neues gibt. Damit der Admin es dort auch installieren kann,
+einmal auf dem Server (Docker Compose und systemd) den Helfer einrichten; UwUDocs zeigt den passenden Befehl:
+
+```sh
+docker run --rm --entrypoint cat ghcr.io/minifyx/uwudocs-server:latest /usr/local/share/uwudocs-host.sh | sudo bash -s install
+```
+
+Er trägt `/var/lib/uwudocs-host/bridge` als `/host` in eine `compose.override.yaml` ein (gibt es schon eine,
+nennt er die Zeile) und startet UwUDocs einmal neu. Der Container bekommt weder Root-Rechte noch den
+Docker-Socket: Er legt dort nur einen Auftrag ab, und der Helfer versteht nur „hol die neueste offizielle
+Version“. Vor jedem Update sichert er die Datenbank und geht zur alten Version zurück, wenn die neue nicht
+hochkommt.
+
+- Nachsehen oder entfernen: `sudo /usr/local/lib/uwudocs-host/helper check` bzw. `remove`.
+- Der Server fragt höchstens einmal am Tag bei GitHub nach; `UWUDOCS_UPDATE_CHECK=0` schaltet das ab.
+- Ohne Helfer: `docker compose pull && docker compose up -d`.
+
 ## Sicherheit und Backup
 
 Alles liegt verschlüsselt im Datenverzeichnis, mit einem Datenschlüssel je Konto. Den Schlüssel

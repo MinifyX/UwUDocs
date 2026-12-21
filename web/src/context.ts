@@ -5,6 +5,8 @@ import type * as api from "./api";
 export interface Workspace {
   areas: api.Area[];
   immich: api.Immich | null;
+  /** The version and newer ones; `null` for everybody but the admin. */
+  updates: api.Updates | null;
   /** UwUMail and scanners that can hand in files; null while loading. */
   intake: number | null;
   /** A document from the full list, by id. */

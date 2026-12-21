@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import type * as api from "../api";
 import { useWorkspace } from "../context";
 import { KIND_DOT, KINDS } from "../model";
+import { hasUpdate } from "../dialogs/UpdateDialog";
 import type { View } from "../Workspace";
 
 export interface Counts {
@@ -70,7 +71,7 @@ export function Sidebar({
   upload: Upload;
   /** Documents dropped on an area. */
   onAssign: (area: string, ids: string[]) => void;
-  onLink: (what: "pair" | "revoke" | "immich") => void;
+  onLink: (what: "pair" | "revoke" | "immich" | "update") => void;
   onLogout: () => void;
   className?: string;
 }) {
@@ -165,6 +166,12 @@ export function Sidebar({
           {w.intake ? `UwUMail/Scanner · ${w.intake === 1 ? "1 verbunden" : `${w.intake} verbunden`}` : "UwUMail oder Scanner verbinden"}
         </Link>
         <Link onClick={() => onLink("revoke")}>Verbindungen trennen</Link>
+        {w.updates && (
+          <Link dot={hasUpdate(w.updates) ? "bg-warning" : undefined} onClick={() => onLink("update")}>
+            Version {w.updates.version}
+            {hasUpdate(w.updates) && " · Update verfügbar"}
+          </Link>
+        )}
         <Link onClick={onLogout}>Abmelden</Link>
       </section>
     </nav>

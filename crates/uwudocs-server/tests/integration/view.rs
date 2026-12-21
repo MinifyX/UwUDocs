@@ -100,14 +100,14 @@ async fn a_mail_comes_apart_with_inline_pictures_and_attachments() {
     let pdf = upload(&t, &token, "scan.pdf", "application/pdf", b"%PDF-1.4 x").await;
     assert_eq!(get(&t, &token, &format!("/api/documents/{pdf}/mail")).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(&t, &token, &format!("/api/documents/{pdf}/mail/0")).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(get(&t, &token, &format!("/api/documents/{id}/pdf")).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn office_files_are_converted_once_cached_encrypted_and_erased_with_the_document() {
     let (t, calls) = setup(None);
     let token = login(&t).await;
-    let id = upload(&t, &token, "Brief.docx", "application/octet-stream", b"PK fake docx").await;
+    let id = upload(&t, &token, "Brief.docx", "application/octet-stream", b"PK\x03\x04 fake docx").await;
+    read(&t, &token, &id).await;
     let runs = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
 
     for _ in 0..2 {
@@ -119,12 +119,6 @@ async fn office_files_are_converted_once_cached_encrypted_and_erased_with_the_do
     let cache = t.data.join("blobs").join(format!("{id}.pdf"));
     assert!(!std::fs::read(&cache).unwrap().windows(4).any(|w| w == b"%PDF"), "cache is encrypted");
 
-    // By type alone, too; PDFs themselves are not converted.
-    let ods = upload(&t, &token, "tabelle", "application/vnd.oasis.opendocument.spreadsheet", b"PK fake").await;
-    assert_eq!(get(&t, &token, &format!("/api/documents/{ods}/pdf")).await.0, StatusCode::OK);
-    let pdf = upload(&t, &token, "scan.pdf", "application/pdf", b"%PDF-1.4 x").await;
-    assert_eq!(get(&t, &token, &format!("/api/documents/{pdf}/pdf")).await.0, StatusCode::NOT_FOUND);
-
     let del = |path: String| call(&t, authed("DELETE", &path, &token).body(Body::empty()).unwrap());
     assert_eq!(del(format!("/api/documents/{id}")).await.0, StatusCode::OK);
     assert!(cache.exists(), "the bin keeps it");
@@ -132,12 +126,60 @@ async fn office_files_are_converted_once_cached_encrypted_and_erased_with_the_do
     assert!(!cache.exists(), "deleted for good with the document");
 }
 
+/// How many pages the PDF made of a document has.
+async fn pages(t: &T, token: &str, id: &str) -> usize {
+    let (s, b) = get(t, token, &format!("/api/documents/{id}/pdf")).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    lopdf::Document::load_mem(&b).expect("a PDF").get_pages().len()
+}
+
+/// Waits until the server has read the document.
+async fn read(t: &T, token: &str, id: &str) {
+    for _ in 0..200 {
+        let (_, b) = get(t, token, &format!("/api/documents/{id}/details")).await;
+        if serde_json::from_slice::<Value>(&b).unwrap()["status"] != "pending" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("still pending");
+}
+
+/// The promise of the viewer: whatever was filed, there is something to look at, even with every
+/// helper program missing.
 #[tokio::test]
-async fn without_libreoffice_office_files_say_so() {
+async fn every_document_can_be_shown_even_without_any_program() {
     let (t, _) = setup(Some("/nonexistent/soffice"));
     let token = login(&t).await;
-    let id = upload(&t, &token, "Brief.odt", "application/vnd.oasis.opendocument.text", b"PK fake").await;
-    let (s, b) = get(&t, &token, &format!("/api/documents/{id}/pdf")).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["error"], "Umwandlung nicht verfügbar");
+    for (name, ty, body) in [
+        ("Brief.odt", "application/vnd.oasis.opendocument.text", &b"PK\x03\x04 kaputt"[..]),
+        ("scan.pdf", "application/pdf", b"%PDF-1.4 abgeschnitten"),
+        ("scan.pdf", "application/pdf", b"\xFF\xD8\xFF\xE0 ein Foto, keine PDF"),
+        ("leer.pdf", "application/pdf", b" "),
+        ("foto.heic", "image/heic", b"\0\0\0\x18ftypheic kaputt"),
+        ("tabelle.csv", "text/csv", b"a;b\n1;2\n"),
+        ("mail.eml", "message/rfc822", MAIL.as_bytes()),
+        ("unbekannt", "application/octet-stream", b"\x7fELF\0\0\0\x01\x02\x03\x04\x05"),
+        ("notiz.txt", "text/plain", b"Gr\xfc\xdfe"),
+    ] {
+        let id = upload(&t, &token, name, ty, body).await;
+        assert!(pages(&t, &token, &id).await >= 1, "{name}");
+        read(&t, &token, &id).await;
+        assert!(pages(&t, &token, &id).await >= 1, "{name}, after reading");
+        let (s, b) = get(&t, &token, &format!("/api/documents/{id}/quality")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["size"], body.len(), "{name}");
+    }
+    assert_eq!(get(&t, &token, "/api/documents/gibtsnicht/pdf").await.0, StatusCode::NOT_FOUND);
+}
+
+/// A page made without LibreOffice is only for now: with it back, the real one comes.
+#[tokio::test]
+async fn a_stopgap_is_not_kept() {
+    let (t, _) = setup(Some("/nonexistent/soffice"));
+    let token = login(&t).await;
+    let id = upload(&t, &token, "Brief.docx", "application/octet-stream", b"PK\x03\x04 fake").await;
+    read(&t, &token, &id).await;
+    pages(&t, &token, &id).await;
+    assert!(!t.data.join("blobs").join(format!("{id}.pdf")).exists());
 }

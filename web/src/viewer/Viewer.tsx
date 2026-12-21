@@ -1,13 +1,13 @@
-import { Button, ICONS, IconButton, Spinner } from "@uwusuite/design";
+import { Button, IconButton, Spinner } from "@uwusuite/design";
 import { MoveHorizontal, RotateCw, Scan } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as api from "../api";
-import { showsImage, viewKind } from "../document/kind";
-import { TextPage } from "../document/TextPage";
+import { decodeText, viewKind, type ViewKind } from "../document/kind";
+import { range } from "../document/pages";
 import { message, saveBlob, toasts } from "../ui";
 import { EndTools, HelpDialog, Toolbar, WIDE, ZoomTools, clampZoom, step, useFullscreen, usePrefs, useSize, useZoomGestures, zoomOf, type Frame } from "./common";
 import { MailView } from "./MailView";
-import { PdfPage, PdfView, usePdf } from "./PdfView";
+import { PdfPage, PdfView, ServerPages, usePdf } from "./PdfView";
 import "./viewer.css";
 
 export interface ViewerProps {
@@ -44,27 +44,45 @@ function useBytes(load: (() => Promise<Uint8Array>) | null, key: string) {
   return state?.key === key ? state : null;
 }
 
+/** The ways to show a document, best first: as what it is, as the PDF the server makes of it (which it can of
+ * every file), as the server's pictures of the pages (where the browser cannot draw PDFs). */
+type Way = ViewKind | "pictures";
+const waysOf = (kind: ViewKind): Way[] => (kind === "office" ? ["office", "pictures"] : [kind, "office", "pictures"]);
+
+/** Which way is on; `next` after one failed, `again` starts over. */
+function useWay(doc: api.Doc) {
+  const key = `${doc.id}:${doc.enhanced?.join() ?? ""}`;
+  const [state, setState] = useState({ key, failed: 0, round: 0 });
+  const now = state.key === key ? state : { key, failed: 0, round: 0 };
+  const ways = waysOf(viewKind(doc));
+  const way = ways[Math.min(now.failed, ways.length - 1)]!;
+  const { failed, round } = now;
+  const next = useCallback(() => setState({ key, failed: failed + 1, round }), [key, failed, round]);
+  const again = useCallback(() => setState({ key, failed: 0, round: round + 1 }), [key, round]);
+  return { way, key: `${key}:${way}:${round}`, next, again };
+}
+
 /**
- * The document viewer: PDFs and office files (as the PDF the server makes of them) page by page,
- * pictures, mails, plain text; anything else as the text read from it. One frame and toolbar for all.
+ * The document viewer: PDFs page by page, pictures, mails, plain text; anything else as the PDF the
+ * server makes of it. What cannot be shown one way is shown the next (see `Way`).
  */
 export default function Viewer({ doc, file, page, query, onExpand, className = "" }: ViewerProps) {
-  const kind = viewKind(doc);
+  const { way, key, next, again } = useWay(doc);
   const root = useRef<HTMLDivElement>(null);
   const fullscreen = useFullscreen(root);
   const [help, setHelp] = useState(false);
-  const version = doc.enhanced?.join() ?? "";
   const loaded = useBytes(
-    kind === "office" ? () => api.officePdf(doc.id) : kind === "mail" || kind === "other" || file ? null : () => api.download(doc.id),
-    `${doc.id}:${kind}:${version}`,
+    way === "office" ? () => api.officePdf(doc.id) : way === "mail" || way === "pictures" || file ? null : () => api.download(doc.id),
+    key,
   );
-  const bytes = kind === "office" ? loaded?.bytes : (file ?? loaded?.bytes);
+  const bytes = way === "office" ? loaded?.bytes : (file ?? loaded?.bytes);
+  const serverPage = useCallback((n: number) => api.pagePicture(doc.id, n, true), [doc.id]);
 
   const frame: Frame = {
     download: () => {
       void (async () => {
         try {
-          const original = (kind !== "office" && bytes) || (await api.download(doc.id));
+          const original = (way !== "office" && bytes) || (await api.download(doc.id));
           saveBlob(new Blob([original as Uint8Array<ArrayBuffer>], { type: "application/octet-stream" }), doc.filename);
         } catch (e) {
           toasts.show(message(e), { tone: "error" });
@@ -77,17 +95,12 @@ export default function Viewer({ doc, file, page, query, onExpand, className = "
   };
 
   let body;
-  if (kind === "mail") body = <MailView id={doc.id} frame={frame} />;
-  else if (kind === "other") body = <Plain frame={frame}><TextPage doc={doc} /></Plain>;
+  if (way === "mail") body = <MailView id={doc.id} frame={frame} onFail={next} />;
+  else if (way === "pictures") body = <Plain frame={frame}><Pictures doc={doc} again={again} /></Plain>;
   else if (loaded?.error)
     body = (
       <Plain frame={frame}>
-        <div className="flex flex-col items-center gap-3 p-6 text-center">
-          <p>{kind === "office" ? `Die Datei lässt sich nicht umwandeln: ${message(loaded.error)}` : message(loaded.error)}</p>
-          <Button icon={ICONS.download} onClick={frame.download}>
-            Herunterladen
-          </Button>
-        </div>
+        <Failed text={message(loaded.error)} again={again} />
       </Plain>
     );
   else if (!bytes)
@@ -95,17 +108,17 @@ export default function Viewer({ doc, file, page, query, onExpand, className = "
       <div className="grid h-full place-items-center">
         <span className="flex flex-col items-center gap-2 text-muted">
           <Spinner />
-          {kind === "office" && "Wird umgewandelt …"}
+          {way === "office" && "Ansicht wird vorbereitet …"}
         </span>
       </div>
     );
-  else if (kind === "pdf" || kind === "office") body = <PdfView bytes={bytes} name={doc.filename} frame={frame} startPage={page} startQuery={query || undefined} />;
-  else if (kind === "image") body = <ImageView bytes={bytes} type={doc.content_type} name={doc.filename} turned={doc.turned} frame={frame} />;
-  else body = <Plain frame={frame}><pre className="min-h-full w-full max-w-[80ch] bg-white p-6 font-mono text-meta whitespace-pre-wrap text-neutral-800 shadow-sm">{new TextDecoder().decode(bytes)}</pre></Plain>;
+  else if (way === "pdf" || way === "office") body = <PdfView bytes={bytes} name={doc.filename} frame={frame} startPage={page} startQuery={query || undefined} onFail={next} />;
+  else if (way === "image") body = <ImageView bytes={bytes} type={doc.content_type} name={doc.filename} turned={doc.turned} frame={frame} onFail={next} />;
+  else body = <Plain frame={frame}><pre className="min-h-full w-full max-w-[80ch] bg-white p-6 font-mono text-meta whitespace-pre-wrap text-neutral-800 shadow-sm">{decodeText(bytes)}</pre></Plain>;
 
   return (
     <div ref={root} className={`@container flex min-h-0 flex-col overflow-hidden rounded-card border border-hairline bg-surface ${fullscreen.on ? "rounded-none" : ""} ${className}`}>
-      {body}
+      <ServerPages.Provider value={serverPage}>{body}</ServerPages.Provider>
       <HelpDialog open={help} onClose={() => setHelp(false)} />
     </div>
   );
@@ -123,25 +136,68 @@ function Plain({ frame, children }: { frame: Frame; children: ReactNode }) {
   );
 }
 
+/** The server did not answer: nothing about the document itself. */
+function Failed({ text, again }: { text: string; again: () => void }) {
+  return (
+    <div className="flex flex-col items-center gap-3 p-6 text-center">
+      <p>{text}</p>
+      <Button onClick={again}>Noch einmal versuchen</Button>
+    </div>
+  );
+}
+
+/** The pages as pictures the server drew. */
+function Pictures({ doc, again }: { doc: api.Doc; again: () => void }) {
+  const [state, setState] = useState<{ urls: string[]; done: boolean; error: string }>({ urls: [], done: false, error: "" });
+  useEffect(() => {
+    let live = true;
+    const urls: string[] = [];
+    void (async () => {
+      for (const n of range(Math.max(1, doc.pages))) {
+        try {
+          const url = await api.pagePicture(doc.id, n, true);
+          if (!live) return URL.revokeObjectURL(url);
+          urls.push(url);
+          setState({ urls: [...urls], done: false, error: "" });
+        } catch (e) {
+          if (live && !urls.length) setState({ urls, done: true, error: message(e) });
+          break;
+        }
+      }
+      if (live) setState((s) => ({ ...s, done: true }));
+    })();
+    return () => {
+      live = false;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [doc.id, doc.pages]);
+  if (state.error) return <Failed text={state.error} again={again} />;
+  return (
+    <div className="flex h-fit w-full flex-col items-center gap-3">
+      {state.urls.map((u, i) => (
+        <img key={u} src={u} alt={`Seite ${i + 1}`} className="w-full max-w-[80ch] bg-white shadow-sm" />
+      ))}
+      {!state.done && <Spinner />}
+    </div>
+  );
+}
+
 /** A picture: zoom, turn, full screen; stood upright by `turned` first. */
-function ImageView({ bytes, type, name, turned, frame }: { bytes: Uint8Array; type: string; name: string; turned: number; frame: Frame }) {
+function ImageView({ bytes, type, name, turned, frame, onFail }: { bytes: Uint8Array; type: string; name: string; turned: number; frame: Frame; onFail: () => void }) {
   const [url, setUrl] = useState("");
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
-  const [broken, setBroken] = useState(false);
   const [prefs, setPrefs] = usePrefs();
   const [turn, setTurn] = useState(0);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const inner = useRef<HTMLDivElement>(null);
   const box = useSize(scroller);
-  const ok = showsImage(type);
   useEffect(() => {
-    if (!ok) return;
     // A blob URL has this page's origin: only picture types the browser shows without running anything.
     const u = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], { type }));
     // eslint-disable-next-line react-hooks/set-state-in-effect -- a blob URL lives with the effect
     setUrl(u);
     return () => URL.revokeObjectURL(u);
-  }, [bytes, type, ok]);
+  }, [bytes, type]);
   const angle = (turned + turn) % 360;
   const sideways = angle % 180 !== 0;
   const shown = natural && (sideways ? { w: natural.h, h: natural.w } : natural);
@@ -149,17 +205,6 @@ function ImageView({ bytes, type, name, turned, frame }: { bytes: Uint8Array; ty
   const setZoom = (z: number) => setPrefs({ fit: null, scale: clampZoom(z) });
   useZoomGestures(scroller, inner, zoom, setZoom);
 
-  if (!ok || broken)
-    return (
-      <Plain frame={frame}>
-        <div className="flex flex-col items-center gap-3 p-6 text-center">
-          <p>Dieses Bildformat zeigt der Browser nicht an.</p>
-          <Button icon={ICONS.download} onClick={frame.download}>
-            Herunterladen
-          </Button>
-        </div>
-      </Plain>
-    );
   const onKey = (e: KeyboardEvent) => {
     if (e.altKey || e.ctrlKey || e.metaKey || (e.target as HTMLElement).closest("input, [role=menu]")) return;
     const run = ({ "+": () => setZoom(step(zoom, 1)), "=": () => setZoom(step(zoom, 1)), "-": () => setZoom(step(zoom, -1)), "0": () => setPrefs({ fit: "page" }), f: frame.fullscreen.toggle, "?": frame.help } as Record<string, () => void>)[e.key];
@@ -191,7 +236,7 @@ function ImageView({ bytes, type, name, turned, frame }: { bytes: Uint8Array; ty
               alt={name}
               draggable={false}
               onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-              onError={() => setBroken(true)}
+              onError={onFail}
               className="absolute top-1/2 left-1/2 max-w-none bg-white shadow-sm"
               style={natural ? { width: natural.w * zoom, height: natural.h * zoom, transform: `translate(-50%, -50%) rotate(${angle}deg)` } : { visibility: "hidden" }}
             />
@@ -202,15 +247,45 @@ function ImageView({ bytes, type, name, turned, frame }: { bytes: Uint8Array; ty
   );
 }
 
+/** One page as the server draws it, as large as fits. */
+function ServerPicture({ doc, page, label, again }: { doc: api.Doc; page: number; label: string; again: () => void }) {
+  const [shown, setShown] = useState<{ page: number; url?: string; error?: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    let url = "";
+    api.pagePicture(doc.id, page, true).then(
+      (u) => {
+        if (!live) return URL.revokeObjectURL(u);
+        url = u;
+        setShown({ page, url });
+      },
+      (e: unknown) => live && setShown({ page, error: message(e) }),
+    );
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [doc.id, page]);
+  if (shown?.page !== page) return <Spinner />;
+  if (shown.error) return <Failed text={shown.error} again={again} />;
+  return <img src={shown.url} alt={label} draggable={false} className="absolute inset-0 size-full object-contain p-2 drop-shadow-sm" />;
+}
+
 /**
- * One page of a PDF or office file, as large as fits its box: for the inbox's page viewer. Fetches
+ * One page of any document, as large as fits its box: for the inbox's page viewer. Fetches
  * the file itself; `onPages` tells how many pages it has.
  */
 export function FitPage({ doc, page, onPages, label }: { doc: api.Doc; page: number; onPages?: (n: number) => void; label: string }) {
-  const kind = viewKind(doc);
-  const version = doc.enhanced?.join() ?? "";
-  const loaded = useBytes(() => (kind === "office" ? api.officePdf(doc.id) : api.download(doc.id)), `${doc.id}:${version}`);
+  const start = viewKind(doc);
+  const { way, key, next, again } = useWay(doc);
+  const own = way === "pdf" && start === "pdf";
+  const pictures = way === "pictures";
+  const loaded = useBytes(pictures ? null : () => (own ? api.download(doc.id) : api.officePdf(doc.id)), `${key}:${own ? "own" : "server"}`);
   const { pdf, error } = usePdf(loaded?.bytes ?? null);
+  useEffect(() => {
+    if (error) next();
+  }, [error, next]);
+  const serverPage = useCallback((n: number) => api.pagePicture(doc.id, n, true), [doc.id]);
   const [box, setBox] = useState<HTMLDivElement | null>(null);
   const size = useSize(box);
   const count = pdf?.doc.numPages;
@@ -221,10 +296,14 @@ export function FitPage({ doc, page, onPages, label }: { doc: api.Doc; page: num
   const zoom = s && size.w ? Math.min((size.w - 16) / s.w, (size.h - 16) / s.h) : 0;
   return (
     <div ref={setBox} className="absolute inset-0 grid place-items-center overflow-hidden">
-      {loaded?.error || error ? (
-        <p className="p-4 text-center text-muted">{loaded?.error ? message(loaded.error) : "Diese Seite lässt sich nicht anzeigen."}</p>
+      {loaded?.error ? (
+        <Failed text={message(loaded.error)} again={again} />
+      ) : pictures ? (
+        <ServerPicture doc={doc} page={page} label={label} again={again} />
       ) : pdf && s && zoom > 0 ? (
-        <PdfPage doc={pdf.doc} n={page} size={s} zoom={zoom} root={null} label={label} />
+        <ServerPages.Provider value={serverPage}>
+          <PdfPage doc={pdf.doc} n={page} size={s} zoom={zoom} root={null} label={label} />
+        </ServerPages.Provider>
       ) : (
         <Spinner />
       )}

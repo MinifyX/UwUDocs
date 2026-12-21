@@ -5,8 +5,7 @@ import type * as api from "../api";
 import { label } from "../model";
 import { FitPage } from "../viewer";
 import { viewKind } from "./kind";
-import { pictured, range, usePagePictures } from "./pages";
-import { TextPage } from "./TextPage";
+import { range, usePagePictures } from "./pages";
 
 /** Why the cut before page `at` is suggested, in words. */
 export const cutWhy = (doc: api.Doc, at: number) => doc.split_why?.find((w) => w.at === at)?.reasons ?? [];
@@ -133,8 +132,8 @@ export function PageViewer({
   );
 }
 
-/** PDFs and office files: drawn by the viewer, page by page. */
-const paged = (d: api.Doc) => ["pdf", "office"].includes(viewKind(d));
+/** Drawn by the viewer, page by page: everything but photos. */
+const paged = (d: api.Doc) => viewKind(d) !== "image";
 
 function Page({
   doc,
@@ -149,9 +148,8 @@ function Page({
   onPages: (id: string, n: number) => void;
   caption?: ReactNode;
 }) {
-  // Photos: the picture itself; mails and the rest: the text read from them.
-  const photo = !paged(doc) && pictured(doc);
-  const pics = usePagePictures(doc.id, photo ? [1] : [], true, doc.content_type);
+  // Photos: the picture itself, unless the file is none after all.
+  const pics = usePagePictures(doc.id, paged(doc) ? [] : [1], true, doc.content_type);
   const counted = useCallback((n: number) => onPages(doc.id, n), [onPages, doc.id]);
   const what = `Seite ${page} von „${label(doc)}“`;
   return (
@@ -159,7 +157,7 @@ function Page({
       <div className="relative grid min-h-0 w-full flex-1 place-items-center rounded-xl bg-elevated">
         {page > pages ? (
           <p className="text-muted">Keine Seite {page}</p>
-        ) : paged(doc) ? (
+        ) : paged(doc) || pics[1] === "" ? (
           <FitPage doc={doc} page={page} onPages={counted} label={what} />
         ) : pics[1] ? (
           <img
@@ -169,10 +167,6 @@ function Page({
             className="absolute inset-0 size-full object-contain p-2 drop-shadow-sm"
             style={doc.turned ? { rotate: `${doc.turned}deg` } : undefined}
           />
-        ) : !photo || pics[1] === "" ? (
-          <div className="absolute inset-2 overflow-hidden rounded-md">
-            <TextPage doc={doc} />
-          </div>
         ) : (
           <Spinner />
         )}

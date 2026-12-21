@@ -1,11 +1,10 @@
-import { IconButton, Spinner } from "@uwusuite/design";
+import { Button, Field, IconButton, PasswordInput, Spinner } from "@uwusuite/design";
 import { ChevronDown, ChevronUp, MoveHorizontal, PanelLeft, Printer, RotateCw, Scan, Search, X } from "lucide-react";
-import { TextLayer, type RenderTask } from "pdfjs-dist";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { range } from "../document/pages";
 import { EndTools, Sep, Toolbar, WIDE, ZoomTools, clampZoom, step, useSize, useVisible, useZoomGestures, usePrefs, zoomOf, type Frame } from "./common";
 import { findHits, marksOf, normalize, pageText, type Mark, type PageText } from "./find";
-import { openPdf, type PDFDocumentProxy } from "./pdfjs";
+import { TextLayer, openPdf, type PDFDocumentProxy, type RenderTask } from "./pdfjs";
 
 /** 100 % is the paper's real size: PDF points are 1/72 inch, CSS pixels 1/96. */
 const CSS_UNITS = 96 / 72;
@@ -14,24 +13,85 @@ const MAX_PIXELS = 16_000_000;
 
 type Size = { w: number; h: number };
 
-/** Opens PDF bytes; closed again when the bytes change or the view goes. */
-export function usePdf(bytes: Uint8Array | null) {
+/** A4, for a page whose size cannot be read. */
+const A4: Size = { w: 794, h: 1123 };
+
+/** The server's picture of a page (a blob URL), for pages pdf.js cannot draw. */
+export const ServerPages = createContext<((n: number) => Promise<string>) | null>(null);
+
+/** Whether nothing was drawn: all of it one colour. */
+function isBlank(canvas: HTMLCanvasElement) {
+  const small = document.createElement("canvas");
+  small.width = small.height = 64;
+  const ctx = small.getContext("2d")!;
+  ctx.drawImage(canvas, 0, 0, 64, 64);
+  const d = ctx.getImageData(0, 0, 64, 64).data;
+  return d.every((v, i) => Math.abs(v - d[i % 4]!) < 4);
+}
+
+/** The server's picture of a page as a canvas of this size, turned like the page. */
+async function drawPicture(url: string, width: number, height: number, turn: number) {
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate((turn * Math.PI) / 180);
+    const [w, h] = turn % 180 ? [height, width] : [width, height];
+    const scale = Math.min(w / img.naturalWidth, h / img.naturalHeight);
+    ctx.drawImage(img, (-img.naturalWidth * scale) / 2, (-img.naturalHeight * scale) / 2, img.naturalWidth * scale, img.naturalHeight * scale);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** A password-protected PDF waits for its password; `wrong`: the one given was not it. */
+export interface PasswordAsk {
+  wrong: boolean;
+  answer: (password: string) => void;
+}
+
+/**
+ * Opens PDF bytes; closed again when the bytes change or the view goes. A page that cannot be read
+ * does not take the others with it. `canAsk`: a password may be asked for, else such a PDF is an error.
+ */
+export function usePdf(bytes: Uint8Array | null, canAsk = false) {
   const [pdf, setPdf] = useState<{ doc: PDFDocumentProxy; sizes: Size[] } | null>(null);
   const [error, setError] = useState(false);
+  const [ask, setAsk] = useState<PasswordAsk | null>(null);
   useEffect(() => {
     if (!bytes) return;
     let live = true;
     const opening = openPdf(bytes);
+    if (canAsk)
+      opening.onPassword = (answer: (password: string) => void, reason: number) => {
+        if (live) setAsk({ wrong: reason === 2, answer });
+      };
     void opening.promise.then(
       async (doc) => {
         // Page sizes up front, so every page has its place before it is drawn.
         const sizes: Size[] = [];
+        let read = 0;
         for (const n of range(doc.numPages)) {
-          const v = (await doc.getPage(n)).getViewport({ scale: CSS_UNITS });
-          sizes.push({ w: v.width, h: v.height });
+          try {
+            const v = (await doc.getPage(n)).getViewport({ scale: CSS_UNITS });
+            sizes.push({ w: v.width, h: v.height });
+            read++;
+          } catch {
+            sizes.push(sizes[0] ?? A4);
+          }
           if (!live) return;
         }
-        setPdf({ doc, sizes });
+        setAsk(null);
+        if (read) setPdf({ doc, sizes });
+        else setError(true);
       },
       () => live && setError(true),
     )
@@ -41,10 +101,11 @@ export function usePdf(bytes: Uint8Array | null) {
       live = false;
       setPdf(null);
       setError(false);
+      setAsk(null);
       void opening.destroy();
     };
-  }, [bytes]);
-  return { pdf, error };
+  }, [bytes, canAsk]);
+  return { pdf, error, ask };
 }
 
 /**
@@ -81,12 +142,25 @@ export function PdfPage({
   const layer = useRef<HTMLDivElement>(null);
   const visible = useVisible(box, root);
   const [tl, setTl] = useState<TextLayer | null>(null);
+  const serverPage = useContext(ServerPages);
 
   useEffect(() => {
     if (!visible || !box) return;
     let live = true;
     let task: RenderTask | undefined;
     let textLayer: TextLayer | undefined;
+    const show = (canvas: HTMLCanvasElement) => {
+      canvas.className = "absolute inset-0 size-full";
+      // The old picture stays until the new one is drawn: no flash while zooming.
+      box.querySelector("canvas")?.remove();
+      box.prepend(canvas);
+    };
+    const fromServer = async () => {
+      const url = await serverPage?.(n);
+      if (!url) return null;
+      const ratio = Math.min(devicePixelRatio || 1, Math.sqrt(MAX_PIXELS / (size.w * zoom * size.h * zoom)));
+      return drawPicture(url, Math.max(1, Math.floor(size.w * zoom * ratio)), Math.max(1, Math.floor(size.h * zoom * ratio)), turn);
+    };
     void (async () => {
       const page = await doc.getPage(n);
       if (!live) return;
@@ -95,26 +169,33 @@ export function PdfPage({
       const canvas = document.createElement("canvas");
       canvas.width = Math.floor(viewport.width * ratio);
       canvas.height = Math.floor(viewport.height * ratio);
-      canvas.className = "absolute inset-0 size-full";
       task = page.render({ canvas, viewport, transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : undefined });
       await task.promise;
       if (!live) return;
-      // The old picture stays until the new one is drawn: no flash while zooming.
-      box.querySelector("canvas")?.remove();
-      box.prepend(canvas);
+      show(canvas);
+      // pdf.js leaves out what it cannot decode, without an error: an empty page may not be one.
+      if (isBlank(canvas)) {
+        const other = await fromServer().catch(() => null);
+        if (!live) return;
+        if (other && !isBlank(other)) show(other);
+      }
       if (!text || !layer.current) return;
       layer.current.replaceChildren();
       layer.current.style.setProperty("--total-scale-factor", String(viewport.scale));
       textLayer = new TextLayer({ textContentSource: page.streamTextContent(), container: layer.current, viewport });
       await textLayer.render();
       if (live) setTl(textLayer);
-    })().catch(() => undefined); // a cancelled render rejects
+    })().catch(async () => {
+      if (!live || box.querySelector("canvas")) return; // a cancelled render rejects
+      const other = await fromServer().catch(() => null);
+      if (live && other) show(other);
+    });
     return () => {
       live = false;
       task?.cancel();
       textLayer?.cancel();
     };
-  }, [visible, box, doc, n, zoom, turn, text]);
+  }, [visible, box, doc, n, zoom, turn, text, size.w, size.h, serverPage]);
 
   // Far away: the pixels go, the place stays.
   useEffect(() => {
@@ -196,6 +277,28 @@ async function printPdf(bytes: Uint8Array) {
   }
 }
 
+/** "Diese PDF ist mit einem Passwort geschützt": the password stays in the browser. */
+function PasswordForm({ ask }: { ask: PasswordAsk }) {
+  const [password, setPassword] = useState("");
+  return (
+    <form
+      className="m-auto flex w-full max-w-sm flex-col gap-3 p-6"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (password) ask.answer(password);
+      }}
+    >
+      <p>Diese PDF ist mit einem Passwort geschützt.</p>
+      <Field label="Passwort der PDF" error={ask.wrong ? "Das Passwort stimmt nicht." : undefined}>
+        {(id, describedBy) => <PasswordInput id={id} aria-describedby={describedBy} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="off" />}
+      </Field>
+      <Button type="submit" variant="primary">
+        Öffnen
+      </Button>
+    </form>
+  );
+}
+
 /**
  * A PDF: every page one below the other, only those near the screen drawn; toolbar with pages,
  * zoom, fit, turning, search, page strip, print; text to mark and copy. Starts on `startPage` with
@@ -207,14 +310,20 @@ export function PdfView({
   frame,
   startPage = 1,
   startQuery,
+  onFail,
 }: {
   bytes: Uint8Array;
   name: string;
   frame: Frame;
   startPage?: number;
   startQuery?: string;
+  /** pdf.js cannot open it: show it another way. */
+  onFail: () => void;
 }) {
-  const { pdf, error } = usePdf(bytes);
+  const { pdf, error, ask } = usePdf(bytes, true);
+  useEffect(() => {
+    if (error) onFail();
+  }, [error, onFail]);
   const [prefs, setPrefs] = usePrefs();
   const [scroller, setScrollerState] = useState<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -375,7 +484,7 @@ export function PdfView({
 
   const status = `Seite ${page} von ${count}${search.open && query ? ` · ${hits.length ? `Treffer ${search.at + 1} von ${hits.length}` : "Keine Treffer"}` : ""}`;
 
-  if (error) return <p className="m-auto p-6 text-center text-muted">Diese PDF lässt sich nicht anzeigen. Lade sie herunter, um sie zu öffnen.</p>;
+  if (ask) return <PasswordForm key={String(ask.wrong)} ask={ask} />;
 
   return (
     <div ref={setRootEl} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>

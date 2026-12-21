@@ -1,5 +1,7 @@
-import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+// The legacy build: the modern one needs functions only the newest browsers have, and shows nothing
+// at all in the others.
+import { GlobalWorkerOptions, TextLayer, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -19,4 +21,5 @@ export function openPdf(bytes: Uint8Array) {
   });
 }
 
-export type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
+export { TextLayer };
+export type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";

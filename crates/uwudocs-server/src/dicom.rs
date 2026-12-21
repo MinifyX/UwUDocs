@@ -367,12 +367,22 @@ fn page(
 }
 
 /// Text for a PDF string: Latin-1, the rest as "?", brackets escaped.
-fn win_ansi(s: &str) -> Vec<u8> {
+pub(crate) fn win_ansi(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for c in s.chars() {
         match c {
             '(' | ')' | '\\' => out.extend([b'\\', c as u8]),
             ' '..='~' | '\u{a0}'..='\u{ff}' => out.push(c as u32 as u8),
+            '€' => out.push(0x80),
+            '„' => out.push(0x84),
+            '…' => out.push(0x85),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '•' => out.push(0x95),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
             _ => out.push(b'?'),
         }
     }

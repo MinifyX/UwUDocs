@@ -274,6 +274,25 @@ export const split = (id: string, at?: number[]) =>
 export const pagePicture = async (id: string, n: number, large = false) =>
   URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}${large ? "?large=true" : ""}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
+export interface Updates {
+  version: string;
+  commit: string | null;
+  /** A numbered release; otherwise a state of `main`. */
+  release: boolean;
+  /** The last look at GitHub; `null`: never (switched off on the server). */
+  found: { checked_at: number; error: string | null; version: string | null; behind: number; commits: string[] } | null;
+  /** The helper on the server is there: updates can be started here. */
+  helper: boolean;
+  /** Sets the helper up, on the server. */
+  command: string;
+  job: { id: string; state: "waiting" | "running" | "done" | "rolledBack" | "failed"; reason: string; at: number } | null;
+  log: string;
+}
+/** 404 for everybody but the admin. */
+export const updates = () => json<Updates>("GET", "/api/updates");
+export const checkUpdates = () => json<Updates>("POST", "/api/updates/check");
+export const runUpdate = (password: string) => json<{ ok: boolean; error?: string }>("POST", "/api/updates/run", { password });
+
 export interface Immich {
   url: string | null;
   connected: boolean;
@@ -328,8 +347,22 @@ export const intakeStatus = () => json<{ connections: number }>("GET", "/api/int
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
-/** An office file turned into a PDF by the server (cached there); 422 when it cannot be turned. */
+/** Any document as a PDF the server makes of it (cached there). */
 export const officePdf = (id: string) => call("GET", `/api/documents/${id}/pdf`);
+
+/** How good a document's file is, to compare two of them. */
+export interface Quality {
+  /** Bytes. */
+  size: number;
+  sha256: string;
+  /** Pixels of a photo or scan; none: a PDF made on a computer. */
+  width: number | null;
+  height: number | null;
+  dpi: number | null;
+  /** A PDF whose text can be searched and copied. */
+  text: boolean;
+}
+export const quality = (id: string) => json<Quality>("GET", `/api/documents/${id}/quality`);
 
 export interface Mail {
   subject: string | null;

@@ -1,41 +1,35 @@
 import { INLINE_TYPES } from "../ui";
 
-export type ViewKind = "pdf" | "image" | "mail" | "office" | "text" | "other";
-
-/** Office files the server turns into a PDF for viewing (GET …/pdf). */
-const OFFICE_EXT = ["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp"];
-const OFFICE_TYPES = [
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.oasis.opendocument.text",
-  "application/rtf",
-  "text/rtf",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.oasis.opendocument.spreadsheet",
-  "text/csv",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/vnd.oasis.opendocument.presentation",
-];
+export type ViewKind = "pdf" | "image" | "mail" | "office" | "text";
 
 const ext = (name: string) => name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? "";
 
-/** How the viewer shows a document, from its type and, failing that, its file name. */
+/** How the viewer shows a document, from its type and, failing that, its file name. "office": as the PDF
+ * the server makes of it (GET …/pdf), which it can of every file. */
 export function viewKind(d: { content_type: string; filename: string; dicom?: boolean }): ViewKind {
   if (d.dicom) return "office";
   const type = d.content_type.toLowerCase().split(";")[0]!.trim();
   const e = ext(d.filename);
   if (type === "application/pdf" || e === "pdf") return "pdf";
   if (type === "message/rfc822" || e === "eml") return "mail";
-  if (OFFICE_TYPES.includes(type) || OFFICE_EXT.includes(e)) return "office";
-  if (type.startsWith("image/")) return "image";
+  if (showsImage(type)) return "image";
   if (type === "text/plain" || e === "txt") return "text";
-  return "other";
+  return "office";
 }
 
-/** Pictures the browser shows itself; others (HEIC, TIFF) only download. */
+/** Pictures the browser shows itself. */
 export const showsImage = (type: string) => INLINE_TYPES.includes(type) && type.startsWith("image/");
+
+/** Text in UTF-8 or, from older Windows programs, Windows-1252. */
+export function decodeText(bytes: Uint8Array) {
+  const [a, b] = bytes;
+  if ((a === 0xff && b === 0xfe) || (a === 0xfe && b === 0xff)) return new TextDecoder(a === 0xff ? "utf-16le" : "utf-16be").decode(bytes);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
 
 const pagesWord = (ns: readonly number[]) => (ns.length === 1 ? `Seite ${ns[0]}` : `Seiten ${ns.join(", ")}`);
 
