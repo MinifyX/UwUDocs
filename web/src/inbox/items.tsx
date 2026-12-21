@@ -105,6 +105,30 @@ export async function keepCopy(copy: api.Doc, original: api.Doc) {
   await api.remove(original.id);
 }
 
+/** Puts this one paper of several into the bin, the others stay. */
+export function RemoveOne({ doc, onDone }: { doc: api.Doc; onDone?: () => void }) {
+  const w = useWorkspace();
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    setBusy(true);
+    try {
+      await api.remove(doc.id);
+      toasts.show(`„${label(doc)}“ liegt im Papierkorb, der Rest bleibt.`, { tone: "success" });
+      onDone?.();
+      w.changed(doc.id);
+    } catch (e) {
+      w.fail(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Button size="sm" busy={busy} onClick={() => void go()} aria-label={`Nur „${label(doc)}“ (${doc.filename}) löschen`}>
+      Nur dieses löschen
+    </Button>
+  );
+}
+
 /** Only PDFs and JPEG pictures can be put into one PDF (the server refuses the rest). */
 export const mergeable = (d: api.Doc) => d.content_type === "application/pdf" || d.content_type === "image/jpeg";
 
@@ -356,8 +380,10 @@ export function ItemActions({ item, onEdit, onDone, cuts: edited }: { item: Inbo
       );
       break;
   }
-  // Anything in the inbox can go: these two say it already.
-  const trash = item.kind !== "duplicate" && item.kind !== "unreadable" && (
+  // Anything in the inbox can go: these two say it already. With several papers on show each has
+  // its own button (`RemoveOne`), so nobody has to guess which one goes.
+  const several = !inDoc && (item.kind === "purchase" || item.kind === "merge");
+  const trash = !several && item.kind !== "duplicate" && item.kind !== "unreadable" && (
     <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(() => api.remove(d.id), "In den Papierkorb gelegt.", true)}>
       In den Papierkorb
     </Button>

@@ -8,7 +8,7 @@ import { TextPage } from "../document/TextPage";
 import { euro, isoToDe } from "../format";
 import { label, subtitle, type InboxItem } from "../model";
 import { toasts } from "../ui";
-import { FactChips, ITEM_BADGE, ItemActions, keepCopy, partRanges, useItemText } from "./items";
+import { FactChips, ITEM_BADGE, ItemActions, RemoveOne, keepCopy, partRanges, useItemText } from "./items";
 import { compareQuality, qualityText } from "./quality";
 
 /** Everything that wants a look, at one place, each with its action and a way to tick it off. */
@@ -103,7 +103,7 @@ function ItemCard({ item }: { item: InboxItem }) {
   const original = otherId ? w.find(otherId) : undefined;
   const names = merge ? ["Vorher", "Geht weiter"] : ["Original", "Diese Kopie"];
   const [compare, setCompare] = useState(false);
-  const quality = useQuality(compare && !merge && original ? original.id : null, item.doc.id);
+  const quality = useQuality(compare && original ? original.id : null, item.doc.id);
   return (
     <article className={CARD} aria-labelledby={`in-${item.key}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -130,6 +130,7 @@ function ItemCard({ item }: { item: InboxItem }) {
             <li key={(d as api.Doc).id} className="flex flex-col gap-1">
               <Thumb doc={d as api.Doc} page={1} onOpen={() => setCompare(true)} />
               <span className="text-caption text-muted">{what as string}</span>
+              {merge && <RemoveOne doc={d as api.Doc} />}
             </li>
           ))}
         </ul>
@@ -148,7 +149,7 @@ function ItemCard({ item }: { item: InboxItem }) {
           docs={[original, item.doc]}
           captions={
             merge
-              ? undefined
+              ? [original, item.doc].map((d, i) => <One key={d.id} doc={d} what={names[i]!} quality={quality?.[i]} onDone={() => setCompare(false)} />)
               : (["original", "copy"] as const).map((keep, i) => (
                   <Keep key={keep} item={item} original={original} keep={keep} quality={quality?.[i]} better={quality && compareQuality(quality[0], quality[1]) === "ab"[i]} onDone={() => setCompare(false)} />
                 ))
@@ -224,6 +225,22 @@ function Keep({
       <Button size="sm" variant="primary" busy={busy} onClick={() => void go()}>
         Dieses behalten
       </Button>
+    </>
+  );
+}
+
+/** Under one of several papers on show: which file it is, how good it is, and a button to delete only this one. */
+function One({ doc, what, quality, better, onDone }: { doc: api.Doc; what?: string; quality?: api.Quality; better?: boolean | null; onDone: () => void }) {
+  return (
+    <>
+      <span className="flex w-full min-w-0 flex-col items-center text-center">
+        <span className="max-w-full wrap-anywhere">
+          <b>{what ?? label(doc)}</b>: {doc.filename}
+        </span>
+        {quality && <span className="text-caption">{qualityText(quality)}</span>}
+        {better && <span className="text-caption font-semibold text-success-ink">Bessere Qualität</span>}
+      </span>
+      <RemoveOne doc={doc} onDone={onDone} />
     </>
   );
 }
@@ -344,6 +361,7 @@ function PurchaseCard({ item }: { item: InboxItem }) {
   const [busy, setBusy] = useState(false);
   const all = [item.doc, ...(item.others ?? [])];
   const text = useItemText(item);
+  const quality = useQuality(viewing && all.length === 2 ? all[0]!.id : null, all[1]?.id ?? "");
   async function notPart(d: api.Doc) {
     setBusy(true);
     try {
@@ -381,11 +399,14 @@ function PurchaseCard({ item }: { item: InboxItem }) {
               <span className="text-meta text-muted">
                 {[subtitle(d), d.fields?.total_cents != null ? euro(d.fields.total_cents) : null].filter(Boolean).join(" · ")}
               </span>
-              {i > 0 && all.length > 2 && (
-                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void notPart(d)} className="-ml-2">
-                  Gehört nicht dazu
-                </Button>
-              )}
+              <span className="flex flex-wrap gap-2">
+                <RemoveOne doc={d} />
+                {i > 0 && all.length > 2 && (
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void notPart(d)}>
+                    Gehört nicht dazu
+                  </Button>
+                )}
+              </span>
             </div>
           </li>
         ))}
@@ -400,6 +421,9 @@ function PurchaseCard({ item }: { item: InboxItem }) {
         <PageViewer
           title="Belege desselben Kaufs"
           docs={all}
+          captions={all.map((d, i) => (
+            <One key={d.id} doc={d} quality={quality?.[i]} better={quality && compareQuality(quality[0], quality[1]) === "ab"[i]} onDone={() => setViewing(false)} />
+          ))}
           footer={<ItemActions item={item} onDone={() => setViewing(false)} />}
           onClose={() => setViewing(false)}
         />

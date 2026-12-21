@@ -157,6 +157,8 @@ fn begin(st: &AppState, session: &Arc<Session>) {
 /// the agent inbox.
 fn background(st: &AppState, s: &Arc<Session>) {
     crate::documents::resume_pending(st, s);
+    // A new version may see more copies among the documents already there.
+    crate::review::start(st, s);
     crate::documents::refresh_fields(st, s);
     crate::documents::check_streaks(st, s);
     crate::documents::purge_old(st, s);
