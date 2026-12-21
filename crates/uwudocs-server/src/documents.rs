@@ -276,7 +276,19 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
             crate::extract::Read { pages: vec![crate::extract::Page { text, ..Default::default() }], upright: None }
         })
     } else {
-        let read = || tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.read(&plain));
+        let own = crate::extract::is_pdf(&plain) || crate::extract::is_picture(&plain);
+        let read = || {
+            tokio::time::timeout(PROCESS_TIMEOUT, async {
+                if !own
+                    && let Some(text) =
+                        crate::anyview::text(&st.extractor, &plain, &meta.filename, &meta.content_type).await
+                {
+                    let pages = vec![crate::extract::Page { text, ..Default::default() }];
+                    return Some(crate::extract::Read { pages, upright: None });
+                }
+                st.extractor.read(&plain).await
+            })
+        };
         // A second try: under load a program can fail once on a page that reads fine.
         match read().await.ok().flatten() {
             Some(r) => Some(r),
