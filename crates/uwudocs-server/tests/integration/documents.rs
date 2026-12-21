@@ -465,6 +465,18 @@ pub(crate) async fn put_json(t: &T, path: &str, token: &str, body: Value) -> Sta
     call(t, req.unwrap()).await.0
 }
 
+#[tokio::test]
+async fn empty_files_are_refused() {
+    let t = setup();
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let req = authed("POST", "/api/documents", &token).header("x-filename", "scan.pdf").body(Body::empty()).unwrap();
+    assert_eq!(call(&t, req).await.0, StatusCode::BAD_REQUEST);
+    let (_, b) = call(&t, authed("GET", "/api/documents", &token).body(Body::empty()).unwrap()).await;
+    assert!(!String::from_utf8_lossy(&b).contains("scan.pdf"));
+}
+
 async fn upload_scan(t: &T, token: &str) -> String {
     let req = authed("POST", "/api/documents", token)
         .header("x-filename", "scan.pdf")

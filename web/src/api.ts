@@ -205,7 +205,9 @@ async function exchange(
       message =
         status === 400 && reason.includes("clock wrong")
           ? "Die Uhr dieses Geräts geht falsch. Bitte Datum und Uhrzeit prüfen."
-          : `Der Server lehnt ab (${status}): ${reason}`;
+          : status === 400 && reason === "empty file"
+            ? "Die Datei ist leer (0 Byte)."
+            : `Der Server lehnt ab (${status}): ${reason}`;
     }
     throw new ApiError(message, status);
   } finally {

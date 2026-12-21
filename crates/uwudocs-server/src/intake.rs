@@ -195,6 +195,8 @@ async fn take_in_all(st: &AppState, s: &Arc<Session>) -> Result<(), ApiError> {
                 ok.then(|| (head, Bytes::copy_from_slice(file)))
             });
             match file {
+                // Nothing in it to keep; agents before 0.7 sent files a scanner had only just created.
+                Some((_, file)) if file.is_empty() => tracing::warn!("dropping empty agent file {id}"),
                 Some((head, file)) => {
                     let created_at = if (1..=now()).contains(&head.created_at) { head.created_at } else { received_at };
                     // The type goes into a header when downloaded: anything else is a plain file.

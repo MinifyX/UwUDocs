@@ -157,7 +157,7 @@ fn immich(assets: Vec<(&'static str, &'static str, Vec<u8>)>, broken: &'static [
 }
 
 fn jpeg(marker: &str) -> Vec<u8> {
-    [&[0xFF, 0xD8, 0xFF, 0xE0][..], marker.as_bytes()].concat()
+    [&[0xFF, 0xD8, 0xFF, 0xE0][..], marker.as_bytes(), &[0xFF, 0xD9]].concat()
 }
 
 fn deletes(log: &Log) -> Vec<String> {
@@ -293,9 +293,12 @@ async fn folder_pictures_are_taken_into_recycle_or_suggested() {
     std::fs::create_dir_all(root.join("2026")).unwrap();
     std::fs::create_dir_all(root.join("@eaDir")).unwrap();
     std::fs::write(root.join("2026/rechnung.jpg"), jpeg("SURE")).unwrap();
-    std::fs::write(root.join("Screenshot_1.png"), [&[0x89, b'P', b'N', b'G'][..], b"SOME"].concat()).unwrap();
+    std::fs::write(root.join("Screenshot_1.png"), [&[0x89, b'P', b'N', b'G'][..], b"SOME IEND"].concat()).unwrap();
     std::fs::write(root.join("katze.jpg"), jpeg("cat")).unwrap();
     std::fs::write(root.join("zettel.jpg"), jpeg("SOME")).unwrap();
+    // Still being written (no end yet) or just created.
+    std::fs::write(root.join("halb.jpg"), &jpeg("SURE")[..8]).unwrap();
+    std::fs::write(root.join("leer.jpg"), b"").unwrap();
     std::fs::write(root.join("@eaDir/rechnung.jpg"), jpeg("SURE")).unwrap();
     let t = setup(root.to_str().unwrap());
     let token = login(&t).await;
@@ -309,6 +312,7 @@ async fn folder_pictures_are_taken_into_recycle_or_suggested() {
     assert_eq!(docs[0]["source"], format!("folder:{}", root.join("2026/rechnung.jpg").display()));
     assert!(!root.join("2026/rechnung.jpg").exists());
     assert_eq!(std::fs::read(root.join("#recycle/UwUDocs/2026/rechnung.jpg")).unwrap(), jpeg("SURE"));
+    assert!(root.join("halb.jpg").exists() && root.join("leer.jpg").exists());
     assert!(root.join("katze.jpg").exists() && root.join("@eaDir/rechnung.jpg").exists());
 
     let (_, b) = get(&t, &token, "/api/imports/suggestions").await;
