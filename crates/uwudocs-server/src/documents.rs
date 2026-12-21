@@ -79,6 +79,19 @@ pub(crate) struct Extracted {
     pub(crate) enhanced_pages: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) streak_pages: Vec<u32>,
+    /// Pages (from 1) the person cropped (see `pdf::crop`): the file is as they want it, no longer
+    /// split, enhanced or taken for photos on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cropped: Vec<u32>,
+    /// Pages turned by a few degrees so that their lines lie level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) straightened: Vec<u32>,
+    /// Pages of the original that are left out: empty ones, and those the person took out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) removed: Vec<u32>,
+    /// The person took pages out themselves: like `cropped`, nothing more happens on its own.
+    #[serde(default)]
+    pub(crate) by_hand: bool,
     /// The person undid the enhancing: never again.
     #[serde(default)]
     pub(crate) no_enhance: bool,
@@ -117,6 +130,29 @@ pub(crate) struct SplitWhy {
     reasons: Vec<String>,
 }
 
+impl Extracted {
+    /// The person changed the pages: they are as they want them.
+    fn pages_by_hand(&self) -> bool {
+        self.by_hand || !self.cropped.is_empty()
+    }
+
+    /// Leaves out these pages (as numbered now): the notes on the others move up.
+    fn without(&mut self, gone: &[u32]) {
+        // As numbered in the original.
+        let mut left = (1..).filter(|n| !self.removed.contains(n));
+        let last = gone.iter().max().copied().unwrap_or(0);
+        let original: Vec<u32> = left.by_ref().take(last as usize).collect();
+        self.removed.extend(gone.iter().filter_map(|&n| original.get(n as usize - 1).copied()));
+        self.removed.sort_unstable();
+        for list in [&mut self.enhanced_pages, &mut self.streak_pages, &mut self.straightened, &mut self.cropped] {
+            list.retain(|n| !gone.contains(n));
+            for n in list.iter_mut() {
+                *n -= gone.iter().filter(|g| **g < *n).count() as u32;
+            }
+        }
+    }
+}
+
 /// The pages where another document may begin, and why.
 fn split_questions(pages: &[&str]) -> (Vec<u32>, Vec<SplitWhy>) {
     uwudocs_recognize::pages::cuts_why(pages)
@@ -137,9 +173,9 @@ const PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600)
 /// Raised when scan preparation (turning, splitting, quality) changes: documents prepared by an
 /// older one go through it again after login.
 pub const PREPARED: i64 = 1;
-/// Raised when the search for scanner streaks changes: documents looked at by an older one are
+/// Raised when the search for scanner streaks, tilted and empty pages changes: documents looked at by an older one are
 /// looked at again after login (see `check_streaks`).
-pub const STREAKS: i64 = 1;
+pub const STREAKS: i64 = 2;
 /// Days a document stays in the bin.
 const KEEP_TRASHED_DAYS: i64 = 30;
 
@@ -241,7 +277,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         drop(plain);
         // What an earlier version made of it to look at, without knowing what it is.
         if old.health.as_deref() != Some(h.format.as_str()) {
-            let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+            crate::view::forget(st, id).await;
         }
         // Now, not at the first look: a large CT takes a while. Failing here, the viewer tries again.
         if h.format == "dicom"
@@ -319,6 +355,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     if pdf
         && !old.edited
         && !old.not_photo
+        && !old.pages_by_hand()
         && old.photos.is_none()
         && let Some(photos) = crate::immich::photo_document(&read.pages, &meta.filename)
     {
@@ -336,65 +373,69 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         crate::immich::start(st, s);
         return;
     }
-    // Faint or grey scans: their pages made readable, the original kept in the bin. Scanner
-    // streaks are wiped out too, also on pages enhanced before (the original stays the first one).
+    // Tilted pages turned level, faint or grey scans made readable, scanner streaks wiped out, empty
+    // pages left out: the original (the first one) is kept in the bin.
     let mut old = old;
-    if pdf
-        && !old.edited
-        && !old.no_enhance
-        && meta.split_from.is_none()
-        && meta.merged_from.is_empty()
-        && meta.original_of.is_none()
-        && let Some((better, lightened, streaks)) =
-            enhance(st, &file, &mut read.pages, old.enhanced_from.is_none()).await
-    {
-        if !streaks.is_empty() {
-            tracing::info!("document {id}: scanner streaks wiped out on pages {streaks:?}");
+    if pdf && !old.no_enhance && !old.pages_by_hand() && meta.original_of.is_none() && !signed(&file) {
+        let mut better = None;
+        if old.enhanced_from.as_deref().is_some_and(|o| owned_meta(st, s.user_id, o).is_err()) {
+            // That original is gone: the pages of now are what a new one starts from.
+            old.removed.clear();
         }
-        let created_at: i64 = st
-            .db
-            .lock()
-            .expect("db lock")
-            .query_row("SELECT created_at FROM documents WHERE id = ?1", [id], |r| r.get(0))
-            .unwrap_or_else(|_| crate::now());
-        let stem =
-            meta.filename.strip_suffix(".pdf").or_else(|| meta.filename.strip_suffix(".PDF")).unwrap_or(&meta.filename);
-        let original = Meta {
-            filename: format!("{stem} (Original vor dem Aufbessern).pdf"),
-            content_type: meta.content_type.clone(),
-            source: meta.source.clone(),
-            original_of: Some(id.to_owned()),
-            ..Meta::default()
-        };
-        // The earlier original only while it is still there (the bin empties after 30 days): its
-        // days in the bin start again. Otherwise the file as it is now becomes the original.
-        let kept = old.enhanced_from.clone().filter(|o| owned_meta(st, s.user_id, o).is_ok());
-        let orig = match kept {
-            Some(orig) => {
-                let _ = st.db.lock().expect("db lock").execute(
-                    "UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NOT NULL",
-                    rusqlite::params![crate::now(), orig],
-                );
-                Ok(orig)
+        let looks = look_at(st, &file, &read.pages).await;
+        let tilted: Vec<(u32, f32)> =
+            looks.iter().filter(|(_, l)| l.tilt != 0.0).map(|&(n, ref l)| (n, l.tilt)).collect();
+        if let Some((pdf, pages)) = straighten(st, &file, &read.pages, &tilted).await {
+            tracing::info!("document {id}: {} tilted pages turned level", tilted.len());
+            read.pages = pages;
+            old.straightened.extend(tilted.iter().map(|t| t.0));
+            better = Some(pdf);
+        }
+        // Undoing a split or a merge brings back papers that went through this on their own.
+        if !old.edited
+            && meta.split_from.is_none()
+            && meta.merged_from.is_empty()
+            && let now = better.as_deref().unwrap_or(&file)
+            && let Some((pdf, lightened, streaks)) =
+                enhance(st, now, &mut read.pages, old.enhanced_from.is_none()).await
+        {
+            if !streaks.is_empty() {
+                tracing::info!("document {id}: scanner streaks wiped out on pages {streaks:?}");
             }
-            None => store(st, s, original, created_at, file.clone().into()).await.inspect(|orig| {
-                let _ = trash(st, &[orig.as_str()]);
-            }),
-        };
-        match orig {
-            Ok(orig) => match replace_file(st, s, id, &better).await {
-                Ok(()) => {
-                    file = better;
-                    old.enhanced_from = Some(orig);
-                    for (all, new) in [(&mut old.enhanced_pages, lightened), (&mut old.streak_pages, streaks)] {
-                        all.extend(new);
-                        all.sort_unstable();
-                        all.dedup();
+            old.enhanced_pages.extend(lightened);
+            old.streak_pages.extend(streaks);
+            better = Some(pdf);
+        }
+        for list in [&mut old.straightened, &mut old.enhanced_pages, &mut old.streak_pages] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let empty: Vec<u32> = looks.iter().filter(|(_, l)| l.empty).map(|l| l.0).collect();
+        if !empty.is_empty()
+            && empty.len() < read.pages.len()
+            && let Some(pdf) = leave_out(st, better.as_deref().unwrap_or(&file), read.pages.len(), &empty).await
+        {
+            tracing::info!("document {id}: empty pages {empty:?} left out");
+            old.without(&empty);
+            let mut n = 0;
+            read.pages.retain(|_| {
+                n += 1;
+                !empty.contains(&n)
+            });
+            better = Some(pdf);
+        }
+        if let Some(better) = better {
+            // What the notes say must be true of the file: without the change, the notes as they were.
+            match keep_original(st, s, id, &meta, old.enhanced_from.as_deref(), &file).await {
+                Ok(orig) => match replace_file(st, s, id, &better).await {
+                    Ok(()) => {
+                        file = better;
+                        old.enhanced_from = Some(orig);
                     }
-                }
-                Err(e) => tracing::error!("storing the enhanced pages of {id}: {e:?}"),
-            },
-            Err(e) => tracing::error!("keeping the original of {id}: {e:?}"),
+                    Err(e) => return tracing::error!("storing the enhanced pages of {id}: {e:?}"),
+                },
+                Err(e) => return tracing::error!("keeping the original of {id}: {e:?}"),
+            }
         }
     }
     // A pile scanned as one: its documents become documents of their own, the pile goes to the bin.
@@ -407,6 +448,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         let blank: Vec<bool> = texts.iter().map(|t| uwudocs_recognize::pages::blank(t)).collect();
         if meta.split_from.is_none()
             && meta.merged_from.is_empty()
+            && !old.pages_by_hand()
             && !sure.is_empty()
             && split(st, s, id, &meta, &file, &blank, &sure).await.is_some()
         {
@@ -445,6 +487,104 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         ..old
     };
     save_processed(st, s, id, "done", &ex, fresh, old_sealed.as_deref());
+}
+
+/// A signature covers every byte: changing anything would break it.
+fn signed(pdf: &[u8]) -> bool {
+    pdf.windows(10).any(|w| w == b"/ByteRange")
+}
+
+/// How the scanned pages look: which are tilted, which are empty (nothing read and nothing seen).
+/// Nothing for a PDF that is no scan: its pages are as its author made them.
+async fn look_at(st: &AppState, pdf: &[u8], pages: &[crate::extract::Page]) -> Vec<(u32, crate::extract::Look)> {
+    if !pages.iter().any(|p| p.ocr) || (!pages.iter().all(|p| p.ocr) && st.extractor.scan_size(pdf).await.is_none()) {
+        return Vec::new();
+    }
+    let mut looks = Vec::new();
+    for (n, p) in (1u32..).zip(pages) {
+        if !p.ocr {
+            continue;
+        }
+        let Some(mut look) = st.extractor.look(pdf, n).await else { continue };
+        let blank = uwudocs_recognize::pages::blank(&p.text);
+        look.empty &= blank && p.photos.is_empty();
+        // Without text there is no line to go by, only what lies on the page.
+        look.tilt = if blank { 0.0 } else { look.tilt };
+        looks.push((n, look));
+    }
+    looks
+}
+
+/// These pages turned level and the document read again from them; `None` when there are none or
+/// OCR reads it worse than before.
+async fn straighten(
+    st: &AppState,
+    pdf: &[u8],
+    pages: &[crate::extract::Page],
+    tilted: &[(u32, f32)],
+) -> Option<(Vec<u8>, Vec<crate::extract::Page>)> {
+    if tilted.is_empty() {
+        return None;
+    }
+    let spec: Vec<String> = tilted.iter().map(|(n, deg)| format!("{n}:{deg:.2}")).collect();
+    let mut level = st.extractor.pdf(&["straighten", &spec.join(",")], pdf).await?;
+    let read = tokio::time::timeout(PROCESS_TIMEOUT, st.extractor.read(&level)).await.ok()??;
+    let sure = |pages: &[crate::extract::Page]| {
+        let all: Vec<f32> = tilted.iter().filter_map(|&(n, _)| pages.get(n as usize - 1)?.confidence).collect();
+        all.iter().sum::<f32>() / all.len().max(1) as f32
+    };
+    if read.pages.len() != pages.len() || sure(&read.pages) + 3.0 < sure(pages) {
+        return None;
+    }
+    if let Some(upright) = read.upright {
+        level = upright;
+    }
+    Some((level, read.pages))
+}
+
+/// The PDF of `count` pages without these.
+async fn leave_out(st: &AppState, pdf: &[u8], count: usize, gone: &[u32]) -> Option<Vec<u8>> {
+    let keep: Vec<String> =
+        (1..=u32::try_from(count).ok()?).filter(|n| !gone.contains(n)).map(|n| n.to_string()).collect();
+    st.extractor.pdf(&["keep", &keep.join(",")], pdf).await
+}
+
+/// Puts the file as it was into the bin before its pages change, and returns its id there. The
+/// earlier original only while it is still there (the bin empties after 30 days): its days in the
+/// bin start again. Otherwise the file as it is now becomes the original.
+async fn keep_original(
+    st: &AppState,
+    s: &Arc<Session>,
+    id: &str,
+    meta: &Meta,
+    earlier: Option<&str>,
+    file: &[u8],
+) -> Result<String, ApiError> {
+    if let Some(orig) = earlier.filter(|o| owned_meta(st, s.user_id, o).is_ok()) {
+        st.db.lock().expect("db lock").execute(
+            "UPDATE documents SET trashed_at = ?1 WHERE id = ?2 AND trashed_at IS NOT NULL",
+            rusqlite::params![crate::now(), orig],
+        )?;
+        return Ok(orig.to_owned());
+    }
+    let created_at: i64 = st
+        .db
+        .lock()
+        .expect("db lock")
+        .query_row("SELECT created_at FROM documents WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap_or_else(|_| crate::now());
+    let stem =
+        meta.filename.strip_suffix(".pdf").or_else(|| meta.filename.strip_suffix(".PDF")).unwrap_or(&meta.filename);
+    let original = Meta {
+        filename: format!("{stem} (Original vor dem Aufbessern).pdf"),
+        content_type: meta.content_type.clone(),
+        source: meta.source.clone(),
+        original_of: Some(id.to_owned()),
+        ..Meta::default()
+    };
+    let orig = store(st, s, original, created_at, file.to_vec().into()).await?;
+    trash(st, &[orig.as_str()])?;
+    Ok(orig)
 }
 
 /// Scanned pages with scanner streaks wiped out and, when `lighten`, those with `extract::issues`
@@ -522,7 +662,7 @@ async fn replace_file(st: &AppState, s: &Arc<Session>, id: &str, plain: &[u8]) -
     tokio::fs::write(&tmp, &blob).await?;
     tokio::fs::rename(&tmp, blob_path(st, id)).await?;
     // An Office file's PDF (view.rs) was made from the old file.
-    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+    crate::view::forget(st, id).await;
     st.db
         .lock()
         .expect("db lock")
@@ -789,7 +929,7 @@ pub fn resume_pending(st: &AppState, s: &Arc<Session>) {
     });
 }
 
-/// After login, once per `STREAKS`: looks for scanner streaks on the scanned pages of documents
+/// After login, once per `STREAKS`: looks for scanner streaks, tilted and empty pages on the scanned pages of documents
 /// read before (new ones are looked at while being read). One document at a time, holding a
 /// processing slot; one with streaks is read again (`prepared = 0`), which wipes them out the way
 /// enhancing does. Only the drawing and the search run here, no OCR.
@@ -807,7 +947,7 @@ pub fn check_streaks(st: &AppState, s: &Arc<Session>) {
             {
                 let streaked = {
                     let Ok(_turn) = st.processing.clone().acquire_owned().await else { return };
-                    has_streaks(&st, &s, &id).await
+                    needs_care(&st, &s, &id).await
                 };
                 tried.insert(id.clone());
                 // Logged out meanwhile: not looked at, the next login does it.
@@ -819,7 +959,7 @@ pub fn check_streaks(st: &AppState, s: &Arc<Session>) {
                 if let Err(e) = res {
                     tracing::error!("looking for scanner streaks: {e}");
                 } else if streaked {
-                    tracing::info!("document {id}: scanner streaks found, reading it again");
+                    tracing::info!("document {id}: tilted or empty pages or scanner streaks found, reading it again");
                     found += 1;
                     resume_pending(&st, &s);
                 }
@@ -829,7 +969,7 @@ pub fn check_streaks(st: &AppState, s: &Arc<Session>) {
             }
         }
         if !tried.is_empty() {
-            tracing::info!("scanner streaks: {} documents looked at, {found} with streaks", tried.len());
+            tracing::info!("pages: {} documents looked at, {found} to work on", tried.len());
         }
     });
 }
@@ -846,33 +986,34 @@ fn next_unchecked(st: &AppState, user_id: i64, tried: &std::collections::HashSet
         .find(|id| !tried.contains(id))
 }
 
-/// Whether a scanned page of the document has streaks to wipe out; false for documents enhancing
+/// Whether a scanned page of the document is tilted, empty or has streaks to wipe out; false for documents enhancing
 /// leaves alone (see `process`), `None` when it cannot be told now.
-async fn has_streaks(st: &AppState, s: &Arc<Session>, id: &str) -> Option<bool> {
+async fn needs_care(st: &AppState, s: &Arc<Session>, id: &str) -> Option<bool> {
     let meta = meta_of(st, s, id)?;
     let (_, ex) = sealed_extracted(st, s, id)?;
-    if ex.edited
-        || ex.no_enhance
-        || ex.photos.is_some()
-        || meta.split_from.is_some()
-        || !meta.merged_from.is_empty()
-        || meta.original_of.is_some()
-    {
+    if ex.no_enhance || ex.pages_by_hand() || ex.photos.is_some() || meta.original_of.is_some() {
         return Some(false);
     }
     let Ok(file) = plaintext(st, s, id).await else { return Some(false) };
-    if !crate::extract::is_pdf(&file) {
+    if !crate::extract::is_pdf(&file) || signed(&file) {
         return Some(false);
     }
     // Read before pages were counted: as many as the text has.
     let pages =
         if ex.pages > 0 { ex.pages } else { u32::try_from(ex.text.split(crate::extract::PAGE_BREAK).count()).ok()? };
-    for n in st.extractor.scanned_pages(&file, pages).await {
-        if st.extractor.has_streaks(&file, n).await {
-            return Some(true);
-        }
-    }
-    Some(false)
+    let scanned = st.extractor.scanned_pages(&file, pages).await;
+    let as_read: Vec<crate::extract::Page> = (1..=pages)
+        .zip(ex.text.split(crate::extract::PAGE_BREAK).chain(std::iter::repeat("")))
+        .map(|(n, text)| crate::extract::Page {
+            text: text.to_owned(),
+            ocr: scanned.contains(&n),
+            ..Default::default()
+        })
+        .collect();
+    let looks = look_at(st, &file, &as_read).await;
+    let streaks = !ex.edited && meta.split_from.is_none() && meta.merged_from.is_empty();
+    let empty = looks.iter().filter(|(_, l)| l.empty).count();
+    Some((empty > 0 && empty < as_read.len()) || looks.iter().any(|(_, l)| l.tilt != 0.0 || (streaks && l.streaks)))
 }
 
 fn open_extracted(s: &Session, id: &str, sealed: Option<&[u8]>) -> Result<Option<Extracted>, ApiError> {
@@ -1073,13 +1214,19 @@ fn summary(
         })),
         // Every page changed; of them the ones made lighter and the ones without streaks now.
         "enhanced": e.filter(|e| e.enhanced_from.is_some()).map_or_else(Vec::new, |e| {
-            let mut all = [&e.enhanced_pages[..], &e.streak_pages[..]].concat();
+            let mut all = [&e.enhanced_pages[..], &e.streak_pages[..], &e.straightened[..]].concat();
             all.sort_unstable();
             all.dedup();
             all
         }),
         "lightened": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
         "streaks": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.streak_pages[..]),
+        "straightened": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.straightened[..]),
+        // As numbered in the original.
+        "removed": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.removed[..]),
+        "cropped": e.map_or(&[][..], |e| &e.cropped[..]),
+        // Changes with the stored file.
+        "file": e.map_or("", |e| e.sha256.get(..12).unwrap_or_default()),
         "trashed_at": trashed_at,
         "dicom": e.is_some_and(|e| e.health.as_deref() == Some("dicom")),
         "important": e.is_some_and(|e| e.important_by_hand.unwrap_or(e.important)),
@@ -1527,7 +1674,7 @@ fn untrash(st: &AppState, ids: &[&str]) -> Result<(), ApiError> {
 async fn erase(st: &AppState, id: &str) -> Result<(), ApiError> {
     st.db.lock().expect("db lock").execute("DELETE FROM documents WHERE id = ?1", [id])?;
     let _ = tokio::fs::remove_file(blob_path(st, id)).await;
-    let _ = tokio::fs::remove_file(crate::view::pdf_cache(st, id)).await;
+    crate::view::forget(st, id).await;
     Ok(())
 }
 
@@ -1577,19 +1724,32 @@ pub async fn restore(
     Ok(Json(json!({})))
 }
 
+#[derive(Deserialize)]
+pub struct Undo {
+    /// "pages": what was done to its pages; "made": the split or merge it was made by. Without it:
+    /// the pages if anything was done to them.
+    what: String,
+}
+
 /// Undoes a split (from any of its parts) or a merge: the earlier documents come back, the made
-/// ones go to the bin.
+/// ones go to the bin. Or what was done to the pages: the original pages come back.
 pub async fn undo(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Option<Json<Undo>>,
 ) -> Result<Json<Value>, ApiError> {
     let s = st.session(&headers)?;
     let meta = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
-    if let (_, Some(ex)) = owned_extracted(&st, &s, &id)?
+    let what = body.map_or(String::new(), |b| b.0.what);
+    if what != "made"
+        && let (_, Some(ex)) = owned_extracted(&st, &s, &id)?
         && let Some(orig) = ex.enhanced_from.clone()
     {
         return undo_enhance(&st, &s, &id, ex, &orig).await;
+    }
+    if what == "pages" {
+        return Err(ApiError::Conflict("nothing to undo"));
     }
     let (back, gone) = if let Some(pile) = meta.split_from {
         let parts = made_from(&st, &s, &pile);
@@ -1622,15 +1782,26 @@ async fn undo_enhance(
     ex.enhanced_from = None;
     ex.enhanced_pages.clear();
     ex.streak_pages.clear();
+    ex.straightened.clear();
+    ex.removed.clear();
     ex.no_enhance = true;
-    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
+    // The original is not cropped.
+    ex.cropped.clear();
+    ex.by_hand = false;
+    read_again(st, s, id, &ex)?;
+    erase(st, orig).await?;
+    resume_pending(st, s);
+    Ok(Json(json!({ "restored": [id] })))
+}
+
+/// Notes what the person changed; `resume_pending` then reads the document again.
+fn read_again(st: &AppState, s: &Session, id: &str, ex: &Extracted) -> Result<(), ApiError> {
+    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(ex)?);
     st.db
         .lock()
         .expect("db lock")
         .execute("UPDATE documents SET extracted = ?1, prepared = 0 WHERE id = ?2", rusqlite::params![sealed, id])?;
-    erase(st, orig).await?;
-    resume_pending(st, s);
-    Ok(Json(json!({ "restored": [id] })))
+    Ok(())
 }
 
 /// The owner's photo scans that may go to Immich and are not there yet: id, when filed, and their photos.
@@ -1890,12 +2061,7 @@ pub async fn split_document(
     if !crate::extract::is_pdf(&pdf) {
         return Err(ApiError::Conflict("only PDFs can be split"));
     }
-    let count = st
-        .extractor
-        .pdf(&["count"], &pdf)
-        .await
-        .and_then(|c| String::from_utf8(c).ok()?.trim().parse::<usize>().ok())
-        .ok_or(ApiError::Conflict("the PDF could not be read"))?;
+    let count = page_count(&st, &pdf).await?;
     if at.is_empty() || at.iter().any(|&p| p < 2 || p as usize > count) {
         return Err(ApiError::BadRequest("at: pages from 2 to the page count"));
     }
@@ -1909,6 +2075,136 @@ pub async fn split_document(
         .ok_or(ApiError::Conflict("the PDF could not be split there"))?;
     trash(&st, &[id.as_str()])?;
     Ok(Json(json!({ "ids": ids })))
+}
+
+/// The part of a page to keep, as shares (0 to 1) of the page as it is shown.
+#[derive(Deserialize)]
+pub struct CropPage {
+    page: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Deserialize)]
+pub struct CropPages {
+    pages: Vec<CropPage>,
+}
+
+/// The document's file as a PDF to change by hand, once nothing is reading it any more.
+async fn to_change(st: &AppState, s: &Arc<Session>, id: &str) -> Result<(Extracted, Vec<u8>), ApiError> {
+    let (_, ex) = owned_extracted(st, s, id)?;
+    let ready: bool = st.db.lock().expect("db lock").query_row(
+        "SELECT status != 'pending' AND prepared >= ?2 FROM documents WHERE id = ?1",
+        rusqlite::params![id, PREPARED],
+        |r| r.get(0),
+    )?;
+    let ex = ex.filter(|_| ready).ok_or(ApiError::Conflict("document is still being read"))?;
+    let pdf = plaintext(st, s, id).await?;
+    if !crate::extract::is_pdf(&pdf) {
+        return Err(ApiError::Conflict("only the pages of PDFs can be changed"));
+    }
+    Ok((ex, pdf))
+}
+
+/// Shows only the given part of these pages and reads the document again.
+pub async fn crop(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CropPages>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    // A strip thinner than a hundredth is a slip of the hand.
+    let sane = |c: &CropPage| {
+        c.page > 0 && c.x >= 0.0 && c.y >= 0.0 && c.w >= 0.01 && c.h >= 0.01 && c.x + c.w <= 1.001 && c.y + c.h <= 1.001
+    };
+    if body.pages.is_empty() || body.pages.len() > 1000 || !body.pages.iter().all(sane) {
+        return Err(ApiError::BadRequest("pages: the part to keep of each, from 0 to 1"));
+    }
+    let (mut ex, pdf) = to_change(&st, &s, &id).await?;
+    let spec: Vec<String> = body.pages.iter().map(|c| format!("{}:{}:{}:{}:{}", c.page, c.x, c.y, c.w, c.h)).collect();
+    let cut = st
+        .extractor
+        .pdf(&["crop", &spec.join(",")], &pdf)
+        .await
+        .ok_or(ApiError::Conflict("the PDF could not be cropped"))?;
+    replace_file(&st, &s, &id, &cut).await?;
+    ex.cropped.extend(body.pages.iter().map(|c| c.page));
+    ex.cropped.sort_unstable();
+    ex.cropped.dedup();
+    ex.sha256 = sha256_hex(&cut);
+    read_again(&st, &s, &id, &ex)?;
+    resume_pending(&st, &s);
+    Ok(Json(json!({ "cropped": ex.cropped })))
+}
+
+/// The whole pages again.
+pub async fn uncrop(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (mut ex, pdf) = to_change(&st, &s, &id).await?;
+    if ex.cropped.is_empty() {
+        return Err(ApiError::Conflict("nothing to undo"));
+    }
+    let whole = st.extractor.pdf(&["uncrop"], &pdf).await.ok_or(ApiError::Conflict("the PDF could not be read"))?;
+    replace_file(&st, &s, &id, &whole).await?;
+    ex.cropped.clear();
+    ex.sha256 = sha256_hex(&whole);
+    read_again(&st, &s, &id, &ex)?;
+    resume_pending(&st, &s);
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct RemovePages {
+    pages: Vec<u32>,
+}
+
+/// Takes these pages out of the document and reads it again; the original goes to the bin.
+pub async fn remove_pages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RemovePages>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let mut gone = body.pages;
+    gone.sort_unstable();
+    gone.dedup();
+    let meta = meta_of(&st, &s, &id).ok_or(ApiError::NotFound)?;
+    let (mut ex, pdf) = to_change(&st, &s, &id).await?;
+    let count = page_count(&st, &pdf).await?;
+    if gone.is_empty() || gone.len() >= count || gone.iter().any(|&n| n < 1 || n as usize > count) {
+        return Err(ApiError::BadRequest("pages: some of the document's pages, not all"));
+    }
+    let left = leave_out(&st, &pdf, count, &gone).await.ok_or(ApiError::Conflict("the PDF could not be changed"))?;
+    let earlier = ex.enhanced_from.clone();
+    let orig = keep_original(&st, &s, &id, &meta, earlier.as_deref(), &pdf).await?;
+    if earlier.as_deref() != Some(orig.as_str()) {
+        // The original of now, whatever was left out before.
+        ex.removed.clear();
+    }
+    replace_file(&st, &s, &id, &left).await?;
+    ex.enhanced_from = Some(orig);
+    ex.without(&gone);
+    ex.by_hand = true;
+    ex.sha256 = sha256_hex(&left);
+    read_again(&st, &s, &id, &ex)?;
+    resume_pending(&st, &s);
+    Ok(Json(json!({ "removed": ex.removed })))
+}
+
+async fn page_count(st: &AppState, pdf: &[u8]) -> Result<usize, ApiError> {
+    st.extractor
+        .pdf(&["count"], pdf)
+        .await
+        .and_then(|c| String::from_utf8(c).ok()?.trim().parse().ok())
+        .ok_or(ApiError::Conflict("the PDF could not be read"))
 }
 
 #[derive(Deserialize)]

@@ -7,6 +7,8 @@ import { AreasDialog } from "./dialogs/AreasDialog";
 import { ImmichDialog, PairDialog, RevokeDialog } from "./dialogs/Connections";
 import { UpdateDialog } from "./dialogs/UpdateDialog";
 import { DocumentPanel } from "./document/DocumentPanel";
+import { CropDialog } from "./document/CropDialog";
+import { RemovePagesDialog } from "./document/RemovePagesDialog";
 import { SplitDialog } from "./document/SplitDialog";
 import { euro } from "./format";
 import { Inbox } from "./inbox/Inbox";
@@ -73,7 +75,11 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   const [suggestions, setSuggestions] = useState<api.Suggestion[]>([]);
   // Kept apart from the list, so a search that leaves it out does not close it.
   const [open, setOpen] = useState<{ doc: api.Doc; edit: boolean } | null>(null);
+  // The list as it was when the open document was last in it: ticking it off must not lose the way on.
+  const [trail, setTrail] = useState<string[]>([]);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
+  const [removing, setRemoving] = useState<api.Doc | null>(null);
+  const [cropping, setCropping] = useState<api.Doc | null>(null);
   const [splitting, setSplitting] = useState<{ doc: api.Doc; cuts: number[] } | null>(null);
   const [link, setLink] = useState<"pair" | "revoke" | "immich" | "update" | null>(null);
   const [updates, setUpdates] = useState<api.Updates | null>(null);
@@ -271,6 +277,8 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       find,
       open: openDoc,
       split: (doc, cuts) => setSplitting({ doc, cuts }),
+      crop: setCropping,
+      removePages: setRemoving,
       ack,
       changed,
       fail,
@@ -300,6 +308,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     history.replaceState(null, "", location.pathname + location.search);
   }, [linked, all]);
 
+  const page = PAGES.includes(view);
   const from = today();
   const items = useMemo(
     () => inboxItems(all ?? [], { done, now: new Date(), immich: !!immich?.connected }),
@@ -451,12 +460,44 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
     void each(docs, (d) => api.setAreas(d.id, [...d.areas, area]), `${n(docs.length)} nach „${name}“.`);
   };
 
+  // The documents in the order of the view, for going on to the next one.
+  const order = useMemo(
+    () => (view === "inbox" ? [...new Set(items.map((i) => i.doc.id))] : page ? [] : groups.flatMap(([, docs]) => docs.map((d) => d.id))),
+    [view, items, page, groups],
+  );
+  const openId = open?.doc.id;
+  if (openId && order.includes(openId) && order !== trail) setTrail(order);
+  const way = trail.includes(openId ?? "") ? trail.filter((id) => id === openId || order.includes(id)) : [];
+  const at = way.indexOf(openId ?? "");
+  const step = (by: 1 | -1) => {
+    const next = all?.find((d) => d.id === way[at + by]) ?? hits?.find((d) => d.id === way[at + by]);
+    if (!next) return;
+    openDoc(next);
+    // The list beside it follows.
+    document.getElementById(`doc-${next.id}`)?.scrollIntoView({ block: "nearest" });
+  };
+  const stepNow = useRef(step);
+  useEffect(() => {
+    stepNow.current = step;
+  });
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (e: KeyboardEvent) => {
+      const by = e.key.toLowerCase() === "j" ? 1 : e.key.toLowerCase() === "k" ? -1 : 0;
+      if (!by || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+      if ((e.target as HTMLElement).closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu]") || document.querySelector("dialog[open], [role=dialog]")) return;
+      e.preventDefault();
+      stepNow.current(by);
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [openId]);
+
   const close = () => {
     if (open) backTo.current = open.doc.id;
     setOpen(null);
   };
   const upload = { onFiles: (f: File[]) => void uploadFiles(f), uploading, error: uploadError };
-  const page = PAGES.includes(view);
   const panel = selected && (
     <DocumentPanel
       key={selected.id}
@@ -466,6 +507,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       backLabel={view === "inbox" ? "Eingang" : view === "vehicles" ? "Fahrzeuge" : view === "more" || view === "trash" ? "Zurück" : title}
       backAlways={page}
       onClose={close}
+      around={way.length > 1 ? { at, of: way.length, step } : null}
     />
   );
   const tab = view === "inbox" ? "inbox" : view === "vehicles" ? "vehicles" : view === "all" ? "docs" : "more";
@@ -606,6 +648,38 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
         <div className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-card border-2 border-dashed border-accent bg-accent-tint/70 text-lg font-bold text-accent-ink">
           Loslassen zum Hochladen
         </div>
+      )}
+      {removing && (
+        <RemovePagesDialog
+          doc={removing}
+          onClose={() => setRemoving(null)}
+          onDone={(count) => {
+            const id = removing.id;
+            setRemoving(null);
+            toasts.show(`${count === 1 ? "1 Seite" : `${count} Seiten`} entfernt. Das Original liegt im Papierkorb.`, {
+              tone: "success",
+              action: { label: "Rückgängig", run: () => void api.undo(id, "pages").then(() => reload.current(), fail) },
+            });
+            reload.current();
+          }}
+          onError={fail}
+        />
+      )}
+      {cropping && (
+        <CropDialog
+          doc={cropping}
+          onClose={() => setCropping(null)}
+          onDone={() => {
+            const id = cropping.id;
+            setCropping(null);
+            toasts.show("Zugeschnitten. Der Text wird neu gelesen.", {
+              tone: "success",
+              action: { label: "Rückgängig", run: () => void api.uncrop(id).then(() => changed(), fail) },
+            });
+            changed();
+          }}
+          onError={fail}
+        />
       )}
       {splitting && (
         <SplitDialog

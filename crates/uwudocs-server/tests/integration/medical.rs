@@ -112,6 +112,22 @@ async fn a_ct_zip_opens_as_pdf_and_stays_what_it_is() {
     assert!(s == StatusCode::OK && pdf.starts_with(b"%PDF"));
     let (s, page) = get(&t, &token, format!("/api/documents/{id}/pages/1")).await;
     assert!(s == StatusCode::OK && !page.is_empty());
+    let (_, ct) = get(&t, &token, format!("/api/documents/{id}/ct")).await;
+    let ct: Value = serde_json::from_slice(&ct).unwrap();
+    assert_eq!((&ct["series"][0]["count"], &ct["series"][0]["volume"]), (&2.into(), &false.into()), "{ct}");
+    for _ in 0..2 {
+        // Made, then from the cache.
+        let (s, volume) = get(&t, &token, format!("/api/documents/{id}/ct/0")).await;
+        let parts = uwudocs_server::picture::frames(&volume).unwrap();
+        assert!(s == StatusCode::OK && parts[0].starts_with(b"{\"size\":[2,2,2]"));
+    }
+    let (s, one) = get(&t, &token, format!("/api/documents/{id}/ct/0/1")).await;
+    assert_eq!(
+        (s, uwudocs_server::picture::frames(&one).unwrap()[1]),
+        (StatusCode::OK, &[0, 0, 0, 4, 0, 8, 0, 12][..])
+    );
+    assert_eq!(get(&t, &token, format!("/api/documents/{id}/ct/0/2")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&t, &token, format!("/api/documents/{id}/ct/1")).await.0, StatusCode::NOT_FOUND);
     assert!(get(&t, &token, format!("/api/documents/{id}")).await.1 == zip, "the original is untouched");
 }
 

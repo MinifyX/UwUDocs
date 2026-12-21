@@ -1,5 +1,6 @@
 // The sealed API from the browser. Sealing and opening run in uwudocs-wasm, the same Rust code
 // as the apps; this file only fetches, keeps the pinned server key and the session.
+import { int16, parts, type Picture, type Volume } from "./viewer/ct";
 import init, { seal } from "./wasm/uwudocs_wasm.js";
 
 const PIN_KEY = "uwudocs.serverKey";
@@ -24,6 +25,7 @@ export type Kind =
   | "insurance"
   | "certificate"
   | "vehicle"
+  | "manual"
   | "other";
 
 export interface Fields {
@@ -73,12 +75,18 @@ export interface Doc {
   trashed_at: number | null;
   /** CT, MRI or X-ray pictures (DICOM), shown as the PDF the server makes of them. */
   dicom?: boolean;
+  /** Pages cropped by hand; `file` changes with the stored file. */
+  cropped?: number[];
+  file?: string;
   /** A scan of photos only, on its way to Immich. */
   photos?: Photos | null;
   /** Pages changed on their own (the original lies in the bin): of them made readable, and with scanner streaks wiped out. */
   enhanced?: number[];
   lightened?: number[];
   streaks?: number[];
+  /** Turned level; left out (as numbered in the original): empty ones and those taken out by hand. */
+  straightened?: number[];
+  removed?: number[];
   /** Pages (from 1) where another document may begin: a question to the person. */
   split_at?: number[];
   /** An important paper (certificate, ID, will …): found by the server or set by hand. */
@@ -262,7 +270,8 @@ export const restore = (id: string) => json("POST", `/api/documents/${id}/restor
 /** Deletes a document in the bin for good. */
 export const purge = (id: string) => json("DELETE", `/api/trash/${id}`);
 /** Undoes a split (from any part) or a merge. */
-export const undo = (id: string) => json("POST", `/api/documents/${id}/undo`);
+/** "pages": what was done to its pages; "made": the split or merge it was made by. */
+export const undo = (id: string, what: "pages" | "made") => json("POST", `/api/documents/${id}/undo`, { what });
 /** The person says a note is wrong, for good. */
 export const dismiss = (id: string, what: "quality" | "duplicate" | "merge" | "photo" | "split" | "purchase") =>
   json("POST", `/api/documents/${id}/dismiss`, { what });
@@ -273,6 +282,13 @@ export const merge = (id: string, withId?: string) =>
 export const split = (id: string, at?: number[]) =>
   json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
 /** Page `n` of a PDF as a small JPEG, as an object URL the caller revokes. */
+/** Keeps only these parts of the pages (shares of the page, 0 to 1); `uncrop` shows them whole again. */
+export const crop = (id: string, pages: { page: number; x: number; y: number; w: number; h: number }[]) =>
+  json("POST", `/api/documents/${id}/crop`, { pages });
+/** Takes these pages out; the original goes to the bin. */
+export const removePages = (id: string, pages: number[]) => json("POST", `/api/documents/${id}/remove-pages`, { pages });
+export const uncrop = (id: string) => json("DELETE", `/api/documents/${id}/crop`);
+
 export const pagePicture = async (id: string, n: number, large = false) =>
   URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}${large ? "?large=true" : ""}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
@@ -348,6 +364,31 @@ export const rejectSuggestion = (id: string) => json("POST", `/api/imports/sugge
 export const intakeStatus = () => json<{ connections: number }>("GET", "/api/intake/status");
 /** The pinned server key, as UwUMail pins it too. */
 export const pinnedKey = () => localStorage.getItem(PIN_KEY);
+/** Slices of a CT, MRI or X-ray study that belong together. */
+export interface CtSeries {
+  name: string;
+  modality: string;
+  /** They fill a body and can be cut in every direction. */
+  volume: boolean;
+  count: number;
+  /** The axis they were taken along: 0 to the left side, 1 to the back, 2 to the head. */
+  along: number;
+  window: [number, number] | null;
+  invert: boolean;
+}
+export const ct = (id: string) => json<{ series: CtSeries[] }>("GET", `/api/documents/${id}/ct`).then((r) => r.series);
+/** A series as a volume, small enough for the browser. */
+export async function ctVolume(id: string, series: number): Promise<Volume> {
+  const [head, packed] = parts(await call("GET", `/api/documents/${id}/ct/${series}`));
+  const raw = new Blob([packed as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return { ...(JSON.parse(head) as Pick<Volume, "size" | "spacing">), data: new Int16Array(await new Response(raw).arrayBuffer()) };
+}
+/** One slice in full. */
+export async function ctSlice(id: string, series: number, slice: number): Promise<Picture> {
+  const [head, values] = parts(await call("GET", `/api/documents/${id}/ct/${series}/${slice}`));
+  const [w, h] = (JSON.parse(head) as { size: [number, number] }).size;
+  return { w, h, data: int16(values) };
+}
 export const download = (id: string) => call("GET", `/api/documents/${id}`);
 /** Any document as a PDF the server makes of it (cached there). */
 export const officePdf = (id: string) => call("GET", `/api/documents/${id}/pdf`);

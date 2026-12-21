@@ -34,16 +34,19 @@ export function decodeText(bytes: Uint8Array) {
 const pagesWord = (ns: readonly number[]) => (ns.length === 1 ? `Seite ${ns[0]}` : `Seiten ${ns.join(", ")}`);
 
 /** What the server did to which pages on its own, in words: "Seite 3: Scanner-Streifen entfernt, das Original liegt im Papierkorb." */
-export function enhancedText(d: { enhanced?: number[]; lightened?: number[]; streaks?: number[] }): string {
+export function enhancedText(d: { enhanced?: number[]; lightened?: number[]; streaks?: number[]; straightened?: number[]; removed?: number[] }): string {
   const pages = d.enhanced ?? [];
   const streaks = d.streaks ?? [];
+  const straight = d.straightened ?? [];
+  const removed = d.removed ?? [];
   // From an older server: every page listed was made lighter.
   const lightened = d.lightened ?? pages;
   const groups = new Map<string, number[]>();
   for (const n of pages) {
-    const what = [streaks.includes(n) && "Scanner-Streifen entfernt", lightened.includes(n) && "aufgebessert"].filter(Boolean).join(" und ");
+    const what = [straight.includes(n) && "gerade gerückt", streaks.includes(n) && "Scanner-Streifen entfernt", lightened.includes(n) && "aufgebessert"].filter(Boolean).join(", ").replace(/, ([^,]*)$/, " und $1");
     groups.set(what, [...(groups.get(what) ?? []), n]);
   }
-  const done = [...groups].map(([what, ns]) => (what === "aufgebessert" ? `${pagesWord(ns)} aufgebessert` : `${pagesWord(ns)}: ${what}`));
+  const done = [...groups].map(([what, ns]) => (what === "aufgebessert" || what === "gerade gerückt" ? `${pagesWord(ns)} ${what}` : `${pagesWord(ns)}: ${what}`));
+  if (removed.length) done.push(`${pagesWord(removed)} vom Original weggelassen`);
   return `${done.join("; ")}, das Original liegt im Papierkorb.`;
 }

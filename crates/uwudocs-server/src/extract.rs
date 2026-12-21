@@ -228,6 +228,15 @@ fn layers(layer: &str) -> Vec<&str> {
     layers
 }
 
+/// How a page looks (see `picture::tilt` and its neighbours).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Look {
+    /// Degrees clockwise that would level its lines.
+    pub tilt: f32,
+    pub empty: bool,
+    pub streaks: bool,
+}
+
 /// A page without a usable text layer: drawn and read by OCR.
 fn scanned(layer: Option<&str>) -> bool {
     layer.is_none_or(|l| letters(l) < MIN_TEXT_CHARS || uwudocs_recognize::pages::garbled(l))
@@ -464,10 +473,17 @@ impl Extractor {
         Some((jpeg.to_vec(), u32::try_from(w).ok()?, u32::try_from(h).ok()?, page, streaks))
     }
 
-    /// Whether page `n` has scanner streaks; nothing is read.
-    pub async fn has_streaks(&self, pdf: &[u8], n: u32) -> bool {
-        let Some(ppm) = self.render_colour(pdf, n).await else { return false };
-        self.run(&self.pdftool, &["picture", "streaks"], &ppm, MAX_PICTURE).await.is_some_and(|out| !out.is_empty())
+    /// What page `n` looks like; nothing is read.
+    pub async fn look(&self, pdf: &[u8], n: u32) -> Option<Look> {
+        let ppm = self.render_colour(pdf, n).await?;
+        let out = self.run(&self.pdftool, &["picture", "look"], &ppm, MAX_OUTPUT).await?;
+        let out = String::from_utf8_lossy(&out);
+        let mut f = out.split_whitespace();
+        Some(Look {
+            tilt: f.next()?.parse().ok()?,
+            empty: f.next()? == "1",
+            streaks: f.next()?.parse::<u32>().ok()? > 0,
+        })
     }
 
     /// The pages (from 1) of a PDF with `pages` pages that are scans: no usable text layer.
@@ -587,6 +603,13 @@ impl Extractor {
         let limit = crate::documents::MAX_UPLOAD as u64;
         let pdf = self.run_for(DICOM_TIMEOUT, &self.pdftool, &["dicom", "pdf"], input, limit).await;
         pdf.filter(|b| is_pdf(b)).ok_or(FAILED)
+    }
+
+    /// Runs `dicom <args>` (see `ct`) on a study; one after the other with other conversions.
+    pub async fn dicom_ct(&self, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+        let _turn = self.converting.acquire().await.ok()?;
+        let args: Vec<&str> = std::iter::once("dicom").chain(args.iter().copied()).collect();
+        self.run_for(DICOM_TIMEOUT, &self.pdftool, &args, input, crate::documents::MAX_UPLOAD as u64).await
     }
 
     /// The PDF written anew by Poppler, which reads many damaged ones; None when it cannot either.

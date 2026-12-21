@@ -23,6 +23,7 @@ const KINDS: &[(&[&str], Kind)] = &[
     (&["versicherung", "insurance"], Kind::Insurance),
     (&["bescheinigung", "zeugnis", "urkunde", "certificate"], Kind::Certificate),
     (&["fahrzeug", "auto", "kfz", "vehicle"], Kind::Vehicle),
+    (&["anleitung", "bedienungsanleitung", "handbuch", "manual"], Kind::Manual),
     (&["sonstiges", "other"], Kind::Other),
 ];
 

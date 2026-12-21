@@ -6,6 +6,7 @@ import { decodeText, viewKind, type ViewKind } from "../document/kind";
 import { range } from "../document/pages";
 import { message, saveBlob, toasts } from "../ui";
 import { EndTools, HelpDialog, Toolbar, WIDE, ZoomTools, clampZoom, step, useFullscreen, usePrefs, useSize, useZoomGestures, zoomOf, type Frame } from "./common";
+import { CtView } from "./CtView";
 import { MailView } from "./MailView";
 import { PdfPage, PdfView, ServerPages, usePdf } from "./PdfView";
 import "./viewer.css";
@@ -46,15 +47,15 @@ function useBytes(load: (() => Promise<Uint8Array>) | null, key: string) {
 
 /** The ways to show a document, best first: as what it is, as the PDF the server makes of it (which it can of
  * every file), as the server's pictures of the pages (where the browser cannot draw PDFs). */
-type Way = ViewKind | "pictures";
-const waysOf = (kind: ViewKind): Way[] => (kind === "office" ? ["office", "pictures"] : [kind, "office", "pictures"]);
+type Way = ViewKind | "pictures" | "ct";
+const waysOf = (kind: ViewKind, ct: boolean): Way[] => (ct ? ["ct", "office", "pictures"] : kind === "office" ? ["office", "pictures"] : [kind, "office", "pictures"]);
 
-/** Which way is on; `next` after one failed, `again` starts over. */
-function useWay(doc: api.Doc) {
+/** `slices`: a CT or MRI may open in its own view. Which way is on; `next` after one failed, `again` starts over. */
+function useWay(doc: api.Doc, slices = false) {
   const key = `${doc.id}:${doc.enhanced?.join() ?? ""}`;
   const [state, setState] = useState({ key, failed: 0, round: 0 });
   const now = state.key === key ? state : { key, failed: 0, round: 0 };
-  const ways = waysOf(viewKind(doc));
+  const ways = waysOf(viewKind(doc), slices && !!doc.dicom);
   const way = ways[Math.min(now.failed, ways.length - 1)]!;
   const { failed, round } = now;
   const next = useCallback(() => setState({ key, failed: failed + 1, round }), [key, failed, round]);
@@ -67,18 +68,19 @@ function useWay(doc: api.Doc) {
  * server makes of it. What cannot be shown one way is shown the next (see `Way`).
  */
 export default function Viewer({ doc, file, page, query, onExpand, className = "" }: ViewerProps) {
-  const { way, key, next, again } = useWay(doc);
+  const { way, key, next, again } = useWay(doc, true);
   const root = useRef<HTMLDivElement>(null);
   const fullscreen = useFullscreen(root);
   const [help, setHelp] = useState(false);
   const loaded = useBytes(
-    way === "office" ? () => api.officePdf(doc.id) : way === "mail" || way === "pictures" || file ? null : () => api.download(doc.id),
+    way === "office" ? () => api.officePdf(doc.id) : way === "mail" || way === "pictures" || way === "ct" || file ? null : () => api.download(doc.id),
     key,
   );
   const bytes = way === "office" ? loaded?.bytes : (file ?? loaded?.bytes);
   const serverPage = useCallback((n: number) => api.pagePicture(doc.id, n, true), [doc.id]);
 
   const frame: Frame = {
+    slices: doc.dicom && way !== "ct" ? again : undefined,
     download: () => {
       void (async () => {
         try {
@@ -96,6 +98,7 @@ export default function Viewer({ doc, file, page, query, onExpand, className = "
 
   let body;
   if (way === "mail") body = <MailView id={doc.id} frame={frame} onFail={next} />;
+  else if (way === "ct") body = <CtView key={doc.id} id={doc.id} frame={frame} onPages={next} onFail={next} />;
   else if (way === "pictures") body = <Plain frame={frame}><Pictures doc={doc} again={again} /></Plain>;
   else if (loaded?.error)
     body = (

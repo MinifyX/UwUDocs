@@ -32,6 +32,12 @@ describe("enhancedText", () => {
   it("says what was done to which page", () => {
     expect(enhancedText({ enhanced: [1, 2] })).toBe("Seiten 1, 2 aufgebessert, das Original liegt im Papierkorb.");
     expect(enhancedText({ enhanced: [3], lightened: [], streaks: [3] })).toBe("Seite 3: Scanner-Streifen entfernt, das Original liegt im Papierkorb.");
+    expect(enhancedText({ enhanced: [2], lightened: [], straightened: [2], removed: [3, 5] })).toBe(
+      "Seite 2 gerade gerückt; Seiten 3, 5 vom Original weggelassen, das Original liegt im Papierkorb.",
+    );
+    expect(enhancedText({ enhanced: [1], lightened: [1], straightened: [1], streaks: [1] })).toBe(
+      "Seite 1: gerade gerückt, Scanner-Streifen entfernt und aufgebessert, das Original liegt im Papierkorb.",
+    );
     expect(enhancedText({ enhanced: [1, 2, 4], lightened: [1, 2], streaks: [2, 4] })).toBe(
       "Seite 1 aufgebessert; Seite 2: Scanner-Streifen entfernt und aufgebessert; Seite 4: Scanner-Streifen entfernt, das Original liegt im Papierkorb.",
     );
