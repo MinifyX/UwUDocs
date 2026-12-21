@@ -92,6 +92,8 @@ const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL DEFAULT (unixepoch())
     ) STRICT;
     CREATE INDEX intake_log_owner ON intake_log(owner, at);",
+    // 13: Office files, HEIC photos and Outlook mails are read now: try unreadable ones again.
+    "UPDATE documents SET status = 'pending' WHERE status = 'unreadable';",
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

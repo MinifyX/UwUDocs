@@ -29,7 +29,7 @@ const LOCKED: &str = "Diese Datei ist mit einem Passwort geschützt und lässt s
 const BROKEN: &str = "Diese Datei ist beschädigt oder unvollständig. Das hier ließ sich noch lesen:";
 const FOREIGN: &str = "Für diese Art Datei gibt es keine Ansicht. Das steckt darin:";
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum Way {
     Pdf,
     /// Through LibreOffice, with this extension.
@@ -379,11 +379,9 @@ async fn office(ex: &Extractor, bytes: &[u8], ext: &str) -> Option<Vec<u8>> {
     Some(pdf)
 }
 
-/// The file as a PDF, whatever it is, and whether that is worth keeping (a program that failed may
-/// work the next time). `text` is what was read from it, for files nothing can draw.
-pub(crate) async fn pdf(ex: &Extractor, bytes: &[u8], name: &str, ct: &str, text: &str) -> (Vec<u8>, bool) {
-    let way = way(bytes, name, ct);
-    let drawn = match way {
+/// As a PDF by the programs for its kind; None when there is none or it failed.
+async fn drawn(ex: &Extractor, bytes: &[u8], way: Way) -> Option<Vec<u8>> {
+    match way {
         Way::Pdf => ex.repaired_pdf(bytes).await,
         Way::Office(ext @ ("csv" | "tsv")) => table(ex, bytes, ext).await,
         Way::Office(ext) => office(ex, bytes, ext).await,
@@ -394,8 +392,30 @@ pub(crate) async fn pdf(ex: &Extractor, bytes: &[u8], name: &str, ct: &str, text
         },
         Way::Jpeg2000 => jpeg2000(bytes),
         _ => None,
+    }
+}
+
+/// The text of files that are neither PDF nor a picture OCR takes as it is: Office files, HEIC
+/// photos, Outlook mails, texts in old encodings. None: not one of these, or nothing came out.
+// shortcut: one text for the whole file. As pages they would be taken for scans to split.
+pub(crate) async fn text(ex: &Extractor, bytes: &[u8], name: &str, ct: &str) -> Option<String> {
+    let text = match way(bytes, name, ct) {
+        Way::Text | Way::Office("csv" | "tsv") => decode(bytes)?,
+        Way::Outlook => outlook(bytes)?,
+        way @ (Way::Office(_) | Way::Heif | Way::Jpeg2000) => {
+            let pdf = drawn(ex, bytes, way).await?;
+            ex.text(&pdf).await?.replace(crate::extract::PAGE_BREAK, "\n")
+        }
+        _ => return None,
     };
-    if let Some(pdf) = drawn {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The file as a PDF, whatever it is, and whether that is worth keeping (a program that failed may
+/// work the next time). `text` is what was read from it, for files nothing can draw.
+pub(crate) async fn pdf(ex: &Extractor, bytes: &[u8], name: &str, ct: &str, text: &str) -> (Vec<u8>, bool) {
+    let way = way(bytes, name, ct);
+    if let Some(pdf) = drawn(ex, bytes, way).await {
         return (pdf, true);
     }
     let locked = way == Way::Locked || (way == Way::Pdf && bytes.windows(8).any(|w| w == b"/Encrypt"));
@@ -523,10 +543,13 @@ mod tests {
         let took = start.elapsed().as_millis();
         let pages = Document::load_mem(&pdf).map_or(0, |d| d.get_pages().len());
         let drawn = ex.thumbnail(&pdf, 1, false).await.is_some();
+        let found = super::text(ex, &bytes, &name, "").await.unwrap_or_default().split_whitespace().count();
         let text = ex.text(&pdf).await.unwrap_or_default();
         let explained = [LOCKED, BROKEN, FOREIGN].iter().any(|t| text.contains(t.get(..20).unwrap()));
         let head: String = text.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
-        println!("{name}: {pages} S., own {own}, keep {keep}, erklärt {explained}, {took} ms: {head}");
+        println!(
+            "{name}: {pages} S., own {own}, keep {keep}, erklärt {explained}, {found} Wörter gelesen, {took} ms: {head}"
+        );
         (pages == 0 || !drawn).then_some(name)
     }
 

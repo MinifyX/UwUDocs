@@ -109,13 +109,14 @@ async fn office_files_are_converted_once_cached_encrypted_and_erased_with_the_do
     let id = upload(&t, &token, "Brief.docx", "application/octet-stream", b"PK\x03\x04 fake docx").await;
     read(&t, &token, &id).await;
     let runs = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
+    let reading = runs();
 
     for _ in 0..2 {
         let (s, b) = get(&t, &token, &format!("/api/documents/{id}/pdf")).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"%PDF-1.4 fake");
     }
-    assert_eq!(runs(), 1, "the second time comes from the cache");
+    assert_eq!(runs(), reading + 1, "the second time comes from the cache");
     let cache = t.data.join("blobs").join(format!("{id}.pdf"));
     assert!(!std::fs::read(&cache).unwrap().windows(4).any(|w| w == b"%PDF"), "cache is encrypted");
 
@@ -174,6 +175,25 @@ async fn every_document_can_be_shown_even_without_any_program() {
 }
 
 /// A page made without LibreOffice is only for now: with it back, the real one comes.
+#[tokio::test]
+async fn office_files_and_old_texts_are_read_too() {
+    let (t, _) = setup(None);
+    let token = login(&t).await;
+    // What pdftotext finds in the PDF the stand-in for LibreOffice makes.
+    let bin = t.data.parent().unwrap().join("bin");
+    fake_program(&bin, "pdftotext", "Rechnung Nr. 4711 vom 01.12.2026\nGesamtbetrag 42,00 EUR");
+    let docx = upload(&t, &token, "Brief.docx", "application/octet-stream", b"PK\x03\x04 fake").await;
+    read(&t, &token, &docx).await;
+    let old = upload(&t, &token, "alt.txt", "text/plain", b"Gr\xfc\xdfe aus K\xf6ln").await;
+    read(&t, &token, &old).await;
+    for (id, want) in [(docx, "4711"), (old, "Grüße aus Köln")] {
+        let r: Value =
+            serde_json::from_slice(&get(&t, &token, &format!("/api/documents/{id}/details")).await.1).unwrap();
+        assert_eq!(r["status"], "done", "{r}");
+        assert!(r["text"].as_str().unwrap().contains(want), "{r}");
+    }
+}
+
 #[tokio::test]
 async fn a_stopgap_is_not_kept() {
     let (t, _) = setup(Some("/nonexistent/soffice"));
