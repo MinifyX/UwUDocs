@@ -7,6 +7,7 @@ import { AreasDialog } from "./dialogs/AreasDialog";
 import { ImmichDialog, PairDialog, RevokeDialog } from "./dialogs/Connections";
 import { UpdateDialog } from "./dialogs/UpdateDialog";
 import { DocumentPanel } from "./document/DocumentPanel";
+import { CropDialog } from "./document/CropDialog";
 import { SplitDialog } from "./document/SplitDialog";
 import { euro } from "./format";
 import { Inbox } from "./inbox/Inbox";
@@ -74,6 +75,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
   // Kept apart from the list, so a search that leaves it out does not close it.
   const [open, setOpen] = useState<{ doc: api.Doc; edit: boolean } | null>(null);
   const [selection, setSelection] = useState<Selection>(NO_SELECTION);
+  const [cropping, setCropping] = useState<api.Doc | null>(null);
   const [splitting, setSplitting] = useState<{ doc: api.Doc; cuts: number[] } | null>(null);
   const [link, setLink] = useState<"pair" | "revoke" | "immich" | "update" | null>(null);
   const [updates, setUpdates] = useState<api.Updates | null>(null);
@@ -271,6 +273,7 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
       find,
       open: openDoc,
       split: (doc, cuts) => setSplitting({ doc, cuts }),
+      crop: setCropping,
       ack,
       changed,
       fail,
@@ -606,6 +609,22 @@ export function Workspace({ onLogout }: { onLogout: () => void }) {
         <div className="pointer-events-none fixed inset-3 z-50 grid place-items-center rounded-card border-2 border-dashed border-accent bg-accent-tint/70 text-lg font-bold text-accent-ink">
           Loslassen zum Hochladen
         </div>
+      )}
+      {cropping && (
+        <CropDialog
+          doc={cropping}
+          onClose={() => setCropping(null)}
+          onDone={() => {
+            const id = cropping.id;
+            setCropping(null);
+            toasts.show("Zugeschnitten. Der Text wird neu gelesen.", {
+              tone: "success",
+              action: { label: "Rückgängig", run: () => void api.uncrop(id).then(() => changed(), fail) },
+            });
+            changed();
+          }}
+          onError={fail}
+        />
       )}
       {splitting && (
         <SplitDialog

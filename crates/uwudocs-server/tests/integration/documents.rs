@@ -892,6 +892,52 @@ async fn scanner_streaks_are_wiped_out_and_can_be_undone() {
 }
 
 #[tokio::test]
+async fn pages_are_cropped_by_hand_and_whole_again() {
+    let t = setup_with("Zulassungsbescheinigung Teil I mit genug Text fuer eine Seite\x0c");
+    post_json(&t, "/api/setup", json!({"name": "mini", "password": PW, "setup_code": t.code})).await;
+    let (_, r) = post_json(&t, "/api/login", json!({"name": "mini", "password": PW})).await;
+    let token = r["token"].as_str().unwrap().to_owned();
+    let id = upload_file(&t, &token, "Schein.pdf", "application/pdf", pdf(&["Schein"])).await;
+    let before = wait_for(&t, &token, &id, |_| true).await;
+    assert_eq!(before["cropped"], json!([]));
+    let crop = |body: &str| {
+        authed("POST", &format!("/api/documents/{id}/crop"), &token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    for bad in [r#"{"pages":[]}"#, r#"{"pages":[{"page":1,"x":0.5,"y":0,"w":0.8,"h":1}]}"#] {
+        assert_eq!(call(&t, crop(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(call(&t, crop(r#"{"pages":[{"page":2,"x":0,"y":0,"w":1,"h":0.5}]}"#)).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&t, crop(r#"{"pages":[{"page":1,"x":0,"y":0.5,"w":1,"h":0.5}]}"#)).await.0, StatusCode::OK);
+    let media = async || {
+        let (_, file) =
+            call(&t, authed("GET", &format!("/api/documents/{id}"), &token).body(Body::empty()).unwrap()).await;
+        let doc = lopdf::Document::load_mem(&file).unwrap();
+        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+        page.get(b"MediaBox").ok().map(|b| b.as_array().unwrap()[3].as_float().unwrap())
+    };
+    let whole = 842.0;
+    assert_eq!(media().await, Some(whole / 2.0));
+    let after = wait_for(&t, &token, &id, |d| d["cropped"] == json!([1])).await;
+    assert_ne!(after["file"], before["file"]);
+    // Read again in the background; until then undoing is refused.
+    let mut status = StatusCode::CONFLICT;
+    for _ in 0..3000 {
+        let undo = authed("DELETE", &format!("/api/documents/{id}/crop"), &token).body(Body::empty()).unwrap();
+        status = call(&t, undo).await.0;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(media().await, Some(whole / 2.0));
+    assert_eq!(wait_for(&t, &token, &id, |d| d["cropped"] == json!([])).await["status"], "done");
+}
+
+#[tokio::test]
 async fn documents_read_before_are_looked_at_for_streaks_once() {
     let dir = tempfile::tempdir().unwrap();
     let page = dir.path().join("page.ppm");

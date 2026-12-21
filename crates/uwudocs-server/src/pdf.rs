@@ -95,6 +95,80 @@ pub fn append(a: &[u8], b: &[u8]) -> anyhow::Result<Vec<u8>> {
     save(doc)
 }
 
+/// The part of a page to keep: page number from 1, then left, top, width and height as shares (0
+/// to 1) of the page as it is shown, i.e. turned by its `Rotate`.
+pub type Crop = (u32, [f32; 4]);
+
+/// Where a cropped page keeps the boxes it had, for `uncrop`.
+const OLD_BOXES: [(&[u8], &[u8]); 2] = [(b"MediaBox", b"UwUMediaBox"), (b"CropBox", b"UwUCropBox")];
+
+/// Shows only a part of these pages. What lies outside stays in the file, so `uncrop` can undo it.
+pub fn crop(bytes: &[u8], crops: &[Crop]) -> anyhow::Result<Vec<u8>> {
+    let mut doc = load(bytes)?;
+    let pages = doc.get_pages();
+    for &(n, [x, y, w, h]) in crops {
+        let id = *pages.get(&n).ok_or_else(|| anyhow::anyhow!("no page {n}"))?;
+        let sane = x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= 1.001 && y + h <= 1.001;
+        anyhow::ensure!(sane, "part outside the page");
+        let media = inherited(&doc, id, b"MediaBox");
+        // The box may be written from any two opposite corners. Poppler draws the MediaBox.
+        let b = rect(&doc, media.clone()).unwrap_or([0.0, 0.0, 595.0, 842.0]);
+        let (l, r) = (b[0].min(b[2]), b[0].max(b[2]));
+        let (bot, top) = (b[1].min(b[3]), b[1].max(b[3]));
+        let (pw, ph) = (r - l, top - bot);
+        let turn = inherited(&doc, id, b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0).rem_euclid(360);
+        // As shares of the page lying as it is stored: from its left edge and from its top.
+        let (x, y, w, h) = match turn {
+            90 => (y, 1.0 - x - w, h, w),
+            180 => (1.0 - x - w, 1.0 - y - h, w, h),
+            270 => (1.0 - y - h, x, h, w),
+            _ => (x, y, w, h),
+        };
+        let part: Vec<Object> =
+            vec![(l + x * pw).into(), (top - (y + h) * ph).into(), (l + (x + w) * pw).into(), (top - y * ph).into()];
+        let old_crop = inherited(&doc, id, b"CropBox");
+        let page = doc.get_dictionary_mut(id)?;
+        // Cropped again: the first boxes are the whole page.
+        if !page.has(OLD_BOXES[0].1) {
+            let whole = media.unwrap_or_else(|| b.iter().map(|&v| v.into()).collect::<Vec<Object>>().into());
+            page.set(OLD_BOXES[0].1, whole);
+            if let Some(c) = old_crop {
+                page.set(OLD_BOXES[1].1, c);
+            }
+        }
+        page.set("MediaBox", part.clone());
+        page.set("CropBox", part);
+    }
+    save(doc)
+}
+
+/// Every cropped page whole again.
+pub fn uncrop(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut doc = load(bytes)?;
+    for id in doc.get_pages().into_values() {
+        let page = doc.get_dictionary_mut(id)?;
+        if !page.has(OLD_BOXES[0].1) {
+            continue;
+        }
+        for (key, kept) in OLD_BOXES {
+            page.remove(key);
+            if let Some(v) = page.remove(kept) {
+                page.set(key, v);
+            }
+        }
+    }
+    save(doc)
+}
+
+/// Four numbers, each maybe a reference.
+fn rect(doc: &Document, o: Option<Object>) -> Option<[f32; 4]> {
+    let o = o?;
+    let (_, list) = doc.dereference(&o).ok()?;
+    let v: Option<Vec<f32>> =
+        list.as_array().ok()?.iter().map(|v| doc.dereference(v).ok()?.1.as_float().ok()).collect();
+    v?.try_into().ok()
+}
+
 /// Pages replaced by pictures: `pictures` holds (page number from 1, JPEG, width, height in
 /// pixels). The page keeps its size; a turn it had is in the picture already, so it goes.
 pub fn images(bytes: &[u8], pictures: &[(u32, &[u8], u32, u32)]) -> anyhow::Result<Vec<u8>> {
@@ -207,7 +281,7 @@ pub fn page_count(bytes: &[u8]) -> anyhow::Result<usize> {
 }
 
 /// `uwudocs-server pdf rotate 1:90,3:180 | keep 1,2 | append <len of each but the last, comma-separated>
-/// | images … | count`. `append` takes PDFs and JPEGs.
+/// | images … | crop 1:x:y:w:h,… | uncrop | count`. `append` takes PDFs and JPEGs.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
@@ -237,6 +311,19 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             parts.push(rest);
             join(&parts)?
         }
+        // crop 1:0.1:0.2:0.5:0.5,3:…
+        (Some("crop"), Some(spec)) => {
+            let crops = spec
+                .split(',')
+                .map(|t| {
+                    let (n, part) = t.split_once(':').ok_or_else(|| anyhow::anyhow!("page:x:y:w:h"))?;
+                    let v: Vec<f32> = part.split(':').map(str::parse).collect::<Result<_, _>>()?;
+                    Ok((n.parse()?, v.try_into().map_err(|_| anyhow::anyhow!("page:x:y:w:h"))?))
+                })
+                .collect::<anyhow::Result<Vec<Crop>>>()?;
+            crop(&input, &crops)?
+        }
+        (Some("uncrop"), None) => uncrop(&input)?,
         (Some("count"), None) => page_count(&input)?.to_string().into_bytes(),
         // images 1:1654:2339,3:… ; stdin: the PDF, then each JPEG, as `picture::frames`.
         (Some("images"), Some(spec)) => {
@@ -253,7 +340,9 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             let pics: Vec<_> = specs.iter().zip(&parts[1..]).map(|(&(n, w, h), j)| (n, *j, w, h)).collect();
             images(parts[0], &pics)?
         }
-        _ => anyhow::bail!("pdf rotate <page:deg,…> | keep <pages> | append <len> | images <page:w:h,…> | count"),
+        _ => anyhow::bail!(
+            "pdf rotate <page:deg,…> | keep <pages> | append <len> | images <page:w:h,…> | crop <page:x:y:w:h,…> | uncrop | count"
+        ),
     };
     std::io::stdout().write_all(&out)?;
     Ok(())
@@ -337,6 +426,41 @@ pub(crate) mod tests {
         let doc = Document::load_mem(&out).unwrap();
         assert!(String::from_utf8_lossy(&doc.get_page_content(doc.get_pages()[&2])).contains("/Im0 Do"));
         assert!(join(&[&sample(&["eins"]), b"no pdf"]).is_err());
+    }
+
+    #[test]
+    fn pages_are_cropped_as_shown_and_whole_again() {
+        // The page is 595 × 842; kept is what is shown top left: a quarter of the width, half the height.
+        let boxes = |turn: i64| {
+            let pdf = rotate(&sample(&["eins", "zwei"]), &[(1, turn)]).unwrap();
+            let cut = crop(&pdf, &[(1, [0.0, 0.0, 0.25, 0.5])]).unwrap();
+            let doc = Document::load_mem(&cut).unwrap();
+            let (one, two) = (doc.get_pages()[&1], doc.get_pages()[&2]);
+            assert_eq!(rect(&doc, inherited(&doc, two, b"MediaBox")), Some([0.0, 0.0, 595.0, 842.0]));
+            let b = rect(&doc, inherited(&doc, one, b"MediaBox")).unwrap();
+            assert_eq!(Some(b), rect(&doc, inherited(&doc, one, b"CropBox")));
+            b
+        };
+        assert_eq!(boxes(0), [0.0, 421.0, 148.75, 842.0]);
+        // Turned clockwise, the page's bottom left corner is shown top left.
+        assert_eq!(boxes(90), [0.0, 0.0, 297.5, 210.5]);
+        assert_eq!(boxes(180), [446.25, 0.0, 595.0, 421.0]);
+        assert_eq!(boxes(270), [297.5, 631.5, 595.0, 842.0]);
+
+        let pdf = sample(&["eins"]);
+        let twice = crop(&crop(&pdf, &[(1, [0.0, 0.5, 1.0, 0.5])]).unwrap(), &[(1, [0.5, 0.0, 0.5, 1.0])]).unwrap();
+        let doc = Document::load_mem(&twice).unwrap();
+        let id = doc.get_pages()[&1];
+        assert_eq!(rect(&doc, inherited(&doc, id, b"MediaBox")), Some([297.5, 0.0, 595.0, 421.0]));
+        let whole = uncrop(&twice).unwrap();
+        let doc = Document::load_mem(&whole).unwrap();
+        let id = doc.get_pages()[&1];
+        assert_eq!(rect(&doc, inherited(&doc, id, b"MediaBox")), Some([0.0, 0.0, 595.0, 842.0]));
+        assert!(inherited(&doc, id, b"CropBox").is_none() && !doc.get_dictionary(id).unwrap().has(b"UwUMediaBox"));
+        for bad in [[0.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.6, 1.0], [-0.1, 0.0, 0.5, 0.5], [f32::NAN, 0.0, 0.5, 0.5]] {
+            assert!(crop(&pdf, &[(1, bad)]).is_err(), "{bad:?}");
+        }
+        assert!(crop(&pdf, &[(2, [0.0, 0.0, 0.5, 0.5])]).is_err());
     }
 
     #[test]

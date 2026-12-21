@@ -79,6 +79,10 @@ pub(crate) struct Extracted {
     pub(crate) enhanced_pages: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) streak_pages: Vec<u32>,
+    /// Pages (from 1) the person cropped (see `pdf::crop`): the file is as they want it, no longer
+    /// split, enhanced or taken for photos on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cropped: Vec<u32>,
     /// The person undid the enhancing: never again.
     #[serde(default)]
     pub(crate) no_enhance: bool,
@@ -319,6 +323,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     if pdf
         && !old.edited
         && !old.not_photo
+        && old.cropped.is_empty()
         && old.photos.is_none()
         && let Some(photos) = crate::immich::photo_document(&read.pages, &meta.filename)
     {
@@ -342,6 +347,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
     if pdf
         && !old.edited
         && !old.no_enhance
+        && old.cropped.is_empty()
         && meta.split_from.is_none()
         && meta.merged_from.is_empty()
         && meta.original_of.is_none()
@@ -407,6 +413,7 @@ async fn process(st: &AppState, s: &Arc<Session>, id: &str) {
         let blank: Vec<bool> = texts.iter().map(|t| uwudocs_recognize::pages::blank(t)).collect();
         if meta.split_from.is_none()
             && meta.merged_from.is_empty()
+            && old.cropped.is_empty()
             && !sure.is_empty()
             && split(st, s, id, &meta, &file, &blank, &sure).await.is_some()
         {
@@ -853,6 +860,7 @@ async fn has_streaks(st: &AppState, s: &Arc<Session>, id: &str) -> Option<bool> 
     let (_, ex) = sealed_extracted(st, s, id)?;
     if ex.edited
         || ex.no_enhance
+        || !ex.cropped.is_empty()
         || ex.photos.is_some()
         || meta.split_from.is_some()
         || !meta.merged_from.is_empty()
@@ -1080,6 +1088,9 @@ fn summary(
         }),
         "lightened": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.enhanced_pages[..]),
         "streaks": e.filter(|e| e.enhanced_from.is_some()).map_or(&[][..], |e| &e.streak_pages[..]),
+        "cropped": e.map_or(&[][..], |e| &e.cropped[..]),
+        // Changes with the stored file.
+        "file": e.map_or("", |e| e.sha256.get(..12).unwrap_or_default()),
         "trashed_at": trashed_at,
         "dicom": e.is_some_and(|e| e.health.as_deref() == Some("dicom")),
         "important": e.is_some_and(|e| e.important_by_hand.unwrap_or(e.important)),
@@ -1623,14 +1634,22 @@ async fn undo_enhance(
     ex.enhanced_pages.clear();
     ex.streak_pages.clear();
     ex.no_enhance = true;
-    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(&ex)?);
+    // The original is not cropped.
+    ex.cropped.clear();
+    read_again(st, s, id, &ex)?;
+    erase(st, orig).await?;
+    resume_pending(st, s);
+    Ok(Json(json!({ "restored": [id] })))
+}
+
+/// Notes what the person changed; `resume_pending` then reads the document again.
+fn read_again(st: &AppState, s: &Session, id: &str, ex: &Extracted) -> Result<(), ApiError> {
+    let sealed = s.data_key.seal(&extracted_aad(id), &serde_json::to_vec(ex)?);
     st.db
         .lock()
         .expect("db lock")
         .execute("UPDATE documents SET extracted = ?1, prepared = 0 WHERE id = ?2", rusqlite::params![sealed, id])?;
-    erase(st, orig).await?;
-    resume_pending(st, s);
-    Ok(Json(json!({ "restored": [id] })))
+    Ok(())
 }
 
 /// The owner's photo scans that may go to Immich and are not there yet: id, when filed, and their photos.
@@ -1909,6 +1928,89 @@ pub async fn split_document(
         .ok_or(ApiError::Conflict("the PDF could not be split there"))?;
     trash(&st, &[id.as_str()])?;
     Ok(Json(json!({ "ids": ids })))
+}
+
+/// The part of a page to keep, as shares (0 to 1) of the page as it is shown.
+#[derive(Deserialize)]
+pub struct CropPage {
+    page: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Deserialize)]
+pub struct CropPages {
+    pages: Vec<CropPage>,
+}
+
+/// The document's file as a PDF to crop, once nothing is reading it any more.
+async fn to_crop(st: &AppState, s: &Arc<Session>, id: &str) -> Result<(Extracted, Vec<u8>), ApiError> {
+    let (_, ex) = owned_extracted(st, s, id)?;
+    let ready: bool = st.db.lock().expect("db lock").query_row(
+        "SELECT status != 'pending' AND prepared >= ?2 FROM documents WHERE id = ?1",
+        rusqlite::params![id, PREPARED],
+        |r| r.get(0),
+    )?;
+    let ex = ex.filter(|_| ready).ok_or(ApiError::Conflict("document is still being read"))?;
+    let pdf = plaintext(st, s, id).await?;
+    if !crate::extract::is_pdf(&pdf) {
+        return Err(ApiError::Conflict("only PDFs can be cropped"));
+    }
+    Ok((ex, pdf))
+}
+
+/// Shows only the given part of these pages and reads the document again.
+pub async fn crop(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CropPages>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    // A strip thinner than a hundredth is a slip of the hand.
+    let sane = |c: &CropPage| {
+        c.page > 0 && c.x >= 0.0 && c.y >= 0.0 && c.w >= 0.01 && c.h >= 0.01 && c.x + c.w <= 1.001 && c.y + c.h <= 1.001
+    };
+    if body.pages.is_empty() || body.pages.len() > 1000 || !body.pages.iter().all(sane) {
+        return Err(ApiError::BadRequest("pages: the part to keep of each, from 0 to 1"));
+    }
+    let (mut ex, pdf) = to_crop(&st, &s, &id).await?;
+    let spec: Vec<String> = body.pages.iter().map(|c| format!("{}:{}:{}:{}:{}", c.page, c.x, c.y, c.w, c.h)).collect();
+    let cut = st
+        .extractor
+        .pdf(&["crop", &spec.join(",")], &pdf)
+        .await
+        .ok_or(ApiError::Conflict("the PDF could not be cropped"))?;
+    replace_file(&st, &s, &id, &cut).await?;
+    ex.cropped.extend(body.pages.iter().map(|c| c.page));
+    ex.cropped.sort_unstable();
+    ex.cropped.dedup();
+    ex.sha256 = sha256_hex(&cut);
+    read_again(&st, &s, &id, &ex)?;
+    resume_pending(&st, &s);
+    Ok(Json(json!({ "cropped": ex.cropped })))
+}
+
+/// The whole pages again.
+pub async fn uncrop(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let s = st.session(&headers)?;
+    let (mut ex, pdf) = to_crop(&st, &s, &id).await?;
+    if ex.cropped.is_empty() {
+        return Err(ApiError::Conflict("nothing to undo"));
+    }
+    let whole = st.extractor.pdf(&["uncrop"], &pdf).await.ok_or(ApiError::Conflict("the PDF could not be read"))?;
+    replace_file(&st, &s, &id, &whole).await?;
+    ex.cropped.clear();
+    ex.sha256 = sha256_hex(&whole);
+    read_again(&st, &s, &id, &ex)?;
+    resume_pending(&st, &s);
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]

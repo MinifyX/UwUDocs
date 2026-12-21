@@ -206,10 +206,13 @@ export async function split(i: string, at?: number[]) {
   return wait(parts.map((p) => p.id));
 }
 
+export const crop = (i: string, pages: { page: number }[]) => wait(void Object.assign(find(i), { cropped: pages.map((p) => p.page), file: id() }));
+export const uncrop = (i: string) => wait(void (find(i).cropped = []));
+
 /** A page as a small drawing: a heading bar and grey lines. */
-export async function pagePicture(_i: string, n: number) {
+export async function pagePicture(_i: string, n: number, large = false) {
   const lines = Array.from({ length: 9 }, (_, k) => `<rect x="14" y="${40 + k * 12}" width="${60 + ((k * 37 + n * 13) % 50)}" height="4" fill="#e9dde4"/>`).join("");
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="140" height="198"><rect width="140" height="198" fill="#fff"/><rect x="14" y="16" width="${40 + n * 6}" height="9" rx="2" fill="#716672"/>${lines}<text x="120" y="188" font-size="11" fill="#716672" text-anchor="end">${n}</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${large ? 848 : 140}" height="${large ? 1200 : 198}" viewBox="0 0 140 198"><rect width="140" height="198" fill="#fff"/><rect x="14" y="16" width="${40 + n * 6}" height="9" rx="2" fill="#716672"/>${lines}<text x="120" y="188" font-size="11" fill="#716672" text-anchor="end">${n}</text></svg>`;
   return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
 }
 

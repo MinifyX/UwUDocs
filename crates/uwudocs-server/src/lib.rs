@@ -302,6 +302,12 @@ fn api(state: AppState) -> Router {
             "/api/documents/{id}/split",
             post(documents::split_document).layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
         )
+        .route(
+            "/api/documents/{id}/crop",
+            post(documents::crop)
+                .delete(documents::uncrop)
+                .layer(axum::extract::DefaultBodyLimit::max(documents::MAX_FIELDS_BODY)),
+        )
         .route("/api/documents/{id}/pages/{n}", get(documents::page_picture))
         .route("/api/documents/{id}/pdf", get(view::pdf))
         .route("/api/documents/{id}/quality", get(view::quality))

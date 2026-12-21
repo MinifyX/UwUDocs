@@ -1,5 +1,5 @@
 import { Button, Dialog, ICONS, IconButton, Menu, Pill, Tag } from "@uwusuite/design";
-import { Star } from "lucide-react";
+import { Crop, Star } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import * as api from "../api";
 import { useWorkspace } from "../context";
@@ -71,8 +71,8 @@ export function DocumentPanel({
     };
   }, [doc.id, doc.status, fieldsVersion, fail]);
 
-  // Undoing an enhancement keeps the id but changes the file.
-  const version = doc.enhanced?.join() ?? "";
+  // Undoing an enhancement and cropping keep the id but change the file.
+  const version = `${doc.enhanced?.join() ?? ""}|${doc.cropped?.length ? doc.file : ""}`;
   useEffect(() => {
     let url = "";
     let live = true;
@@ -144,6 +144,7 @@ export function DocumentPanel({
   }
 
   const main = doc.same_purchase ? w.find(doc.same_purchase) : undefined;
+  const canCrop = doc.status !== "pending" && doc.content_type === "application/pdf";
   const canSplit = doc.status === "done" && doc.pages > 1 && doc.content_type === "application/pdf";
   const f = doc.fields;
   const head = [
@@ -155,14 +156,23 @@ export function DocumentPanel({
   // Cut out or merged, and on top of that pages enhanced: each can be undone on its own.
   const history = [
     doc.split_from
-      ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", gone: true }
+      ? { text: "Aus einer PDF mit mehreren Dokumenten herausgetrennt.", undo: "Aufteilen rückgängig", call: api.undo, gone: true }
       : doc.merged
-        ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", gone: true }
+        ? { text: "Aus zwei Dokumenten zusammengeführt.", undo: "Zusammenführen rückgängig", call: api.undo, gone: true }
         : null,
     doc.enhanced?.length
       ? {
           text: enhancedText(doc),
           undo: "Aufbessern rückgängig",
+          call: api.undo,
+          gone: false,
+        }
+      : null,
+    doc.cropped?.length
+      ? {
+          text: doc.pages > 1 ? `Zugeschnitten: ${doc.cropped.length === 1 ? "Seite" : "Seiten"} ${doc.cropped.join(", ")}.` : "Zugeschnitten.",
+          undo: "Zuschneiden rückgängig",
+          call: api.uncrop,
           gone: false,
         }
       : null,
@@ -214,6 +224,11 @@ export function DocumentPanel({
           <Button icon={ICONS.download} disabled={!file} onClick={saveFile}>
             <span className="max-sm:sr-only">Herunterladen</span>
           </Button>
+          {canCrop && (
+            <Button icon={Crop} disabled={busy} onClick={() => w.crop(doc)}>
+              <span className="max-sm:sr-only">Zuschneiden</span>
+            </Button>
+          )}
           {canSplit && (
             <Button icon={ICONS.files} disabled={busy} onClick={() => w.split(doc, doc.split_at ?? [])}>
               <span className="max-sm:sr-only">Aufteilen</span>
@@ -227,7 +242,7 @@ export function DocumentPanel({
             items={[
               { label: "Bearbeiten", icon: ICONS.edit, onSelect: () => setEditing(true) },
               ...(inline ? [{ label: "In neuem Tab öffnen", icon: ICONS.openExternal, onSelect: () => file && window.open(file.url, "_blank", "noopener") }] : []),
-              ...history.map((h) => ({ label: h.undo, icon: ICONS.undo, onSelect: () => void act(() => api.undo(doc.id), "Rückgängig gemacht.", h.gone) })),
+              ...history.map((h) => ({ label: h.undo, icon: ICONS.undo, onSelect: () => void act(() => h.call(doc.id), "Rückgängig gemacht.", h.gone) })),
               "separator" as const,
               { label: "Löschen", icon: ICONS.delete, danger: true, onSelect: () => setConfirmDelete(true) },
             ]}
@@ -321,7 +336,7 @@ export function DocumentPanel({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void act(() => api.undo(doc.id), "Rückgängig gemacht.", h.gone)}
+                onClick={() => void act(() => h.call(doc.id), "Rückgängig gemacht.", h.gone)}
                 className="font-semibold text-pink-ink underline hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-solid"
               >
                 {h.undo}

@@ -73,6 +73,9 @@ export interface Doc {
   trashed_at: number | null;
   /** CT, MRI or X-ray pictures (DICOM), shown as the PDF the server makes of them. */
   dicom?: boolean;
+  /** Pages cropped by hand; `file` changes with the stored file. */
+  cropped?: number[];
+  file?: string;
   /** A scan of photos only, on its way to Immich. */
   photos?: Photos | null;
   /** Pages changed on their own (the original lies in the bin): of them made readable, and with scanner streaks wiped out. */
@@ -273,6 +276,11 @@ export const merge = (id: string, withId?: string) =>
 export const split = (id: string, at?: number[]) =>
   json<{ ids: string[] }>("POST", `/api/documents/${id}/split`, at ? { at } : undefined).then((r) => r.ids);
 /** Page `n` of a PDF as a small JPEG, as an object URL the caller revokes. */
+/** Keeps only these parts of the pages (shares of the page, 0 to 1); `uncrop` shows them whole again. */
+export const crop = (id: string, pages: { page: number; x: number; y: number; w: number; h: number }[]) =>
+  json("POST", `/api/documents/${id}/crop`, { pages });
+export const uncrop = (id: string) => json("DELETE", `/api/documents/${id}/crop`);
+
 export const pagePicture = async (id: string, n: number, large = false) =>
   URL.createObjectURL(new Blob([(await call("GET", `/api/documents/${id}/pages/${n}${large ? "?large=true" : ""}`)) as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }));
 
