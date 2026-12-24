@@ -216,7 +216,7 @@ fn from_tsv(tsv: &str) -> Option<(String, Option<f32>, u32)> {
             }
         }
     }
-    Some((text, (weight > 0.0).then(|| sum / weight), words))
+    Some((text, (weight > 0.0).then_some(sum / weight), words))
 }
 
 /// The text layer page by page: pdftotext ends every page with a form feed.
