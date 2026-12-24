@@ -43,6 +43,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: apps/mobile
+      - name: System libraries (Slint)
+        run: sudo apt-get update -q && sudo apt-get install -qy libfontconfig-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
