@@ -2,6 +2,7 @@
 
 ## Unveröffentlicht
 
+- App-Icon: Weißer Rand und Schatten von Herz und Stern sind nicht mehr abgeschnitten (Web und iOS).
 - Scans kommen nicht mehr leer oder abgeschnitten an. Der Eingangs-Agent holte eine Datei schon ab, wenn der Scanner beim Schreiben eine Pause machte. Jetzt wartet er, bis das Dateiende da ist, sendet nie leere Dateien und schickt eine Datei noch einmal, wenn sie sich nach dem Senden ändert. Auch der Ordner-Import wartet auf fertige Bilder. Der Server nimmt keine leeren Dateien mehr an und hält zwei leere nicht mehr für Original und Kopie.
 - Doppelt: Zwei Scans desselben Blatts werden auch erkannt, wenn die Texterkennung sie verschieden gelesen hat (einzelne Buchstaben, anderes Datum oder anderer Betrag vom selben Blatt) oder einem Scan die Rückseite fehlt; dann ist der mit weniger Seiten die Kopie. Vorhandene Dokumente werden nach dem Update einmal verglichen.
 - Selber Kauf: Zwei Rechnungen zu einer Bestellung (Teillieferung, mehrere Händler) gelten nicht mehr als ein Kauf, beide Beträge zählen.
