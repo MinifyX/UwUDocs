@@ -1,9 +1,11 @@
+> **Archiviert.** UwUDocs wird nicht weiterentwickelt, es gibt keine neuen Versionen und keine Sicherheitsupdates mehr. Der Code bleibt offen, Forks sind willkommen.
+
 # UwUDocs
 
 Selbst gehosteter, Ende-zu-Ende-verschlüsselter Dokumentenserver für Rechnungen,
 Arztrechnungen und Arztberichte. Teil der UwUSuite.
 
-Status: Planung. Siehe [docs/plan.md](docs/plan.md).
+Der Plan von damals steht in [docs/plan.md](docs/plan.md).
 
 ## Betrieb mit Docker
 
